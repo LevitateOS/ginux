@@ -626,6 +626,28 @@ long native_fixture_main(const word *stack)
                      death_statuses[1] == 0 && death_moved == 0);
         return death_passed ? 0 : 108;
     }
+    case '3': {
+        /* A link target of 512 bytes or more, reaching a denied directory by
+         * way of a short-looking prefix: /tmp///...///x/../../denied/file. */
+        static char target[600];
+        const char tail[] = "/../../denied/file";
+        word length = 0;
+        target[length++] = '/';
+        target[length++] = 't';
+        target[length++] = 'm';
+        target[length++] = 'p';
+        while (length < 511) target[length++] = '/';
+        target[length++] = 'x';
+        for (word at = 0; tail[at]; ++at) target[length++] = tail[at];
+        target[length] = 0;
+        long made = call3(83, (word)"/tmp/x", 0700, 0);
+        long linked = call3(88, (word)target, (word)"/tmp/l", 0);
+        long fd = call3(2, (word)"/tmp/l", 01 | 01000 /* O_WRONLY|O_TRUNC */, 0);
+        print_result("GINUX_FIXTURE: long-link-setup=", made == 0 && linked == 0);
+        print_result("GINUX_FIXTURE: long-link-open=", fd);
+        if (fd >= 0) call3(3, fd, 0, 0);
+        return 0;
+    }
     case 'f': {
         /* fork: the native loop has no child supervision, so it must be denied. */
         long pid = call3(57, 0, 0, 0);
@@ -757,6 +779,71 @@ long native_fixture_main(const word *stack)
     case 'r': {
         static char random[512];
         print_result("GINUX_FIXTURE: getrandom=", call3(318, (word)random, sizeof random, 0));
+        return 0;
+    }
+    case '4': {
+        /* A write open of /proc/self/fd/N writes the file N names, and a
+         * link of it names that file again. The test denies /locked and
+         * makes /locked/file world-writable, so only the write-deny list
+         * can refuse these. fds[1] is an O_PATH descriptor of a symlink to
+         * /locked/file, whose reopen or followed link reaches that file.
+         * fds[2] is a file the workload creates in /tmp; linking it through
+         * /proc/self/fd with a directory as olddirfd must still work. */
+        static const char original[] = "original";
+        char paths[3][32], content[16];
+        long fds[3], result, directory;
+        word matches = 1;
+        fds[0] = call3(2, (word)"/locked/file", 0, 0);
+        print_result("GINUX_FIXTURE: locked-read-open=", fds[0] >= 0);
+        if (fds[0] < 0) return 90;
+        print_result("GINUX_FIXTURE: locked-symlink=",
+                     call3(88, (word)"/locked/file", (word)"/tmp/locked-link", 0));
+        fds[1] = call3(2, (word)"/tmp/locked-link", 010000000 | 0400000 /* O_PATH|O_NOFOLLOW */, 0);
+        print_result("GINUX_FIXTURE: locked-link-path-open=", fds[1] >= 0);
+        if (fds[1] < 0) return 91;
+        fds[2] = call3(2, (word)"/tmp/allowed-file", 01101 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
+        print_result("GINUX_FIXTURE: allowed-create=", fds[2] >= 0);
+        if (fds[2] < 0) return 93;
+        print_result("GINUX_FIXTURE: allowed-write=", call3(1, fds[2], (word)"allowed", 7));
+        directory = call3(2, (word)"/tmp", 0200000 /* O_DIRECTORY */, 0);
+        print_result("GINUX_FIXTURE: allowed-directory=", directory >= 0);
+        if (directory < 0) return 94;
+        for (word i = 0; i < 3; ++i) {
+            const char *prefix = "/proc/self/fd/";
+            char digits[8];
+            word length = 0, count = 0, value = fds[i];
+            while (*prefix) paths[i][length++] = *prefix++;
+            do digits[count++] = '0' + value % 10; while (value /= 10);
+            while (count) paths[i][length++] = digits[--count];
+            paths[i][length] = 0;
+        }
+        result = call3(2, (word)paths[0], 01001 /* O_WRONLY|O_TRUNC */, 0);
+        print_result("GINUX_FIXTURE: locked-write-open=", result < 0 ? result : 1);
+        result = call4(257, -100, (word)paths[0], 01001, 0);
+        print_result("GINUX_FIXTURE: locked-write-openat=", result < 0 ? result : 1);
+        result = call4(257, -100, (word)paths[1], 01001, 0);
+        print_result("GINUX_FIXTURE: locked-link-write-openat=", result < 0 ? result : 1);
+        result = call4(257, -100, (word)paths[1], 01 | 0400000 /* O_WRONLY|O_NOFOLLOW */, 0);
+        print_result("GINUX_FIXTURE: locked-link-nofollow-openat=", result < 0 ? result : 1);
+        print_result("GINUX_FIXTURE: locked-hardlink=",
+                     call5(265, -100, (word)paths[0], -100, (word)"/tmp/locked-alias", 0));
+        print_result("GINUX_FIXTURE: locked-hardlink-follow=",
+                     call5(265, fds[0], (word)paths[1], -100, (word)"/tmp/locked-alias-follow",
+                           0x400 /* AT_SYMLINK_FOLLOW */));
+        result = call3(2, (word)"/tmp/locked-alias", 01001, 0);
+        print_result("GINUX_FIXTURE: locked-alias-write-open=", result < 0 ? result : 1);
+        print_result("GINUX_FIXTURE: allowed-hardlink=",
+                     call5(265, directory, (word)paths[2], -100, (word)"/tmp/allowed-alias", 0));
+        result = call4(257, -100, (word)paths[0], 0, 0);
+        print_result("GINUX_FIXTURE: locked-read-reopen=", result < 0 ? result : 1);
+        if (result < 0) return 92;
+        print_result("GINUX_FIXTURE: locked-read=", call3(0, result, (word)content, sizeof content));
+        result = call3(2, (word)paths[0], 0, 0);
+        print_result("GINUX_FIXTURE: locked-read-reopen-open=", result < 0 ? result : 1);
+        if (result < 0) return 95;
+        if (call3(0, result, (word)content, sizeof content) != 8) matches = 0;
+        for (word i = 0; i < 8; ++i) matches &= content[i] == original[i];
+        print_result("GINUX_FIXTURE: locked-read-content=", matches);
         return 0;
     }
     case 'N': {
@@ -1119,6 +1206,55 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: netlink-socket=", route);
         return 0;
     }
+    case '5': {
+        /* Metadata changes through a denied file: timestamps and xattrs. */
+        static long stamp[4] = {1000000000, 0, 1000000000, 0};
+        long denied = call3(2, (word)"/deny/file", 0 /* O_RDONLY */, 0);
+        long allowed = call3(2, (word)"/allowed", 0, 0);
+        long directory = call3(2, (word)"/deny", 0x10000 /* O_DIRECTORY */, 0);
+        if (denied < 0 || allowed < 0 || directory < 0) return 93;
+        print_result("GINUX_FIXTURE: metadata-futimens-denied=",
+                     call4(280, denied, 0, (word)stamp, 0));
+        print_result("GINUX_FIXTURE: metadata-utimensat-denied=",
+                     call4(280, -100 /* AT_FDCWD */, (word)"/deny/file", (word)stamp, 0));
+        print_result("GINUX_FIXTURE: metadata-utimensat-relative-denied=",
+                     call4(280, directory, (word)"file", (word)stamp, 0));
+        print_result("GINUX_FIXTURE: metadata-utimensat-symlink-followed-denied=",
+                     call4(280, -100, (word)"/via-link", (word)stamp, 0));
+        print_result("GINUX_FIXTURE: metadata-utimensat-empty-denied=",
+                     call4(280, denied, (word)"", (word)stamp, 0x1000 /* AT_EMPTY_PATH */));
+        print_result("GINUX_FIXTURE: metadata-fsetxattr-denied=",
+                     call5(190, denied, (word)"user.ginux", (word)"x", 1, 0));
+        print_result("GINUX_FIXTURE: metadata-fremovexattr-denied=",
+                     call3(199, denied, (word)"user.ginux", 0));
+        print_result("GINUX_FIXTURE: metadata-utimensat-allowed=",
+                     call4(280, -100, (word)"/allowed", (word)stamp, 0));
+        print_result("GINUX_FIXTURE: metadata-futimens-allowed=",
+                     call4(280, allowed, 0, (word)stamp, 0));
+        print_result("GINUX_FIXTURE: metadata-utimensat-empty-allowed=",
+                     call4(280, allowed, (word)"", (word)stamp, 0x1000));
+        print_result("GINUX_FIXTURE: metadata-utimensat-symlink-itself-allowed=",
+                     call4(280, -100, (word)"/via-link", (word)stamp, 0x100 /* AT_SYMLINK_NOFOLLOW */));
+        /* fchmodat2(fd, "", mode, AT_EMPTY_PATH) acts on the descriptor's file. */
+        print_result("GINUX_FIXTURE: metadata-fchmodat2-empty-denied=",
+                     call4(452, denied, (word)"", 0600, 0x1000));
+        print_result("GINUX_FIXTURE: metadata-fchmodat2-empty-allowed=",
+                     call4(452, allowed, (word)"", 0600, 0x1000));
+        {
+            int pipe_fds[2] = {-1, -1};
+            print_result("GINUX_FIXTURE: metadata-empty-pipe-denied=",
+                         call3(293, (word)pipe_fds, 0, 0) < 0
+                             ? -1000 : call4(452, pipe_fds[0], (word)"", 0600, 0x1000));
+        }
+        /* AT_FDCWD with an empty path acts on the working directory. */
+        print_result("GINUX_FIXTURE: metadata-cwd-chdir-allowed=", call3(80, (word)"/allowdir", 0, 0));
+        print_result("GINUX_FIXTURE: metadata-cwd-empty-allowed=",
+                     call4(280, -100, (word)"", (word)stamp, 0x1000));
+        print_result("GINUX_FIXTURE: metadata-cwd-chdir-denied=", call3(80, (word)"/deny", 0, 0));
+        print_result("GINUX_FIXTURE: metadata-cwd-empty-denied=",
+                     call4(280, -100, (word)"", (word)stamp, 0x1000));
+        return 0;
+    }
     case 'R': {
         struct address { unsigned short family, port; unsigned address; char zero[8]; };
         static struct address allowed = {2, 0xa146, 0x0100007f, {0}};
@@ -1300,6 +1436,19 @@ long native_fixture_main(const word *stack)
         args.stack_size = 16384;
         print_result("GINUX_FIXTURE: clone3-untraced=",
                      call3(435, (word)&args, sizeof args, 0));
+        return 0;
+    }
+    case '6': {
+        /* A low descriptor is an ordinary descriptor: after close(0), a
+         * read-only open lands on 0 and fchmod on it is judged by its file. */
+        call3(3, 0, 0, 0);
+        long denied = call3(2, (word)"/denied/secret", 0, 0);
+        print_result("GINUX_FIXTURE: low-fd-denied-open=", denied == 0);
+        print_result("GINUX_FIXTURE: low-fd-denied-fchmod=", call3(91, 0, 0777, 0) == -1);
+        call3(3, 0, 0, 0);
+        long allowed = call3(2, (word)"/open/file", 0, 0);
+        print_result("GINUX_FIXTURE: low-fd-allowed-open=", allowed == 0);
+        print_result("GINUX_FIXTURE: low-fd-allowed-fchmod=", call3(91, 0, 0600, 0) == 0);
         return 0;
     }
     case 'a': {
@@ -1544,6 +1693,46 @@ long native_fixture_main(const word *stack)
     case 'H': {
         /* SA_RESTART restarts the blocked send after the handler returns. */
         replay_signal_blocking_send(1);
+        return 0;
+    }
+    case '7': {
+        /* fstat on a standard stream is the supervisor's virtual console
+         * status only while the descriptor is tracked as the console (stdin
+         * here); a pipe, or a closed descriptor, gets the kernel's answer.
+         * The child reports in its exit status: 1 fstat(1) is a FIFO, 2 a
+         * FIFO read end dup2'd over the console stdin is a FIFO, 4 fstat(1)
+         * is EBADF after close(1). */
+        word stat[18];
+        print_result("GINUX_FIXTURE: console-stdin-virtual=",
+                     call3(5, 0, (word)stat, 0) == 0 && ((unsigned)stat[3] & 0170000) == 0020000
+                         && stat[5] == 0x500);
+        print_result("GINUX_FIXTURE: stdout-pipe-fifo=",
+                     call3(5, 1, (word)stat, 0) == 0 && ((unsigned)stat[3] & 0170000) == 0010000);
+        /* readlink of /proc/self/fd/N names /dev/console only for the console. */
+        char link[32];
+        long length = call3(89, (word)"/proc/self/fd/0", (word)link, sizeof link);
+        print_result("GINUX_FIXTURE: readlink-console=",
+                     length == 12 && link[0] == '/' && link[5] == 'c' && link[11] == 'e');
+        length = call3(89, (word)"/proc/self/fd/1", (word)link, sizeof link);
+        print_result("GINUX_FIXTURE: readlink-pipe-not-console=",
+                     !(length == 12 && link[0] == '/' && link[5] == 'c' && link[11] == 'e'));
+        int pipe[2] = {-1, -1};
+        if (call3(293, (word)pipe, 0x80000 /* O_CLOEXEC */, 0) != 0) return 82;
+        long pid = call3(57, 0, 0, 0);
+        if (pid == 0) {
+            long code = 0;
+            if (call3(5, 1, (word)stat, 0) == 0 && ((unsigned)stat[3] & 0170000) == 0010000)
+                code |= 1;
+            if (call3(33, pipe[0], 0, 0) == 0 && call3(5, 0, (word)stat, 0) == 0
+                && ((unsigned)stat[3] & 0170000) == 0010000)
+                code |= 2;
+            call3(3, 1, 0, 0);
+            if (call3(5, 1, (word)stat, 0) == -9) code |= 4;
+            call3(231, code, 0, 0);
+        }
+        int status = 0;
+        long waited = call4(61, pid, (word)&status, 0, 0);
+        print_result("GINUX_FIXTURE: child-std-streams=", waited == pid ? (status >> 8) & 0xff : -1);
         return 0;
     }
 #ifdef CLONE_SNAPSHOT_COLLISION
@@ -1920,6 +2109,39 @@ long native_fixture_main(const word *stack)
         word exec_argv[] = {(word)"/usr/bin/bash", (word)"after-exec", 0}, exec_env[] = {0};
         print_result("GINUX_FIXTURE: exec=",
                      call3(59, (word)"/usr/bin/bash", (word)exec_argv, (word)exec_env));
+        return 0;
+    }
+    case '8': {
+        /* scripts/test-native-supervision.py denies writes below
+         * /tmp/long-denied and makes six 100-byte directories below it and
+         * below /tmp/long-allowed, so each path here is over 600 bytes. A
+         * long write path, given whole or relative to a long cwd, is judged
+         * by the write-deny list like a short one. */
+        static char allowed[720], denied[720];
+        char *const paths[2] = {allowed, denied};
+        const char *const bases[2] = {"/tmp/long-allowed", "/tmp/long-denied"};
+        word ends[2] = {0, 0};
+        for (int which = 0; which < 2; ++which) {
+            word at = 0;
+            for (const char *base = bases[which]; *base; ++base) paths[which][at++] = *base;
+            for (int level = 0; level < 6; ++level) {
+                paths[which][at++] = '/';
+                for (int count = 0; count < 100; ++count) paths[which][at++] = 'n';
+            }
+            paths[which][at] = 0;
+            ends[which] = at;
+        }
+        for (const char *leaf = "/made"; *leaf; ++leaf) allowed[ends[0]++] = *leaf;
+        print_result("GINUX_FIXTURE: long-mkdir=", call3(83, (word)allowed, 0700, 0));
+        long cwd = call3(80, (word)allowed, 0, 0);
+        for (const char *leaf = "/file"; *leaf; ++leaf) allowed[ends[0]++] = *leaf;
+        for (const char *leaf = "/file"; *leaf; ++leaf) denied[ends[1]++] = *leaf;
+        long file = call3(2, (word)allowed, 0x41 /* O_WRONLY|O_CREAT */, 0600);
+        print_result("GINUX_FIXTURE: long-allowed-write=", file < 0 ? file : 1);
+        print_result("GINUX_FIXTURE: long-denied-write=",
+                     call3(2, (word)denied, 0x41, 0600));
+        file = cwd < 0 ? cwd : call3(2, (word)"relative", 0x41, 0600);
+        print_result("GINUX_FIXTURE: long-relative-write=", file < 0 ? file : 1);
         return 0;
     }
     case 'M': {

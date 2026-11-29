@@ -136,6 +136,23 @@ sys_read = ["/"]
         check("fork denied", code == 0 and "GINUX_FIXTURE: fork=-38\n" in out
               and "unsupervised child ran" not in out and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
 
+        # A link target of 512 bytes or more must not be resolved from its
+        # first 512 bytes: the full target reaches the denied directory.
+        (root / "denied").mkdir(exist_ok=True)
+        (root / "denied").chmod(0o777)
+        (root / "denied/file").write_text("keep")
+        (root / "denied/file").chmod(0o666)
+        denied_write = work / "denied-write.toml"
+        denied_write.write_text(configured.read_text().replace(
+            'write = ["/"]\n', 'write = ["/"]\ndeny = ["/denied"]\n', 1))
+        if denied_write.read_text() == configured.read_text():
+            raise RuntimeError("write deny was not added to the configuration")
+        code, out = run("3", denied_write, configured_launch=True)
+        check("long link target write denied", code == 0
+              and "GINUX_FIXTURE: long-link-setup=1\n" in out
+              and "GINUX_FIXTURE: long-link-open=-1\n" in out
+              and (root / "denied/file").read_text() == "keep", code, out)
+
         # fcntl cannot make the host kernel signal another process.
         code, out = run("guard")
         check("signal-driven I/O refused", code == 0
@@ -283,6 +300,23 @@ sys_read = ["/"]
             "GINUX_FIXTURE: snapshot-mmap=-1", "GINUX_FIXTURE: snapshot-mprotect=-1",
             "GINUX_FIXTURE: snapshot-munmap=-1", "GINUX_FIXTURE: snapshot-madvise=-1",
             "GINUX_FIXTURE: snapshot-mremap=-1", "GINUX_FIXTURE: snapshot-repeated=160"], code, out)
+        # fchmod on descriptors 0-2 is judged by the file behind them, the
+        # same as on any other descriptor.
+        denied_config = work / "denied.toml"
+        denied_config.write_text(configured.read_text().replace(
+            'create = ["/"]\n', 'create = ["/"]\ndeny = ["/denied"]\n', 1))
+        for name, mode in (("denied/secret", 0o600), ("open/file", 0o640)):
+            (root / name).parent.mkdir(exist_ok=True)
+            (root / name).write_text("data")
+            (root / name).chmod(mode)
+            os.chown(root / name, 65534, 65534)
+        code, out = run("6-low-fd-fchmod", denied_config, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("fchmod on a low descriptor honours the write deny list", code == 0 and fixture == [
+            "GINUX_FIXTURE: low-fd-denied-open=1", "GINUX_FIXTURE: low-fd-denied-fchmod=1",
+            "GINUX_FIXTURE: low-fd-allowed-open=1", "GINUX_FIXTURE: low-fd-allowed-fchmod=1"]
+              and (root / "denied/secret").stat().st_mode & 0o777 == 0o600
+              and (root / "open/file").stat().st_mode & 0o777 == 0o600, code, out)
         # PIDFD_GET_INFO must not reach the host: it reports host pids.
         code, out = run("host-info", configured)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
@@ -337,6 +371,49 @@ backend = "shared"'''))
             "GINUX_FIXTURE: sendmmsg-many=-22", "GINUX_FIXTURE: connect=0",
             "GINUX_FIXTURE: connected-sendto=1", "GINUX_FIXTURE: connected-sendmsg=1"],
             code, out)
+        # A write open of /proc/self/fd/N writes the file N names, and a link
+        # of it names that file again, so the write-deny list covers both,
+        # also through an O_PATH descriptor of a symlink; reading and
+        # read-only reopens still work.
+        locked = root / "locked"
+        locked.mkdir()
+        (locked / "file").write_bytes(b"original")
+        (locked / "file").chmod(0o666)
+        reopen_config = work / "proc-fd-reopen.toml"
+        reopen_config.write_text(configured.read_text().replace(
+            'create = ["/"]\n', 'create = ["/"]\ndeny = ["/locked"]\n', 1))
+        if 'deny = ["/locked"]' not in reopen_config.read_text():
+            raise RuntimeError("write-deny list was not added to the configuration")
+        code, out = run("4-proc-fd-reopen", reopen_config, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        content = (locked / "file").read_bytes()
+        created = [name for name in ("locked-alias", "locked-alias-follow")
+                   if (root / "tmp" / name).exists()]
+        allowed, allowed_alias = root / "tmp/allowed-file", root / "tmp/allowed-alias"
+        allowed_linked = (allowed.exists() and allowed_alias.exists()
+                          and os.path.samefile(allowed, allowed_alias)
+                          and allowed_alias.read_bytes() == b"allowed")
+        shutil.rmtree(locked)
+        for name in ("locked-link", "locked-alias", "locked-alias-follow", "allowed-file",
+                     "allowed-alias"):
+            (root / "tmp" / name).unlink(missing_ok=True)
+        check("proc fd write reopen and link honour the write-deny list", code == 0 and fixture == [
+            "GINUX_FIXTURE: locked-read-open=1", "GINUX_FIXTURE: locked-symlink=0",
+            "GINUX_FIXTURE: locked-link-path-open=1", "GINUX_FIXTURE: allowed-create=1",
+            "GINUX_FIXTURE: allowed-write=7", "GINUX_FIXTURE: allowed-directory=1",
+            "GINUX_FIXTURE: locked-write-open=-1", "GINUX_FIXTURE: locked-write-openat=-1",
+            # The fork serves a write reopen as a copy of N, which an O_PATH
+            # descriptor cannot give: EACCES, and EINVAL for O_NOFOLLOW,
+            # which a copy cannot honour (upstream: EPERM and ELOOP).
+            "GINUX_FIXTURE: locked-link-write-openat=-13",
+            "GINUX_FIXTURE: locked-link-nofollow-openat=-22",
+            "GINUX_FIXTURE: locked-hardlink=-1", "GINUX_FIXTURE: locked-hardlink-follow=-1",
+            "GINUX_FIXTURE: locked-alias-write-open=-2", "GINUX_FIXTURE: allowed-hardlink=0",
+            "GINUX_FIXTURE: locked-read-reopen=1", "GINUX_FIXTURE: locked-read=8",
+            "GINUX_FIXTURE: locked-read-reopen-open=1", "GINUX_FIXTURE: locked-read-content=1"]
+              and content == b"original" and not created and allowed_linked, code,
+              f"{out}locked file: {content!r} created links: {created} "
+              f"allowed alias linked: {allowed_linked}")
         alias_config = work / "network-alias.toml"
         alias_config.write_text(network_config.read_text().replace(
             'backend = "shared"', '''backend = "shared"
@@ -455,6 +532,70 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             "GINUX_FIXTURE: credential-wait=0", "GINUX_FIXTURE: credential-recv=1",
             "GINUX_FIXTURE: credential-pid=1", "GINUX_FIXTURE: credential-uid=1",
             "GINUX_FIXTURE: credential-gid=1"], code, out)
+        # A denied file's timestamps and extended attributes stay as they
+        # were through a descriptor (futimens, AT_EMPTY_PATH, fsetxattr,
+        # fremovexattr), a path, a directory descriptor and a followed
+        # symlink; the same calls on an allowed file, and utimensat on the
+        # symlink itself, still work. AT_EMPTY_PATH (also with AT_FDCWD) is judged
+        # by the file or directory it acts on; a pipe is refused.
+        metadata_config = work / "metadata-deny.toml"
+        metadata_config.write_text(configured.read_text().replace(
+            'create = ["/"]\n', 'create = ["/"]\ndeny = ["/deny"]\n', 1))
+        (root / "deny").mkdir()
+        denied_file, allowed_file = root / "deny/file", root / "allowed"
+        for path in (denied_file, allowed_file):
+            path.write_bytes(b"m")
+            os.chown(path, 65534, 65534)
+            os.utime(path, (1500000000, 1500000000))
+        (root / "allowdir").mkdir()
+        os.chown(root / "allowdir", 65534, 65534)
+        os.utime(root / "allowdir", (1500000000, 1500000000))
+        os.utime(root / "deny", (1500000000, 1500000000))
+        os.chown(root / "deny", 65534, 65534)
+        for path in (denied_file, allowed_file):
+            path.chmod(0o644)
+        (root / "via-link").symlink_to("/deny/file")
+        os.lchown(root / "via-link", 65534, 65534)
+        try:
+            os.setxattr(denied_file, "user.ginux", b"keep")
+            xattrs_kept = lambda: os.getxattr(denied_file, "user.ginux") == b"keep"
+        except OSError:
+            # No user xattrs on this filesystem: Ginux must still answer
+            # EPERM, which the fixture lines below prove.
+            xattrs_kept = lambda: True
+        code, out = run("5-metadata-deny", metadata_config, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("write-deny covers utimensat, fsetxattr and fremovexattr", code == 0 and fixture == [
+            "GINUX_FIXTURE: metadata-futimens-denied=-1",
+            "GINUX_FIXTURE: metadata-utimensat-denied=-1",
+            "GINUX_FIXTURE: metadata-utimensat-relative-denied=-1",
+            "GINUX_FIXTURE: metadata-utimensat-symlink-followed-denied=-1",
+            "GINUX_FIXTURE: metadata-utimensat-empty-denied=-1",
+            "GINUX_FIXTURE: metadata-fsetxattr-denied=-1",
+            "GINUX_FIXTURE: metadata-fremovexattr-denied=-1",
+            "GINUX_FIXTURE: metadata-utimensat-allowed=0",
+            "GINUX_FIXTURE: metadata-futimens-allowed=0",
+            "GINUX_FIXTURE: metadata-utimensat-empty-allowed=0",
+            "GINUX_FIXTURE: metadata-utimensat-symlink-itself-allowed=0",
+            "GINUX_FIXTURE: metadata-fchmodat2-empty-denied=-1",
+            "GINUX_FIXTURE: metadata-fchmodat2-empty-allowed=0",
+            "GINUX_FIXTURE: metadata-empty-pipe-denied=-1",
+            "GINUX_FIXTURE: metadata-cwd-chdir-allowed=0",
+            "GINUX_FIXTURE: metadata-cwd-empty-allowed=0",
+            "GINUX_FIXTURE: metadata-cwd-chdir-denied=0",
+            "GINUX_FIXTURE: metadata-cwd-empty-denied=-1"]
+            and (os.stat(denied_file).st_mode & 0o777) == 0o644
+            and (os.stat(allowed_file).st_mode & 0o777) == 0o600
+            and os.stat(root / "allowdir").st_mtime == 1000000000
+            and os.stat(root / "deny").st_mtime == 1500000000
+            and os.stat(denied_file).st_mtime == 1500000000
+            and os.stat(denied_file).st_atime == 1500000000 and xattrs_kept()
+            and os.stat(allowed_file).st_mtime == 1000000000
+            and os.lstat(root / "via-link").st_mtime == 1000000000, code, out)
+        shutil.rmtree(root / "deny")
+        shutil.rmtree(root / "allowdir")
+        for name in ("allowed", "via-link"):
+            (root / name).unlink()
         denied = work / "denied-waitid.toml"
         denied.write_text(configured.read_text().replace('allow = ["*"]\ndeny = []',
                                                        'allow = ["*"]\ndeny = ["waitid"]'))
@@ -600,6 +741,9 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         escape_scratch.mkdir()
         escape_scratch.chmod(0o1777)
         (root / "escape-target").write_text(str(escape_scratch))
+        # Earlier scenarios may leave their own files in /denied; this one
+        # must add nothing there.
+        denied_names = sorted(p.name for p in (root / "denied").iterdir())
         code, out = run("2-deny-resolution", deny_config, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         # Inode flag ioctls reach the kernel for an allowed file: 0 where the
@@ -661,7 +805,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: unix-bind-allowed=0",
                               "GINUX_FIXTURE: unix-bind-abstract=-1"]
               and "GINUX_POLICY_PATH: requested=/tmp/deny-dir-link/../escape" in out
-              and sorted(p.name for p in (root / "denied").iterdir()) == ["file", "sub"]
+              and sorted(p.name for p in (root / "denied").iterdir()) == denied_names
+              and {"file", "sub"} <= set(denied_names)
               and (root / "denied/file").read_bytes() == b"protected"
               and not (root / "tmp/into-denied").is_symlink()
               and (root / "tmp/renamed-link").is_symlink()
@@ -781,6 +926,35 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             "GINUX_FIXTURE: sibling-deferred=1",
             "GINUX_FIXTURE: mutation-result=0",
             "GINUX_FIXTURE: sibling-console=1"], proc.returncode, out)
+
+        # With a write-deny list, paths over 511 bytes are judged like short
+        # ones: allowed long creates succeed, whole or relative to a long
+        # cwd, and a denied one is refused by the policy and leaves no file.
+        long_deny = work / "long-path-deny.toml"
+        long_deny.write_text(configured.read_text().replace(
+            'create = ["/"]\n', 'create = ["/"]\ndeny = ["/tmp/long-denied"]\n', 1))
+        if long_deny.read_text() == configured.read_text():
+            raise RuntimeError("write deny was not added to the configuration")
+        long_dirs = {}
+        for base in ("long-allowed", "long-denied"):
+            directory = root / "tmp" / base
+            for level in range(7):
+                if level:
+                    directory = directory / ("n" * 100)
+                directory.mkdir()
+                os.chown(directory, 65534, 65534)
+            long_dirs[base] = directory
+        code, out = run("8-long-deny-paths", long_deny, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("write deny judges paths over 511 bytes", code == 0 and fixture == [
+            "GINUX_FIXTURE: long-mkdir=0",
+            "GINUX_FIXTURE: long-allowed-write=1",
+            "GINUX_FIXTURE: long-denied-write=-1",
+            "GINUX_FIXTURE: long-relative-write=1"]
+              and "GINUX_POLICY_PATH: requested=/tmp/long-denied/nnn" in out
+              and (long_dirs["long-allowed"] / "made/file").is_file()
+              and (long_dirs["long-allowed"] / "made/relative").is_file()
+              and not (long_dirs["long-denied"] / "file").exists(), code, out)
         # Every descriptor the supervisor tracks as the console, and the
         # vectored and positional writes on it, belong to device.console.write.
         denied_console = work / "denied-console-write.toml"
@@ -815,6 +989,20 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                                       "GINUX_FIXTURE: write-duplicate=2",
                                       "GINUX_FIXTURE: writev-console=2"]
                   and (work / "console-output").read_bytes().startswith(b"K\nK\nK\n"), code, out)
+
+        # fstat of a standard stream, and readlink of /proc/self/fd/0-2, are
+        # the virtual console's only for a descriptor tracked as the console
+        # (the console stdin). stdout is a pipe here, and in a child a pipe dup2'd over stdin is a FIFO and
+        # a closed stdout is EBADF, all from the kernel.
+        with open(work / "console-output", "w+b") as console:
+            code, out = run("7-fstat-std-streams", configured, stdin=console)
+            fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+            check("standard streams are virtual only for the console", code == 0
+                  and fixture == ["GINUX_FIXTURE: console-stdin-virtual=1",
+                                  "GINUX_FIXTURE: stdout-pipe-fifo=1",
+                                  "GINUX_FIXTURE: readlink-console=1",
+                                  "GINUX_FIXTURE: readlink-pipe-not-console=1",
+                                  "GINUX_FIXTURE: child-std-streams=7"], code, out)
 
         # The protected null (240) and console (241) descriptors survive every
         # call that would close, replace or mark them close-on-exec, with
