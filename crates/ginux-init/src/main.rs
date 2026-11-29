@@ -114,6 +114,7 @@ const SYS_FCNTL_HOST: usize = 72;
 const SYS_SCHED_SETAFFINITY_HOST: usize = 203;
 #[allow(dead_code)]
 const SYS_GETDENTS64_HOST: usize = 217;
+const SYS_OPENAT2_HOST: usize = 437;
 #[allow(dead_code)]
 const O_CREATE_HOST: usize = 0x40;
 const O_TRUNC_HOST: usize = 0x200;
@@ -11678,11 +11679,21 @@ fn supervise_native(
                     && registers.r8 == 0x400
                     && proc_link_source_fd.is_some() =>
             {
-                let result = native_link_tracee_fd_into_instance(
-                    host_pid,
-                    proc_link_source_fd.unwrap_or(usize::MAX),
-                    registers.r10 as usize,
-                );
+                // A descriptor whose file is outside the instance root, such
+                // as an inherited standard stream, gets no name inside it:
+                // EXDEV, as for a link across mounts. O_TMPFILE and unlinked
+                // files under the root have an instance path and link. The
+                // descriptor barrier keeps N from changing before the link.
+                let result = if !matches!(linkat_fd_source_len, Some(Some(_))) {
+                    -18
+                } else {
+                    native_link_tracee_fd_into_instance(
+                        host_pid,
+                        root_descriptor,
+                        proc_link_source_fd.unwrap_or(usize::MAX),
+                        registers.r10 as usize,
+                    )
+                };
                 write_all(b"emulate surface=virtual-proc-fd-link result=");
                 write_i64(result);
                 write_all(b"\n");
@@ -14306,11 +14317,35 @@ fn native_device_create_denied(
     config.device_create_denied(&resolved[..resolved_len])
 }
 
+/// The link a systemd propagation call asks for: `linkat(AT_FDCWD,
+/// "/proc/self/fd/N", AT_FDCWD, "/run/systemd/propagate/...",
+/// AT_SYMLINK_FOLLOW)` gives the file descriptor N names a new name in the
+/// instance. The root has no /proc, so the supervisor links N's file itself.
+///
+/// The destination is resolved beneath the instance root
+/// (`root_descriptor`), never through `/proc/<pid>/root`, whose walk resolves
+/// an absolute link against the supervisor's own root: a link the workload
+/// planted at `/run/systemd/propagate` would otherwise send the new name to a
+/// host directory. Its parent is opened with openat2 and RESOLVE_IN_ROOT,
+/// RESOLVE_NO_SYMLINKS and RESOLVE_NO_MAGICLINKS, so no link at all is
+/// followed on the way (ELOOP), and the last component is created in that
+/// directory, as linkat creates it: a link already there is EEXIST. A `.` or
+/// `..` component is refused (EPERM), as is a destination outside
+/// /run/systemd/propagate/. Every failure is an errno for the workload.
+#[inline(never)]
 fn native_link_tracee_fd_into_instance(
     host_pid: usize,
+    root_descriptor: usize,
     source_fd: usize,
     destination_address: usize,
 ) -> i64 {
+    const PREFIX: &[u8] = b"/run/systemd/propagate/";
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
     let mut source = [0u8; 96];
     let mut source_len = 0usize;
     if native_buffer_append(&mut source, &mut source_len, b"/proc/").is_none()
@@ -14329,55 +14364,82 @@ fn native_link_tracee_fd_into_instance(
         .is_none()
         || source_len >= source.len()
     {
-        return -22;
+        return -EINVAL;
     }
     source[source_len] = 0;
 
-    let mut instance_path = [0u8; 384];
-    let Some(instance_path_len) =
-        read_tracee_c_string(host_pid, destination_address, &mut instance_path)
+    // The path argument is replayed from the path snapshot, which holds at
+    // most PATH_MAX bytes with its NUL.
+    let mut destination = [0u8; NATIVE_PATH_MAX];
+    let Some(destination_len) =
+        read_tracee_c_string(host_pid, destination_address, &mut destination)
     else {
-        return -14;
+        return -EFAULT;
     };
-    if instance_path_len == 0
-        || instance_path[0] != b'/'
-        || !instance_path[..instance_path_len].starts_with(b"/run/systemd/propagate/")
+    // `.` and `..` would let the name leave the propagation directory.
+    if !destination[..destination_len].starts_with(PREFIX)
+        || destination[..destination_len]
+            .split(|byte| *byte == b'/')
+            .any(|component| component == b"." || component == b"..")
     {
-        return -1;
+        return -EPERM;
     }
-
-    let mut destination = [0u8; 512];
-    let mut destination_len = 0usize;
-    if native_buffer_append(&mut destination, &mut destination_len, b"/proc/").is_none()
-        || native_buffer_append_u32(
-            &mut destination,
-            &mut destination_len,
-            u32::try_from(host_pid).unwrap_or(u32::MAX),
-        )
-        .is_none()
-        || native_buffer_append(&mut destination, &mut destination_len, b"/root").is_none()
-        || native_buffer_append(
-            &mut destination,
-            &mut destination_len,
-            &instance_path[..instance_path_len],
-        )
-        .is_none()
-        || destination_len >= destination.len()
-    {
-        return -22;
+    // `run/systemd/propagate[/subdirectories]` NUL `leaf` NUL, in place.
+    let Some(separator) = destination[..destination_len]
+        .iter()
+        .rposition(|byte| *byte == b'/')
+    else {
+        return -EPERM;
+    };
+    if separator + 1 == destination_len {
+        return -2;
     }
-    destination[destination_len] = 0;
-
-    unsafe {
+    destination[separator] = 0;
+    let how = OpenHow {
+        // O_PATH | O_DIRECTORY | O_CLOEXEC
+        flags: 0x29_0000,
+        mode: 0,
+        // RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_IN_ROOT
+        resolve: 0x02 | 0x04 | 0x10,
+    };
+    // RESOLVE_IN_ROOT answers EAGAIN when a rename or mount raced the walk;
+    // it is tried again, and a walk that keeps racing is refused (EPERM). A
+    // kernel without openat2 (ENOSYS, before Linux 5.6) cannot confine the
+    // walk, so the link is not made: EXDEV, which linkat callers such as
+    // systemd take as "copy instead".
+    let mut parent = -11;
+    for _ in 0..3 {
+        parent = unsafe {
+            syscall4(
+                SYS_OPENAT2_HOST,
+                root_descriptor,
+                destination[1..].as_ptr() as usize,
+                &how as *const OpenHow as usize,
+                core::mem::size_of::<OpenHow>(),
+            )
+        };
+        if parent != -11 {
+            break;
+        }
+    }
+    match parent {
+        -11 => return -EPERM,
+        -38 => return -18,
+        error if error < 0 => return error as i64,
+        _ => {}
+    }
+    let result = unsafe {
         syscall5(
             ginux_core::SYS_LINKAT as usize,
             AT_FDCWD,
             source.as_ptr() as usize,
-            AT_FDCWD,
-            destination.as_ptr() as usize,
+            parent as usize,
+            destination[separator + 1..].as_ptr() as usize,
             0x400,
         ) as i64
-    }
+    };
+    let _ = unsafe { syscall1(SYS_CLOSE_HOST, parent as usize) };
+    result
 }
 
 fn native_fd_instance_target(host_pid: usize, fd: usize, output: &mut [u8]) -> Option<usize> {

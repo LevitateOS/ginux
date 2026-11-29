@@ -2356,6 +2356,43 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: proc-fd-link-allowed=",
                      call5(265, tmp_directory, (word)fd_path(path, "/proc/self/fd/", allowed),
                            (word)-100, (word)"/tmp/allowed-alias", 0));
+        /* Ginux makes the systemd propagation link beneath the instance root:
+         * a real directory there gets the new name, but a link at
+         * /run/systemd/propagate/escape to a host directory (named in
+         * /escape-target) cannot take it out of the root. */
+        print_result("GINUX_FIXTURE: propagate-link-allowed=",
+                     call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", allowed),
+                           (word)-100, (word)"/run/systemd/propagate/allowed-link", 0x400));
+        char escape[256];
+        long escape_length = -1, escape_file = call3(2, (word)"/escape-target", 0, 0);
+        if (escape_file >= 0) escape_length = call3(0, escape_file, (word)escape, sizeof escape - 1);
+        escape[escape_length > 0 ? escape_length : 0] = 0;
+        call3(88, (word)escape, (word)"/run/systemd/propagate/escape", 0);
+        print_result("GINUX_FIXTURE: propagate-link-escape=",
+                     call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", allowed),
+                           (word)-100, (word)"/run/systemd/propagate/escape/escaped", 0x400));
+        /* `..` in the destination is refused like a destination outside
+         * /run/systemd/propagate/, however far it climbs (here towards the
+         * host directory); an O_TMPFILE file still gets its name. */
+        char dotdot[512];
+        word dotdot_at = 0;
+        const char *dotdot_prefix = "/run/systemd/propagate";
+        while (*dotdot_prefix) dotdot[dotdot_at++] = *dotdot_prefix++;
+        for (int level = 0; level < 16; ++level) {
+            dotdot[dotdot_at++] = '/';
+            dotdot[dotdot_at++] = '.';
+            dotdot[dotdot_at++] = '.';
+        }
+        for (const char *part = escape; *part && dotdot_at < sizeof dotdot - 16;) dotdot[dotdot_at++] = *part++;
+        for (const char *part = "/dotdot"; *part;) dotdot[dotdot_at++] = *part++;
+        dotdot[dotdot_at] = 0;
+        print_result("GINUX_FIXTURE: propagate-link-dotdot=",
+                     call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", allowed),
+                           (word)-100, (word)dotdot, 0x400));
+        long tmpfile = call4(2, (word)"/tmp", 020200002 /* O_TMPFILE|O_RDWR */, 0600, 0);
+        print_result("GINUX_FIXTURE: propagate-link-tmpfile=",
+                     call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", tmpfile),
+                           (word)-100, (word)"/run/systemd/propagate/tmpfile-link", 0x400));
         return 0;
     }
     case '0': {
@@ -2490,6 +2527,10 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: executor-exec=",
                      executor > 0 && call4(61, executor, (word)&executor_status, 0, 0) == executor
                          ? (executor_status >> 8) & 0xff : -1);
+        /* stdin is a host file outside the root: it gets no name inside it. */
+        print_result("GINUX_FIXTURE: propagate-link-host-file=",
+                     call5(265, (word)-100, (word)"/proc/self/fd/0", (word)-100,
+                           (word)"/run/systemd/propagate/host-stdin", 0x400));
         return 0;
     }
     case 'K': {

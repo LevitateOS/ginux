@@ -564,7 +564,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # linkat of /proc/self/fd/N is judged by the file N names (through
         # an O_PATH link with AT_SYMLINK_FOLLOW, by the file the link
         # reaches), so a denied file gets no new writable name, not even
-        # through the systemd propagation link Ginux makes. With AT_FDCWD,
+        # through the systemd propagation link Ginux makes, which is made
+        # beneath the root and follows no link. With AT_FDCWD,
         # an empty path and AT_EMPTY_PATH the working directory is judged.
         # Every ioctl but a known query on a read-only descriptor of a denied
         # file is refused by Ginux (EPERM and a policy line), whether or not
@@ -587,6 +588,13 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # Ginux makes systemd's propagation links into /run/systemd/propagate.
         (root / "run/systemd/propagate").mkdir(parents=True, exist_ok=True)
         (root / "run/systemd/propagate").chmod(0o777)
+        # A host directory any user may write to, outside the root: the
+        # workload links /run/systemd/propagate/escape to it and asks for a
+        # propagation link through it, which must not land there.
+        escape_scratch = work / "escape-scratch"
+        escape_scratch.mkdir()
+        escape_scratch.chmod(0o1777)
+        (root / "escape-target").write_text(str(escape_scratch))
         code, out = run("2-deny-resolution", deny_config, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         # Inode flag ioctls reach the kernel for an allowed file: 0 where the
@@ -638,7 +646,11 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: empty-path-utimens-allowed=0",
                               "GINUX_FIXTURE: cwd-utimens-denied=-1",
                               "GINUX_FIXTURE: cwd-utimens-allowed=0",
-                              "GINUX_FIXTURE: proc-fd-link-allowed=0"]
+                              "GINUX_FIXTURE: proc-fd-link-allowed=0",
+                              "GINUX_FIXTURE: propagate-link-allowed=0",
+                              "GINUX_FIXTURE: propagate-link-escape=-40",
+                              "GINUX_FIXTURE: propagate-link-dotdot=-1",
+                              "GINUX_FIXTURE: propagate-link-tmpfile=0"]
               and "GINUX_POLICY_PATH: requested=/tmp/deny-dir-link/../escape" in out
               and sorted(p.name for p in (root / "denied").iterdir()) == ["file", "sub"]
               and (root / "denied/file").read_bytes() == b"protected"
@@ -659,7 +671,11 @@ port_forwards = ["udp/lo/18083/18081"]'''))
               and not os.path.lexists(root / "tmp/denied-alias-follow")
               and not os.path.lexists(root / "run/systemd/propagate/denied-alias")
               and (root / "tmp/allowed-alias").stat().st_ino
-              == (root / "tmp/allowed").stat().st_ino, code, out)
+              == (root / "tmp/allowed").stat().st_ino
+              and (root / "run/systemd/propagate/allowed-link").stat().st_ino
+              == (root / "tmp/allowed").stat().st_ino
+              and not any(escape_scratch.iterdir())
+              and (root / "run/systemd/propagate/tmpfile-link").is_file(), code, out)
 
         # git: pack-objects, a fork child with a pipe dup2'd onto 1 and 2,
         # closes stdout itself; fstat(1) then fails with EBADF, so git does
@@ -674,7 +690,15 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         (root / "usr/lib/systemd").mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / "usr/bin/bash", root / "usr/lib/systemd/systemd-executor")
         (root / "usr/lib/systemd/systemd-executor").chmod(0o755)
-        code, out = run("1-git-stdout", configured, stdin=subprocess.DEVNULL)
+        # stdin is a host file outside the root, on the root's filesystem.
+        (root / "run/systemd/propagate").mkdir(parents=True, exist_ok=True)
+        (root / "run/systemd/propagate").chmod(0o777)
+        host_stdin = work / "host-stdin-propagate"
+        host_stdin.write_bytes(b"host\n")
+        # Owned by the workload's identity, so the kernel alone would link it.
+        os.chown(host_stdin, 65534, 65534)
+        with host_stdin.open("rb") as stdin_file:
+            code, out = run("1-git-stdout", configured, stdin=stdin_file)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("fork children see their duplicated standard streams", code == 0
               and fixture == ["GINUX_FIXTURE: glibc-fork-child=255",
@@ -683,8 +707,10 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: readlink-console-stdin=1",
                               "GINUX_FIXTURE: readlink-pipe-console=0",
                               "GINUX_FIXTURE: fchmod-stdout-file=0",
-                              "GINUX_FIXTURE: executor-exec=42"]
-              and (root / "tmp/fchmod-stdout").stat().st_mode & 0o7777 == 0o600, code, out)
+                              "GINUX_FIXTURE: executor-exec=42",
+                              "GINUX_FIXTURE: propagate-link-host-file=-18"]
+              and (root / "tmp/fchmod-stdout").stat().st_mode & 0o7777 == 0o600
+              and not os.path.lexists(root / "run/systemd/propagate/host-stdin"), code, out)
 
         # A sibling thread dup2s a read-only file onto the number an O_TRUNC
         # reopen returns, in a loop: only the checked open file is truncated.

@@ -119,10 +119,33 @@ impl ImageRoot {
         path: &[u8],
         output: &mut [u8; MAX_PATH],
     ) -> Result<Option<(usize, bool)>, i64> {
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
         let mut name = [0; MAX_PATH + 1];
         let path = path.strip_prefix(b"/").ok_or(-22)?;
         name[..path.len()].copy_from_slice(path);
-        let fd = unsafe { syscall4(257, self.0, name.as_ptr() as usize, 0o2400000, 0) };
+        // O_RDONLY | O_NOFOLLOW | O_CLOEXEC, resolved beneath the root
+        // (RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS): a component replaced by
+        // an absolute link after the lookup resolves inside the image, not
+        // against the supervisor's root.
+        let how = OpenHow {
+            flags: 0o2400000,
+            mode: 0,
+            resolve: 0x10 | 0x02,
+        };
+        let fd = unsafe {
+            syscall4(
+                437,
+                self.0,
+                name.as_ptr() as usize,
+                &how as *const OpenHow as usize,
+                core::mem::size_of::<OpenHow>(),
+            )
+        };
         if fd < 0 {
             return Err(fd as i64);
         }
