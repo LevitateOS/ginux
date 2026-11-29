@@ -8701,22 +8701,14 @@ fn supervise_native(
                     registers.rsi as usize,
                     false,
                 ),
-                91 => {
-                    // The console has no instance path; any other descriptor,
-                    // standard streams included, is judged by its file.
-                    if native_fd_contains(
-                        &descriptor_tables[task.descriptor_table].console_fds,
-                        registers.rdi as u32 as usize,
-                    ) {
-                        false
-                    } else {
-                        let mut target = [0u8; NATIVE_PATH_MAX];
-                        native_fd_instance_target(host_pid, registers.rdi as usize, &mut target)
-                            .is_none_or(|length| {
-                                instance.config().filesystem_write_denied(&target[..length])
-                            })
-                    }
-                }
+                // The console has no instance path; any other descriptor,
+                // standard streams included, is judged by its file.
+                91 => native_fd_write_denied(
+                    instance.config(),
+                    host_pid,
+                    registers.rdi,
+                    console_descriptor(registers.rdi),
+                ),
                 257 if registers.rdx & 3 != 0
                     || registers.rdx & (O_CREATE_HOST | O_TRUNC_HOST) as u64 != 0 =>
                 {

@@ -2581,6 +2581,8 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: proc-fd-link-pipe=",
                      call5(265, (word)-100, (word)fd_path(pipe_path, "/proc/self/fd/", link_pipe[0]),
                            (word)-100, (word)"/tmp/pipe-link", 0));
+        /* Without a deny list fchmod of a pipe is the kernel's. */
+        print_result("GINUX_FIXTURE: fchmod-pipe=", call3(91, link_pipe[0], 0600, 0));
         /* stdin is a host file outside the root: it gets no name inside it. */
         print_result("GINUX_FIXTURE: propagate-link-host-file=",
                      call5(265, (word)-100, (word)"/proc/self/fd/0", (word)-100,
