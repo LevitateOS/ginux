@@ -2405,6 +2405,22 @@ long native_fixture_main(const word *stack)
                          round == 1 ? "GINUX_FIXTURE: grandchild=" : "GINUX_FIXTURE: fork-child=",
                          waited == pid && got ? (status >> 8) & 0xff : -1);
         }
+        /* readlink of /proc/self/fd/N answers /dev/console only for a
+         * descriptor tracked as the console: stdin, not the piped stdout. */
+        char link[64];
+        long count = call3(89, (word)"/proc/self/fd/0", (word)link, sizeof link);
+        print_result("GINUX_FIXTURE: readlink-console-stdin=",
+                     count == 12 && link[5] == 'c' && link[11] == 'e');
+        count = call3(89, (word)"/proc/self/fd/1", (word)link, sizeof link);
+        print_result("GINUX_FIXTURE: readlink-pipe-console=",
+                     count == 12 && link[5] == 'c' && link[11] == 'e');
+        /* fchmod of a real file on a standard stream reaches it. */
+        long saved = call3(32, 1, 0, 0);
+        long file = call4(2, (word)"/tmp/fchmod-stdout", 0x42 /* O_RDWR|O_CREAT */, 0644, 0);
+        call3(33, file, 1, 0);
+        long changed = call3(91, 1, 0600, 0);
+        call3(33, saved, 1, 0);
+        print_result("GINUX_FIXTURE: fchmod-stdout-file=", changed);
         return 0;
     }
     case 'K': {

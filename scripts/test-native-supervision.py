@@ -637,12 +637,19 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # console is the kernel's (a FIFO here), through fstat and through
         # newfstatat(fd, "", AT_EMPTY_PATH), for a glibc-style clone,
         # fork(2) and a grandchild that inherits the duplicates.
-        code, out = run("1-git-stdout", configured)
+        # readlink of /proc/self/fd/N is /dev/console only for the console
+        # (stdin), not for the piped stdout, and fchmod of a regular file
+        # duplicated onto stdout changes that file.
+        code, out = run("1-git-stdout", configured, stdin=subprocess.DEVNULL)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("fork children see their duplicated standard streams", code == 0
               and fixture == ["GINUX_FIXTURE: glibc-fork-child=255",
                               "GINUX_FIXTURE: grandchild=255",
-                              "GINUX_FIXTURE: fork-child=255"], code, out)
+                              "GINUX_FIXTURE: fork-child=255",
+                              "GINUX_FIXTURE: readlink-console-stdin=1",
+                              "GINUX_FIXTURE: readlink-pipe-console=0",
+                              "GINUX_FIXTURE: fchmod-stdout-file=0"]
+              and (root / "tmp/fchmod-stdout").stat().st_mode & 0o7777 == 0o600, code, out)
 
         # A sibling thread dup2s a read-only file onto the number an O_TRUNC
         # reopen returns, in a loop: only the checked open file is truncated.

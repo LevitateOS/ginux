@@ -9791,6 +9791,22 @@ fn supervise_native(
                                 count
                             })
                             .or_else(|| native_fd_instance_target(host_pid, fd, &mut target))
+                            .or_else(|| {
+                                // A descriptor of the caller with no instance
+                                // path is /dev/console only if it is tracked as
+                                // the console; any other one answers as the
+                                // readlinkat arm does for it.
+                                let link: &[u8] = if native_fd_contains(
+                                    &descriptor_tables[task.descriptor_table].console_fds,
+                                    fd,
+                                ) {
+                                    b"/dev/console"
+                                } else {
+                                    b"/memfd:ginux-instance"
+                                };
+                                target[..link.len()].copy_from_slice(link);
+                                Some(link.len())
+                            })
                     })
                     .or_else(|| native_virtual_kernel_link(path, task.virtual_id, &mut target));
                 let (address, capacity) = if syscall == 89 {
@@ -10719,7 +10735,10 @@ fn supervise_native(
             Action::Mediate
                 if mode == 3
                     && syscall == 91
-                    && (registers.rdi <= 2 || {
+                    && (native_fd_contains(
+                        &descriptor_tables[task.descriptor_table].console_fds,
+                        registers.rdi as u32 as usize,
+                    ) || {
                         let mut target = [0u8; 64];
                         native_fd_instance_target(host_pid, registers.rdi as usize, &mut target)
                             .is_some_and(|length| &target[..length] == b"/dev/console")
@@ -10984,7 +11003,14 @@ fn supervise_native(
                         host_pid,
                         registers.rdi as usize,
                         b"/proc/self/fd/2",
-                    )) =>
+                    ))
+                    && tracee_proc_self_fd_number(host_pid, registers.rdi as usize)
+                        .is_some_and(|fd| {
+                            native_fd_contains(
+                                &descriptor_tables[task.descriptor_table].console_fds,
+                                fd,
+                            )
+                        }) =>
             {
                 let target = b"/dev/console";
                 let count = core::cmp::min(target.len(), registers.rdx as usize);
