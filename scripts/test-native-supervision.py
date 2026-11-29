@@ -563,7 +563,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # linkat of /proc/self/fd/N is judged by the file N names (through
         # an O_PATH link with AT_SYMLINK_FOLLOW, by the file the link
         # reaches), so a denied file gets no new writable name, not even
-        # through the systemd propagation link Ginux makes.
+        # through the systemd propagation link Ginux makes. With AT_FDCWD,
+        # an empty path and AT_EMPTY_PATH the working directory is judged.
         deny_config = work / "deny.toml"
         deny_config.write_text(configured.read_text().replace(
             'create = ["/"]\n[contract.kernel]',
@@ -576,6 +577,9 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         (root / "denied/file").write_bytes(b"protected")
         (root / "denied/file").chmod(0o666)
         os.chown(root / "denied/file", 65534, 65534)
+        # Owned by the workload, so only the deny list refuses a change to
+        # the directory itself.
+        os.chown(root / "denied", 65534, 65534)
         # Ginux makes systemd's propagation links into /run/systemd/propagate.
         (root / "run/systemd/propagate").mkdir(parents=True, exist_ok=True)
         (root / "run/systemd/propagate").chmod(0o777)
@@ -604,6 +608,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: fchmod-stdin-denied=-1",
                               "GINUX_FIXTURE: empty-path-chmod-allowed=0",
                               "GINUX_FIXTURE: empty-path-utimens-allowed=0",
+                              "GINUX_FIXTURE: cwd-utimens-denied=-1",
+                              "GINUX_FIXTURE: cwd-utimens-allowed=0",
                               "GINUX_FIXTURE: proc-fd-link-allowed=0"]
               and "GINUX_POLICY_PATH: requested=/tmp/deny-dir-link/../escape" in out
               and sorted(p.name for p in (root / "denied").iterdir()) == ["file", "sub"]
@@ -611,6 +617,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
               and not (root / "tmp/into-denied").is_symlink()
               and (root / "tmp/renamed-link").is_symlink()
               and (root / "denied/file").stat().st_mode & 0o7777 == 0o666
+              and int((root / "denied").stat().st_mtime) != 1
+              and int((root / "tmp/cwd-allowed").stat().st_mtime) == 1
               and not os.path.lexists(root / "tmp/denied-alias")
               and not os.path.lexists(root / "tmp/denied-alias-follow")
               and not os.path.lexists(root / "run/systemd/propagate/denied-alias")

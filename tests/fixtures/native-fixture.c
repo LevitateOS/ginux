@@ -2282,6 +2282,17 @@ long native_fixture_main(const word *stack)
                      call4(452, allowed, (word)"", 0600, 0x1000));
         print_result("GINUX_FIXTURE: empty-path-utimens-allowed=",
                      call4(280, allowed, (word)"", 0, 0x1000));
+        /* With AT_FDCWD, an empty path and AT_EMPTY_PATH utimensat acts on
+         * the working directory, which is judged like any other target. */
+        static const long old_times[4] = {1, 0, 1, 0};
+        call3(80, (word)"/denied", 0, 0);
+        print_result("GINUX_FIXTURE: cwd-utimens-denied=",
+                     call4(280, (word)-100, (word)"", (word)old_times, 0x1000));
+        call3(83, (word)"/tmp/cwd-allowed", 0755, 0);
+        call3(80, (word)"/tmp/cwd-allowed", 0, 0);
+        print_result("GINUX_FIXTURE: cwd-utimens-allowed=",
+                     call4(280, (word)-100, (word)"", (word)old_times, 0x1000));
+        call3(80, (word)"/", 0, 0);
         /* An allowed file links through /proc/self/fd/N, olddirfd ignored. */
         print_result("GINUX_FIXTURE: proc-fd-link-allowed=",
                      call5(265, tmp_directory, (word)fd_path(path, "/proc/self/fd/", allowed),

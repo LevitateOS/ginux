@@ -8525,6 +8525,14 @@ fn supervise_native(
         } else {
             None
         };
+        // Whether a descriptor argument is the console, which has no instance
+        // path for the deny list to judge.
+        let console_descriptor = |fd: u64| {
+            native_fd_contains(
+                &descriptor_tables[task.descriptor_table].console_fds,
+                fd as u32 as usize,
+            )
+        };
         let path_policy_denied = mode == 3
             && !bootstrap_phase
             && match syscall {
@@ -8620,6 +8628,7 @@ fn supervise_native(
                     registers.rsi as usize,
                     registers.r10 & AT_SYMLINK_NOFOLLOW == 0,
                     registers.r10 & AT_EMPTY_PATH != 0,
+                    console_descriptor(registers.rdi),
                 ),
                 188 | 197 => native_write_path_denied(
                     instance.config(),
@@ -8637,13 +8646,19 @@ fn supervise_native(
                     registers.rdi as usize,
                     false,
                 ),
-                190 | 199 => {
-                    native_fd_write_denied(instance.config(), host_pid, registers.rdi as usize)
-                }
+                190 | 199 => native_fd_write_denied(
+                    instance.config(),
+                    host_pid,
+                    registers.rdi,
+                    console_descriptor(registers.rdi),
+                ),
                 // utimensat with a NULL path is futimens on the descriptor.
-                280 if registers.rsi == 0 => {
-                    native_fd_write_denied(instance.config(), host_pid, registers.rdi as usize)
-                }
+                280 if registers.rsi == 0 => native_fd_write_denied(
+                    instance.config(),
+                    host_pid,
+                    registers.rdi,
+                    console_descriptor(registers.rdi),
+                ),
                 280 => native_at_write_denied(
                     instance.config(),
                     root_descriptor,
@@ -8652,6 +8667,7 @@ fn supervise_native(
                     registers.rsi as usize,
                     registers.r10 & AT_SYMLINK_NOFOLLOW == 0,
                     registers.r10 & AT_EMPTY_PATH != 0,
+                    console_descriptor(registers.rdi),
                 ),
                 264 | 316 => {
                     native_write_path_denied(
@@ -8686,6 +8702,7 @@ fn supervise_native(
                         registers.rsi as usize,
                         registers.r8 & 0x400 != 0,
                         registers.r8 & AT_EMPTY_PATH != 0,
+                        console_descriptor(registers.rdi),
                     ) || native_write_path_denied(
                         instance.config(),
                         root_descriptor,
@@ -14014,27 +14031,49 @@ fn native_reopen_write_denied(config: &InstanceConfig, reopen: &NativeReopen) ->
 /// A write to the file the tracee's descriptor `fd` names (fsetxattr,
 /// futimens, an AT_EMPTY_PATH call), judged by that file's instance path; an
 /// unlinked file by its last path. With no deny entries this returns at once.
-/// A descriptor whose file has no instance path (a pipe, a socket, the
-/// console, a file outside the root) names nothing the deny list covers.
-fn native_fd_write_denied(config: &InstanceConfig, host_pid: usize, fd: usize) -> bool {
+/// A descriptor whose file has no instance path (a pipe, a socket, a file
+/// outside the root) cannot be judged and is denied, except the console
+/// (`console`), whose host file is never one the deny list covers.
+fn native_fd_write_denied(
+    config: &InstanceConfig,
+    host_pid: usize,
+    fd: u64,
+    console: bool,
+) -> bool {
     if config.filesystem_write_deny.as_slice().is_empty() {
         return false;
     }
-    native_fd_resolved_write_denied(config, host_pid, fd)
+    native_fd_resolved_write_denied(config, host_pid, Some(fd as u32), console)
 }
 
+/// native_fd_write_denied for descriptor `fd`, or for the caller's working
+/// directory when `fd` is None (AT_FDCWD with an empty path).
 #[inline(never)]
-fn native_fd_resolved_write_denied(config: &InstanceConfig, host_pid: usize, fd: usize) -> bool {
+fn native_fd_resolved_write_denied(
+    config: &InstanceConfig,
+    host_pid: usize,
+    fd: Option<u32>,
+    console: bool,
+) -> bool {
     let mut target = [0u8; NATIVE_PATH_MAX];
-    let Some(length) = native_fd_instance_target(host_pid, fd, &mut target) else {
-        return false;
+    let resolved = match fd {
+        Some(fd) => native_fd_instance_target(host_pid, fd as usize, &mut target),
+        None => native_proc_link_instance_target(host_pid, b"/cwd", &mut target),
+    };
+    let Some(length) = resolved else {
+        return !console;
     };
     let target = &target[..length];
     let target = target.strip_suffix(b" (deleted)").unwrap_or(target);
     let denied = config.filesystem_write_denied(target);
     if denied {
-        write_all(b"GINUX_POLICY_PATH: requested=fd:");
-        write_u64(fd as u64);
+        match fd {
+            Some(fd) => {
+                write_all(b"GINUX_POLICY_PATH: requested=fd:");
+                write_u64(fd as u64);
+            }
+            None => write_all(b"GINUX_POLICY_PATH: requested=cwd"),
+        }
         write_all(b" resolved=");
         write_all(target);
         write_all(b"\n");
@@ -14044,8 +14083,9 @@ fn native_fd_resolved_write_denied(config: &InstanceConfig, host_pid: usize, fd:
 
 /// A write through `dirfd` and a path (native_write_path_denied). With
 /// AT_EMPTY_PATH and an empty path the call acts on the file `dirfd` names,
-/// which is judged instead (native_fd_write_denied); an empty path without it
-/// stays unresolvable and is denied.
+/// or on the working directory for AT_FDCWD, which is judged instead
+/// (native_fd_write_denied; `console` is whether `dirfd` is the console); an
+/// empty path without it stays unresolvable and is denied.
 #[allow(clippy::too_many_arguments)]
 fn native_at_write_denied(
     config: &InstanceConfig,
@@ -14055,12 +14095,17 @@ fn native_at_write_denied(
     address: usize,
     follow_final: bool,
     empty_path: bool,
+    console: bool,
 ) -> bool {
     if config.filesystem_write_deny.as_slice().is_empty() {
         return false;
     }
     if empty_path && tracee_string_equals(host_pid, address, b"") {
-        return native_fd_resolved_write_denied(config, host_pid, dirfd as u32 as usize);
+        return if dirfd as u32 == AT_FDCWD as u32 {
+            native_fd_resolved_write_denied(config, host_pid, None, false)
+        } else {
+            native_fd_resolved_write_denied(config, host_pid, Some(dirfd as u32), console)
+        };
     }
     native_write_path_resolved_denied(
         config,
