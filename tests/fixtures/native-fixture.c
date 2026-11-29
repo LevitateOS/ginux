@@ -2393,6 +2393,25 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: propagate-link-tmpfile=",
                      call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", tmpfile),
                            (word)-100, (word)"/run/systemd/propagate/tmpfile-link", 0x400));
+        /* Binding an AF_UNIX socket to a path creates its inode there: a
+         * denied path, also relative to a denied cwd, is refused; an allowed
+         * one is bound. */
+        struct unix_address { unsigned short family; char path[108]; };
+        static const struct unix_address unix_denied = {1, "/denied/sock"},
+                                         unix_relative = {1, "relative.sock"},
+                                         unix_allowed = {1, "/tmp/allowed.sock"};
+        print_result("GINUX_FIXTURE: unix-bind-denied=",
+                     call3(49, call3(41, 1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0),
+                           (word)&unix_denied, sizeof unix_denied));
+        call3(80, (word)"/denied", 0, 0);
+        print_result("GINUX_FIXTURE: unix-bind-relative-denied=",
+                     call3(49, call3(41, 1, 1, 0), (word)&unix_relative, sizeof unix_relative));
+        call3(80, (word)"/", 0, 0);
+        print_result("GINUX_FIXTURE: unix-bind-allowed=",
+                     call3(49, call3(41, 1, 1, 0), (word)&unix_allowed, sizeof unix_allowed));
+        static const struct unix_address unix_abstract = {1, "\0ginux-abstract"};
+        print_result("GINUX_FIXTURE: unix-bind-abstract=",
+                     call3(49, call3(41, 1, 1, 0), (word)&unix_abstract, 18));
         return 0;
     }
     case '0': {

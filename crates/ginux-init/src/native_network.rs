@@ -215,6 +215,52 @@ impl Pending {
         Ok(pending)
     }
 
+    /// Snapshot the address of a connect or bind of an AF_UNIX socket, so
+    /// what is judged (unix_path) is what the kernel uses: the call is
+    /// replayed from the private mapping. The address is classified from the
+    /// snapshot only, never from the caller's memory, which a thread sharing
+    /// the address space may rewrite.
+    pub fn snapshot_unix_address(
+        pid: usize,
+        slot: usize,
+        regs: &UserRegs,
+        buffer: &mut Buffer,
+    ) -> Result<Self, i64> {
+        if !matches!(regs.orig_rax, SYS_CONNECT | SYS_BIND) {
+            return Err(-EINVAL);
+        }
+        if regs.rsi == 0 || !(3..=MAX_SOCKADDR as u64).contains(&regs.rdx) {
+            return Err(-EINVAL);
+        }
+        buffer.reset();
+        let mut pending = Self {
+            phase: Phase::Map,
+            original_syscall: regs.orig_rax,
+            original: arguments(regs),
+            rip: regs.rip,
+            address: BASE + slot as u64 * STRIDE,
+            ..Self::empty()
+        };
+        let offset = buffer.copy_from_tracee(pid, regs.rsi, regs.rdx as usize, 8)?;
+        pending.message_count = 1;
+        pending.sockaddr_offset = offset;
+        pending.replay[0] = [regs.rdi, pending.address + offset as u64, regs.rdx, 0, 0, 0];
+        Ok(pending)
+    }
+
+    /// The filesystem path of a snapshotted AF_UNIX address
+    /// (snapshot_unix_address): `sun_path` up to its first NUL, as the kernel
+    /// reads it. None for an abstract name or another address family.
+    pub fn unix_path<'a>(&self, buffer: &'a Buffer) -> Option<&'a [u8]> {
+        let end = self.sockaddr_offset + self.original[2] as usize;
+        let address = buffer.bytes.get(self.sockaddr_offset..end)?;
+        if address.len() < 3 || u16::from_ne_bytes([address[0], address[1]]) != 1 || address[2] == 0
+        {
+            return None;
+        }
+        address[2..].split(|byte| *byte == 0).next()
+    }
+
     pub fn sockaddr_word(&self) -> u64 {
         self.sockaddr_word
     }

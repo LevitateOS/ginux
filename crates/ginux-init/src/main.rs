@@ -6972,6 +6972,23 @@ fn supervise_native(
             let syscall = registers.orig_rax;
             let requested_filesystem_lease = if task.filesystem_wait.is_waiting() {
                 task.filesystem_wait
+            } else if mode == 3
+                && syscall == 49
+                && !instance
+                    .config()
+                    .filesystem_write_deny
+                    .as_slice()
+                    .is_empty()
+                && native_socket_family(
+                    &descriptor_tables[task.descriptor_table],
+                    &socket_objects,
+                    registers.rdi,
+                ) == Some(1)
+            {
+                // A bind of an AF_UNIX socket creates a name the deny list
+                // judges; like the other namespace changes it holds the
+                // exclusive generation from the check to its exit.
+                ginux_fs_policy::namespace_commit::Lease::Write
             } else {
                 ginux_fs_policy::namespace_commit::lease_for(syscall)
             };
@@ -8152,22 +8169,47 @@ fn supervise_native(
         {
             task.pending_getsockname = registers.rsi as usize;
         }
+        // A connect or bind of an AF_UNIX socket (by the family Ginux tracked
+        // for the socket, not by the caller's address) is copied once and
+        // replayed from that copy; the copy alone decides whether it names a
+        // filesystem path, the only kind allowed, and that path is what the
+        // deny list judges for a bind.
+        let mut unix_address = None;
         if shared_network && matches!(syscall, 42 | 49) {
             let socket_family = native_socket_family(
                 &descriptor_tables[task.descriptor_table],
                 &socket_objects,
                 registers.rdi,
             );
-            if socket_family == Some(1)
-                && !native_unix_address_allowed(host_pid, registers.rsi as usize, registers.rdx)
-            {
+            let unix_error = if socket_family != Some(1) {
+                None
+            } else if !(3..=110).contains(&registers.rdx) {
+                Some(-EPERM)
+            } else {
+                match native_network::Pending::snapshot_unix_address(
+                    host_pid,
+                    task_index,
+                    &registers,
+                    &mut network_buffers[task_index],
+                ) {
+                    Ok(snapshot) if snapshot.unix_path(&network_buffers[task_index]).is_some() => {
+                        unix_address = Some(snapshot);
+                        None
+                    }
+                    Ok(_) => Some(-EPERM),
+                    Err(error) => Some(error),
+                }
+            };
+            if let Some(error) = unix_error {
                 write_all(b"emulate surface=unsupported-unix-address length=");
                 write_u64(registers.rdx);
-                write_all(b" result=-1\n");
+                write_all(b" result=");
+                write_i64(error);
+                write_all(b"\n");
                 registers.orig_rax = u64::MAX;
                 task.awaiting_exit = true;
                 task.override_exit = true;
-                task.override_result = -EPERM;
+                task.override_result = error;
                 tasks[task_index] = Some(task);
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
@@ -8803,6 +8845,18 @@ fn supervise_native(
                     registers.rdx as usize,
                     false,
                 ),
+                // A bind of an AF_UNIX socket to a path creates the socket's
+                // inode there: judged from the copied address.
+                49 => unix_address.as_ref().is_some_and(|snapshot| {
+                    native_write_name_denied(
+                        instance.config(),
+                        root_descriptor,
+                        host_pid,
+                        snapshot
+                            .unix_path(&network_buffers[task_index])
+                            .unwrap_or_default(),
+                    )
+                }),
                 _ => false,
             };
         let setid_policy_denied = mode == 3
@@ -11983,6 +12037,17 @@ fn supervise_native(
                         continue;
                     }
                 }
+                if let Some(snapshot) = unix_address {
+                    // The call replays the address that was judged.
+                    task.network_call = snapshot;
+                    if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
+                        native_fail(instance, pid, b"native Unix-address mask block failed");
+                    }
+                    task.network_call.map(&mut registers);
+                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
+                        native_fail(instance, pid, b"native Unix-address snapshot setup failed");
+                    }
+                }
                 write_all(b"mediate surface=");
                 line(balanced_surface_name(if mode == 3 {
                     systemd_surface(syscall, shared_network)
@@ -12647,20 +12712,6 @@ fn native_bind_socket_source(pid: usize, fd: i64, source: [u8; 4]) -> bool {
     let _ = unsafe { syscall1(SYS_CLOSE_HOST, duplicate as usize) };
     let _ = unsafe { syscall1(SYS_CLOSE_HOST, pidfd as usize) };
     result == 0
-}
-
-fn native_unix_address_allowed(pid: usize, address: usize, length: u64) -> bool {
-    if address == 0 || !(3..=110).contains(&length) {
-        return false;
-    }
-    let mut socket_address = [0u8; 110];
-    let length = length as usize;
-    if !read_tracee_bytes(pid, address, &mut socket_address[..length])
-        || u16::from_ne_bytes([socket_address[0], socket_address[1]]) != 1
-    {
-        return false;
-    }
-    socket_address[2] != 0
 }
 
 fn native_sockaddr_with_port(word: u64, port: u16) -> u64 {
@@ -14254,6 +14305,58 @@ fn native_at_write_denied(
         address,
         follow_final,
     )
+}
+
+/// Whether creating the name `name`, a path already copied from the tracee
+/// (an AF_UNIX bind address), is refused by the deny list. It is judged as
+/// native_write_path_denied judges a path argument that acts on the final
+/// name: relative to the caller's cwd, resolved in the instance root without
+/// following its last component. A name that cannot be resolved is denied.
+/// With no deny entries this returns at once.
+#[inline(never)]
+fn native_write_name_denied(
+    config: &InstanceConfig,
+    root_descriptor: usize,
+    host_pid: usize,
+    name: &[u8],
+) -> bool {
+    if config.filesystem_write_deny.as_slice().is_empty() {
+        return false;
+    }
+    if name.is_empty() {
+        return true;
+    }
+    let mut path = [0u8; 2 * NATIVE_PATH_MAX];
+    let mut length = 0usize;
+    if name[0] != b'/' {
+        let mut base = [0u8; NATIVE_PATH_MAX];
+        let Some(base_len) = native_proc_link_instance_target(host_pid, b"/cwd", &mut base) else {
+            return true;
+        };
+        if native_buffer_append(&mut path, &mut length, &base[..base_len]).is_none()
+            || native_buffer_append(&mut path, &mut length, b"/").is_none()
+        {
+            return true;
+        }
+    }
+    if native_buffer_append(&mut path, &mut length, name).is_none() {
+        return true;
+    }
+    let mut resolved = [0u8; NATIVE_PATH_MAX + 1];
+    let Some(resolved_len) =
+        native_resolve_instance_path(root_descriptor, &path[..length], false, &mut resolved)
+    else {
+        return true;
+    };
+    let denied = config.filesystem_write_denied(&resolved[..resolved_len]);
+    if denied {
+        write_all(b"GINUX_POLICY_PATH: requested=");
+        write_all(&path[..length]);
+        write_all(b" resolved=");
+        write_all(&resolved[..resolved_len]);
+        write_all(b"\n");
+    }
+    denied
 }
 
 fn native_setid_path_denied(

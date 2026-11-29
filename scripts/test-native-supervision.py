@@ -5,6 +5,7 @@ import array
 import fcntl
 import resource
 import socket
+import stat
 import threading
 from pathlib import Path
 import shutil
@@ -565,16 +566,20 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # an O_PATH link with AT_SYMLINK_FOLLOW, by the file the link
         # reaches), so a denied file gets no new writable name, not even
         # through the systemd propagation link Ginux makes, which is made
-        # beneath the root and follows no link. With AT_FDCWD,
+        # beneath the root and follows no link. An AF_UNIX bind is a create.
+        # With AT_FDCWD,
         # an empty path and AT_EMPTY_PATH the working directory is judged.
         # Every ioctl but a known query on a read-only descriptor of a denied
         # file is refused by Ginux (EPERM and a policy line), whether or not
         # the filesystem supports it; queries and pipe ioctls pass.
         deny_config = work / "deny.toml"
+        # The shared network backend lets the workload make AF_UNIX sockets.
         deny_config.write_text(configured.read_text().replace(
             'create = ["/"]\n[contract.kernel]',
-            'create = ["/"]\ndeny = ["/denied"]\n[contract.kernel]'))
-        if 'deny = ["/denied"]' not in deny_config.read_text():
+            'create = ["/"]\ndeny = ["/denied"]\n[contract.kernel]').replace(
+            '[network]\nbackend = "none"', '[network]\nbackend = "shared"'))
+        if ('deny = ["/denied"]' not in deny_config.read_text()
+                or 'backend = "shared"' not in deny_config.read_text()):
             raise RuntimeError("deny config not derived")
         (root / "denied/sub").mkdir(parents=True)
         (root / "denied").chmod(0o777)
@@ -650,7 +655,11 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: propagate-link-allowed=0",
                               "GINUX_FIXTURE: propagate-link-escape=-40",
                               "GINUX_FIXTURE: propagate-link-dotdot=-1",
-                              "GINUX_FIXTURE: propagate-link-tmpfile=0"]
+                              "GINUX_FIXTURE: propagate-link-tmpfile=0",
+                              "GINUX_FIXTURE: unix-bind-denied=-1",
+                              "GINUX_FIXTURE: unix-bind-relative-denied=-1",
+                              "GINUX_FIXTURE: unix-bind-allowed=0",
+                              "GINUX_FIXTURE: unix-bind-abstract=-1"]
               and "GINUX_POLICY_PATH: requested=/tmp/deny-dir-link/../escape" in out
               and sorted(p.name for p in (root / "denied").iterdir()) == ["file", "sub"]
               and (root / "denied/file").read_bytes() == b"protected"
@@ -675,7 +684,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
               and (root / "run/systemd/propagate/allowed-link").stat().st_ino
               == (root / "tmp/allowed").stat().st_ino
               and not any(escape_scratch.iterdir())
-              and (root / "run/systemd/propagate/tmpfile-link").is_file(), code, out)
+              and (root / "run/systemd/propagate/tmpfile-link").is_file()
+              and stat.S_ISSOCK((root / "tmp/allowed.sock").lstat().st_mode), code, out)
 
         # git: pack-objects, a fork child with a pipe dup2'd onto 1 and 2,
         # closes stdout itself; fstat(1) then fails with EBADF, so git does
