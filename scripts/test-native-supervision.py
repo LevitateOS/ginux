@@ -639,7 +639,11 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # fork(2) and a grandchild that inherits the duplicates.
         # readlink of /proc/self/fd/N is /dev/console only for the console
         # (stdin), not for the piped stdout, and fchmod of a regular file
-        # duplicated onto stdout changes that file.
+        # duplicated onto stdout changes that file. An exec of
+        # /proc/self/fd/N runs the systemd executor, here a fixture copy.
+        (root / "usr/lib/systemd").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / "usr/bin/bash", root / "usr/lib/systemd/systemd-executor")
+        (root / "usr/lib/systemd/systemd-executor").chmod(0o755)
         code, out = run("1-git-stdout", configured, stdin=subprocess.DEVNULL)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("fork children see their duplicated standard streams", code == 0
@@ -648,7 +652,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: fork-child=255",
                               "GINUX_FIXTURE: readlink-console-stdin=1",
                               "GINUX_FIXTURE: readlink-pipe-console=0",
-                              "GINUX_FIXTURE: fchmod-stdout-file=0"]
+                              "GINUX_FIXTURE: fchmod-stdout-file=0",
+                              "GINUX_FIXTURE: executor-exec=42"]
               and (root / "tmp/fchmod-stdout").stat().st_mode & 0o7777 == 0o600, code, out)
 
         # A sibling thread dup2s a read-only file onto the number an O_TRUNC

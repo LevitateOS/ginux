@@ -2358,6 +2358,11 @@ long native_fixture_main(const word *stack)
          * round 1 has that child fork a grandchild that inherits the
          * duplicated descriptors and does the work, round 2 is fork(2). */
         static int tid;
+        /* The exec at the end, rewritten to the systemd executor (a copy of
+         * this fixture), runs this scenario again with "executor-probe". */
+        const char *probe = "executor-probe", *argument = stack[0] > 1 ? (const char *)stack[2] : "";
+        while (*probe && *argument == *probe) ++argument, ++probe;
+        if (*probe == 0 && *argument == 0) return 42;
         for (int round = 0; round < 3; ++round) {
             int pipe[2] = {-1, -1};
             if (call3(293, (word)pipe, 0x80000 /* O_CLOEXEC */, 0) != 0) return 82;
@@ -2421,6 +2426,21 @@ long native_fixture_main(const word *stack)
         long changed = call3(91, 1, 0600, 0);
         call3(33, saved, 1, 0);
         print_result("GINUX_FIXTURE: fchmod-stdout-file=", changed);
+        /* systemd execs its executor through /proc/self/fd/N; Ginux runs
+         * /usr/lib/systemd/systemd-executor instead. */
+        long executor = call3(57, 0, 0, 0);
+        if (executor == 0) {
+            char executor_path[48];
+            word probe_argv[] = {(word)"/usr/bin/bash", (word)"executor-probe", 0},
+                 probe_env[] = {0};
+            call3(59, (word)fd_path(executor_path, "/proc/self/fd/", fd), (word)probe_argv,
+                  (word)probe_env);
+            call3(231, 90, 0, 0);
+        }
+        int executor_status = 0;
+        print_result("GINUX_FIXTURE: executor-exec=",
+                     executor > 0 && call4(61, executor, (word)&executor_status, 0, 0) == executor
+                         ? (executor_status >> 8) & 0xff : -1);
         return 0;
     }
     case 'K': {

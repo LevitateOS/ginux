@@ -9244,23 +9244,24 @@ fn supervise_native(
                 }
             }
             Action::Mediate if reopen.as_ref().and_then(NativeReopen::by_path).is_some() => {
-                // A read-only reopen of a linked file opens its path. A
-                // sibling may rewrite the copy below the stack before the
-                // kernel reads it, but the open is read-only, as any open
-                // the caller could make with that path itself.
+                // A read-only reopen of a linked file opens its path,
+                // installed in the call's read-only replay mapping. It is
+                // absolute, so openat's dirfd is ignored.
                 let path = reopen
                     .as_ref()
                     .and_then(NativeReopen::by_path)
                     .unwrap_or(b"/\0");
-                let path_address = (registers.rsp as usize).saturating_sub(640);
-                let translated = write_tracee_bytes(host_pid, path_address, path);
-                if !translated {
+                if task
+                    .path_call
+                    .install_translated_c_string(
+                        host_pid,
+                        if syscall == 2 { 0 } else { 1 },
+                        path,
+                        &mut registers,
+                    )
+                    .is_err()
+                {
                     native_fail(instance, pid, b"native proc fd open translation failed");
-                }
-                if syscall == 2 {
-                    registers.rdi = path_address as u64;
-                } else {
-                    registers.rsi = path_address as u64;
                 }
                 write_all(b"mediate surface=virtual-proc-fd result=pending\n");
                 task.awaiting_exit = true;
@@ -10927,12 +10928,14 @@ fn supervise_native(
                     && tracee_decimal_fd_path(host_pid, registers.rdi as usize) =>
             {
                 let executor = b"/usr/lib/systemd/systemd-executor\0";
-                let path_address = (registers.rsp as usize).saturating_sub(256);
-                if !write_tracee_bytes(host_pid, path_address, executor) {
+                if task
+                    .path_call
+                    .install_translated_c_string(host_pid, 0, executor, &mut registers)
+                    .is_err()
+                {
                     native_fail(instance, pid, b"native executor path translation failed");
                 }
                 write_all(b"translate surface=immutable-systemd-executor result=pending\n");
-                registers.rdi = path_address as u64;
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
@@ -14682,11 +14685,11 @@ impl NativeReopen {
     /// the instance root opens: a new open file, as on Linux. Every other
     /// reopen, and every reopen with write intent, is a copy of N
     /// (native_reopen_copy), which cannot exceed N's own access and does not
-    /// depend on the deny list. The path is written below the caller's stack
-    /// (at most 512 bytes there), so a longer one is a copy too.
+    /// depend on the deny list. The path, NUL included, fits the replay
+    /// mapping's translated string (native_path).
     fn by_path(&self) -> Option<&[u8]> {
         let length = self.target_len?;
-        (!self.write_intent() && length < 512 && !self.target[..length].ends_with(b" (deleted)"))
+        (!self.write_intent() && !self.target[..length].ends_with(b" (deleted)"))
             .then(|| &self.target[..=length])
     }
 }
