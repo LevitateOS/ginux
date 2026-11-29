@@ -63,7 +63,8 @@ def layer_tar(fixture):
         add("usr/bin/bash", tarfile.REGTYPE, 0o755, Path(fixture).read_bytes())
         # `native-hook` runs hooks as `/bin/sh -c COMMAND`. The image has no
         # shell, so the fixture stands in for it: it ignores its arguments and
-        # exits with the scenario's code (81 for "Z"), so the hook fails for
+        # exits with the scenario's code (81 for "9", an unknown selector
+        # that reaches the fixture's default arm), so the hook fails for
         # that reason and not because /bin/sh is missing (127).
         add("bin/sh", tarfile.REGTYPE, 0o755, Path(fixture).read_bytes())
         add("scenario", tarfile.REGTYPE, 0o644, b"w")
@@ -332,7 +333,7 @@ def main():
               and not Path("/var/lib/ginux/instances", name).exists())
 
         # start --wait: the workload's code, nothing on stdout.
-        for scenario, expected in (("w", 0), ("Z", 81)):
+        for scenario, expected in (("w", 0), ("9", 81)):
             set_scenario(name, scenario)
             code, out, err = ginux("start", name, "--wait")
             current = status(name)
@@ -502,7 +503,8 @@ def main():
             check("CLI-injected bytes", archive.extractfile("more/cli/note.txt").read() == INJECT_NOTE)
 
         # A pre-boot hook that fails with failure = "stop": supervisor-error.
-        # The hook shell is the fixture as /bin/sh, which exits 81 for "Z".
+        # The hook shell is the fixture as /bin/sh, which exits 81 for "9" (an unknown
+        # selector: the fixture's default arm).
         hooked = "lifecycle-hook"
         code, out, err = ginux("import", hooked, str(hook_recipe))
         check("second import of the same image", code == 0, code, out, err)
@@ -510,7 +512,7 @@ def main():
               base.is_dir() == reflink
               and os.stat(state / "instances" / hooked / "root/usr/bin/bash").st_ino
               != os.stat(state / "instances" / name / "root/usr/bin/bash").st_ino, base)
-        set_scenario(hooked, "Z")
+        set_scenario(hooked, "9")
         code, out, err = ginux("start", hooked, "--wait", umask=0o022)
         check("failing stop hook exits 70", code == 70 and out == b""
               and status(hooked)["outcome"] == SUPERVISOR_ERROR, code, err, status(hooked))
@@ -586,9 +588,10 @@ def main():
               and "ginux: audit log truncated" not in err
               and "ginux: runtime outcome record: present" in shown,
               code, out, err, audit_text)
-        # A failing workload (81 for "Z"): the console bytes, then the audit
+        # A failing workload (81 for "9", an unknown selector that hits the
+        # fixture's default arm): the console bytes, then the audit
         # log tail on standard error.
-        set_scenario(late, "Z")
+        set_scenario(late, "9")
         code, out, err = ginux("start", late, "--wait", "--stream-console")
         audit_bytes = (late_directory / "audit.log").read_bytes()
         check("a failing streamed run keeps its status and adds the audit tail", code == 81
