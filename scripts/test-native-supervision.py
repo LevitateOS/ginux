@@ -707,7 +707,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # an O_PATH link with AT_SYMLINK_FOLLOW, by the file the link
         # reaches), so a denied file gets no new writable name, not even
         # through the systemd propagation link Ginux makes, which is made
-        # beneath the root and follows no link. An AF_UNIX bind is a create.
+        # beneath the root and follows no link. An AF_UNIX bind is a create,
+        # also on a socketpair end, which Ginux does not track.
         # With AT_FDCWD,
         # an empty path and AT_EMPTY_PATH the working directory is judged.
         # Every ioctl but a known query on a read-only descriptor of a denied
@@ -803,7 +804,10 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: unix-bind-denied=-1",
                               "GINUX_FIXTURE: unix-bind-relative-denied=-1",
                               "GINUX_FIXTURE: unix-bind-allowed=0",
-                              "GINUX_FIXTURE: unix-bind-abstract=-1"]
+                              "GINUX_FIXTURE: unix-bind-abstract=-1",
+                              "GINUX_FIXTURE: unix-pair-bind-denied=-1",
+                              "GINUX_FIXTURE: unix-pair-bind-allowed=0",
+                              "GINUX_FIXTURE: unix-pair-bind-abstract=-1"]
               and "GINUX_POLICY_PATH: requested=/tmp/deny-dir-link/../escape" in out
               and sorted(p.name for p in (root / "denied").iterdir()) == denied_names
               and {"file", "sub"} <= set(denied_names)
@@ -830,7 +834,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
               == (root / "tmp/allowed").stat().st_ino
               and not any(escape_scratch.iterdir())
               and (root / "run/systemd/propagate/tmpfile-link").is_file()
-              and stat.S_ISSOCK((root / "tmp/allowed.sock").lstat().st_mode), code, out)
+              and stat.S_ISSOCK((root / "tmp/allowed.sock").lstat().st_mode)
+              and stat.S_ISSOCK((root / "tmp/pair.sock").lstat().st_mode), code, out)
 
         # git: pack-objects, a fork child with a pipe dup2'd onto 1 and 2,
         # closes stdout itself; fstat(1) then fails with EBADF, so git does

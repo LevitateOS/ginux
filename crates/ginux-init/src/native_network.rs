@@ -215,7 +215,7 @@ impl Pending {
         Ok(pending)
     }
 
-    /// Snapshot the address of a connect or bind of an AF_UNIX socket, so
+    /// Snapshot the address of a connect or bind that may be AF_UNIX, so
     /// what is judged (unix_path) is what the kernel uses: the call is
     /// replayed from the private mapping. The address is classified from the
     /// snapshot only, never from the caller's memory, which a thread sharing
@@ -229,7 +229,10 @@ impl Pending {
         if !matches!(regs.orig_rax, SYS_CONNECT | SYS_BIND) {
             return Err(-EINVAL);
         }
-        if regs.rsi == 0 || !(3..=MAX_SOCKADDR as u64).contains(&regs.rdx) {
+        if regs.rsi == 0 {
+            return Err(-EFAULT);
+        }
+        if !(2..=MAX_SOCKADDR as u64).contains(&regs.rdx) {
             return Err(-EINVAL);
         }
         buffer.reset();
@@ -259,6 +262,16 @@ impl Pending {
             return None;
         }
         address[2..].split(|byte| *byte == 0).next()
+    }
+
+    /// Whether a snapshotted address (snapshot_unix_address) is of the
+    /// AF_UNIX family, a filesystem path, an abstract name or an autobind.
+    pub fn unix_family(&self, buffer: &Buffer) -> bool {
+        let start = self.sockaddr_offset;
+        buffer
+            .bytes
+            .get(start..start + 2)
+            .is_some_and(|family| u16::from_ne_bytes([family[0], family[1]]) == 1)
     }
 
     pub fn sockaddr_word(&self) -> u64 {

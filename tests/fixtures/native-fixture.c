@@ -2634,6 +2634,20 @@ long native_fixture_main(const word *stack)
         static const struct unix_address unix_abstract = {1, "\0ginux-abstract"};
         print_result("GINUX_FIXTURE: unix-bind-abstract=",
                      call3(49, call3(41, 1, 1, 0), (word)&unix_abstract, 18));
+        /* A socketpair end is no socket Ginux tracks: its bind is judged
+         * the same, and in the host's network namespace it gets no abstract
+         * name either. */
+        static const struct unix_address pair_denied = {1, "/denied/pair.sock"},
+                                         pair_allowed = {1, "/tmp/pair.sock"};
+        int unix_pair[2] = {-1, -1}, abstract_pair[2] = {-1, -1};
+        call4(53, 1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0, (word)unix_pair);
+        call4(53, 1, 5 /* SOCK_SEQPACKET */, 0, (word)abstract_pair);
+        print_result("GINUX_FIXTURE: unix-pair-bind-denied=",
+                     call3(49, unix_pair[0], (word)&pair_denied, sizeof pair_denied));
+        print_result("GINUX_FIXTURE: unix-pair-bind-allowed=",
+                     call3(49, unix_pair[1], (word)&pair_allowed, sizeof pair_allowed));
+        print_result("GINUX_FIXTURE: unix-pair-bind-abstract=",
+                     call3(49, abstract_pair[0], (word)&unix_abstract, 18));
         return 0;
     }
     case '0': {

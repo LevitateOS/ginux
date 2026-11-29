@@ -6979,14 +6979,18 @@ fn supervise_native(
                     .filesystem_write_deny
                     .as_slice()
                     .is_empty()
-                && native_socket_family(
-                    &descriptor_tables[task.descriptor_table],
-                    &socket_objects,
-                    registers.rdi,
-                ) == Some(1)
+                && matches!(
+                    native_socket_family(
+                        &descriptor_tables[task.descriptor_table],
+                        &socket_objects,
+                        registers.rdi,
+                    ),
+                    Some(1) | None
+                )
             {
-                // A bind of an AF_UNIX socket creates a name the deny list
-                // judges; like the other namespace changes it holds the
+                // A bind that may name an AF_UNIX path (on a tracked AF_UNIX
+                // socket or an untracked descriptor) creates a name the deny
+                // list judges; like the other namespace changes it holds the
                 // exclusive generation from the check to its exit.
                 ginux_fs_policy::namespace_commit::Lease::Write
             } else {
@@ -8169,21 +8173,41 @@ fn supervise_native(
         {
             task.pending_getsockname = registers.rsi as usize;
         }
-        // A connect or bind of an AF_UNIX socket (by the family Ginux tracked
-        // for the socket, not by the caller's address) is copied once and
-        // replayed from that copy; the copy alone decides whether it names a
-        // filesystem path, the only kind allowed, and that path is what the
-        // deny list judges for a bind.
+        // A connect or bind that may name an AF_UNIX address is copied once
+        // and replayed from that copy: on a socket Ginux tracks as AF_UNIX,
+        // and, while a deny list is set, on any descriptor whose family it
+        // does not track (a socketpair end, an inherited socket). The copy
+        // alone decides what the address is; a filesystem path is what the
+        // deny list judges for a bind. A tracked AF_UNIX socket may use only
+        // filesystem paths, as may an untracked descriptor in the host's
+        // network namespace (shared backend); an untracked descriptor's copy
+        // that is no AF_UNIX address is replayed unchanged, so the kernel
+        // answers it exactly as before (EINVAL, ENOTSOCK, an Internet bind).
         let mut unix_address = None;
-        if shared_network && matches!(syscall, 42 | 49) {
-            let socket_family = native_socket_family(
+        let deny_list = !instance
+            .config()
+            .filesystem_write_deny
+            .as_slice()
+            .is_empty();
+        let unix_socket_family = if mode == 3 && matches!(syscall, 42 | 49) {
+            native_socket_family(
                 &descriptor_tables[task.descriptor_table],
                 &socket_objects,
                 registers.rdi,
-            );
-            let unix_error = if socket_family != Some(1) {
-                None
-            } else if !(3..=110).contains(&registers.rdx) {
+            )
+        } else {
+            None
+        };
+        if mode == 3
+            && matches!(syscall, 42 | 49)
+            && match unix_socket_family {
+                Some(1) => true,
+                None => deny_list,
+                Some(_) => false,
+            }
+        {
+            let tracked = unix_socket_family == Some(1);
+            let unix_error = if tracked && !(3..=110).contains(&registers.rdx) {
                 Some(-EPERM)
             } else {
                 match native_network::Pending::snapshot_unix_address(
@@ -8192,11 +8216,23 @@ fn supervise_native(
                     &registers,
                     &mut network_buffers[task_index],
                 ) {
-                    Ok(snapshot) if snapshot.unix_path(&network_buffers[task_index]).is_some() => {
-                        unix_address = Some(snapshot);
-                        None
+                    Ok(snapshot) => {
+                        let buffer = &network_buffers[task_index];
+                        let allowed = if snapshot.unix_path(buffer).is_some() {
+                            true
+                        } else if snapshot.unix_family(buffer) {
+                            // An abstract name or an autobind.
+                            !tracked && !shared_network
+                        } else {
+                            !tracked
+                        };
+                        if allowed {
+                            unix_address = Some(snapshot);
+                            None
+                        } else {
+                            Some(-EPERM)
+                        }
                     }
-                    Ok(_) => Some(-EPERM),
                     Err(error) => Some(error),
                 }
             };
@@ -8218,6 +8254,9 @@ fn supervise_native(
                 }
                 continue;
             }
+        }
+        if shared_network && matches!(syscall, 42 | 49) {
+            let socket_family = unix_socket_family;
             if matches!(socket_family, Some(2 | 10)) {
                 let protocol = native_socket_protocol(
                     &descriptor_tables[task.descriptor_table],
@@ -8840,14 +8879,16 @@ fn supervise_native(
                 // A bind of an AF_UNIX socket to a path creates the socket's
                 // inode there: judged from the copied address.
                 49 => unix_address.as_ref().is_some_and(|snapshot| {
-                    native_write_name_denied(
-                        instance.config(),
-                        root_descriptor,
-                        host_pid,
-                        snapshot
-                            .unix_path(&network_buffers[task_index])
-                            .unwrap_or_default(),
-                    )
+                    snapshot
+                        .unix_path(&network_buffers[task_index])
+                        .is_some_and(|path| {
+                            native_write_name_denied(
+                                instance.config(),
+                                root_descriptor,
+                                host_pid,
+                                path,
+                            )
+                        })
                 }),
                 _ => false,
             };

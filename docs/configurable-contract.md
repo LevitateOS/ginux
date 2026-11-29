@@ -354,10 +354,12 @@ since requests such as `FS_IOC_SETFLAGS` or `FS_IOC_FSSETXATTR` change a file
 through a read-only descriptor: any descriptor with an instance path is judged
 by it; of those without one, only a regular file or directory (or a
 descriptor that cannot be examined) is refused, while pipes, sockets, event and
-terminal descriptors and the console reach the kernel. A `linkat` whose source is `/proc/self/fd/N` is judged by the
-file N names (with `AT_SYMLINK_FOLLOW`, by the file its final link reaches)
-as well as by its literal path. Binding an `AF_UNIX` socket to a filesystem
-path is judged as a create of that path. `utimensat`, `setxattr` and
+terminal descriptors and the console reach the kernel. A `linkat` whose
+source is `/proc/self/fd/N` is judged by the file N names (with
+`AT_SYMLINK_FOLLOW`, by the file its final link reaches) as well as by its
+literal path. Binding an `AF_UNIX` socket to a filesystem path is judged as a
+create of that path, also on a socket Ginux does not track (a `socketpair`
+end, an inherited socket). `utimensat`, `setxattr` and
 `removexattr` (and their `l` forms, which do not follow a final link) are
 judged by their path.
 
