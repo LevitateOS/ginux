@@ -343,8 +343,36 @@ denied file can still be removed or replaced. A path that cannot be resolved
 is refused. A write open of `/dev/fd/N`, `fchmod`, `futimens`, `fsetxattr`
 and `fremovexattr`, and AT_EMPTY_PATH forms of `fchmodat2`, `linkat` and
 `utimensat`, are judged by the instance path of the file the descriptor names;
-`utimensat`, `setxattr` and `removexattr` (and their `l` forms, which do not
-follow a final link) by their path. The check runs before the call, from the tracee's view of the root, so
+with `AT_FDCWD` and an empty path, by the working directory. While a deny list
+is set, a descriptor that has no instance path (a pipe, a socket, a file
+outside the root) cannot be judged and these calls on it are refused, except
+on the console. Every `ioctl` except known queries (terminal queries,
+`FIONREAD`, `FIONBIO`, `FIOCLEX`, `FIONCLEX`, `FIOQSIZE`, and the inode and
+extent queries `FS_IOC_GETFLAGS`, `FS_IOC_FSGETXATTR`, `FS_IOC_GETVERSION`,
+`FIGETBSZ`, `FS_IOC_FIEMAP`, `FS_IOC_MEASURE_VERITY`) is judged the same way,
+since requests such as `FS_IOC_SETFLAGS` or `FS_IOC_FSSETXATTR` change a file
+through a read-only descriptor: any descriptor with an instance path is judged
+by it; of those without one, only a regular file or directory (or a
+descriptor that cannot be examined) is refused, while pipes, sockets, event and
+terminal descriptors and the console reach the kernel. A `linkat` whose source is `/proc/self/fd/N` is judged by the
+file N names (with `AT_SYMLINK_FOLLOW`, by the file its final link reaches)
+as well as by its literal path. Binding an `AF_UNIX` socket to a filesystem
+path is judged as a create of that path. `utimensat`, `setxattr` and
+`removexattr` (and their `l` forms, which do not follow a final link) are
+judged by their path.
+
+The supervisor makes systemd's propagation links (`linkat` of
+`/proc/self/fd/N` into `/run/systemd/propagate/` with `AT_SYMLINK_FOLLOW`)
+itself. It opens the destination's parent beneath the instance root and
+follows no symbolic link on the way (`ELOOP`), so a link the workload places
+there cannot send the new name out of the root; a destination with a `.` or
+`..` component is refused (`EPERM`), and a source whose file lies outside the
+instance root gets no name inside it (`EXDEV`). An `AF_UNIX` bind holds the
+exclusive namespace generation from its check to its completion, like other
+namespace changes, and both connect and bind use a copy of the address taken
+once.
+
+The check runs before the call, from the tracee's view of the root, so
 it is a policy on path arguments, not a complete barrier: it does not cover
 every way a process can reach a file (for example a descriptor opened before
 the rule applied, or a concurrent rename of a directory between the check and
