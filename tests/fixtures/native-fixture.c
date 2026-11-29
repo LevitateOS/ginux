@@ -2806,6 +2806,16 @@ long native_fixture_main(const word *stack)
             report_owners("own", "/tmp/owner-probe");
             report_owners("root", "/scenario");
             report_owners("other", "/other-owned");
+            /* A statx with a NULL buffer fails with EFAULT and must not make
+             * the next fstat be read as a struct statx. */
+            unsigned int st[36];
+            long null_statx = call5(332, (word)-100, (word)"/tmp/owner-probe", 0,
+                                    0x7ff /* STATX_BASIC_STATS */, 0);
+            long probe = call3(2, (word)"/tmp/owner-probe", 0 /* O_RDONLY */, 0);
+            long probed = call3(5, probe, (word)st, 0);
+            print_result("GINUX_FIXTURE: statx-null-buffer=", null_statx);
+            print_owner("own", "fstat-after-null-statx", probed, st[7], st[8]);
+            print_result("GINUX_FIXTURE: own-mode-after-null-statx=", st[6] & 0170000);
             return 0;
         }
         /* "1-restart": each timed call below is interrupted by a child's

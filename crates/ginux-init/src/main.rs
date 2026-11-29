@@ -11997,13 +11997,13 @@ fn supervise_native(
                     // owner as getuid and getgid do (native_rewrite_owner).
                     // lstat (6) is not in catalog 2 and is denied before
                     // this arm there; glibc's lstat is newfstatat.
+                    // Every arm sets the buffer kind: a statx with a NULL
+                    // buffer arms nothing and must not leave its kind behind.
+                    task.pending_statx = syscall == 332;
                     match syscall {
                         4..=6 => task.pending_stat = registers.rsi as usize,
                         262 => task.pending_stat = registers.rdx as usize,
-                        332 => {
-                            task.pending_stat = registers.r8 as usize;
-                            task.pending_statx = true;
-                        }
+                        332 => task.pending_stat = registers.r8 as usize,
                         _ => {}
                     }
                 }

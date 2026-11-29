@@ -904,6 +904,9 @@ port_forwards = ["udp/lo/18083/18081"]'''))
               + [f"GINUX_FIXTURE: own-{method}=1000:1000" for method in methods]
               + [f"GINUX_FIXTURE: root-{method}=0:0" for method in methods]
               + [f"GINUX_FIXTURE: other-{method}=4242:4243" for method in methods]
+              + ["GINUX_FIXTURE: statx-null-buffer=-14",
+                 "GINUX_FIXTURE: own-fstat-after-null-statx=1000:1000",
+                 "GINUX_FIXTURE: own-mode-after-null-statx=32768"]
               and (root / "tmp/owner-probe").stat().st_uid == 65534, code, out)
 
         # A child's exit interrupts each timed call (its SIGCHLD, ignored by
