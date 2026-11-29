@@ -1907,17 +1907,21 @@ mod tests {
         b.assign(1, 10, DeviceName::new(b"rand").unwrap(), DeviceKind::Random)
             .unwrap();
         let rb = b.open(1, b"rand").unwrap();
+        // Random bytes come from the entropy source: equal source states
+        // give equal bytes, and the next read draws new ones.
+        let (mut sa, mut sb) = (entropy(), entropy());
         let mut x = [0u8; 8];
         let mut y = [0u8; 8];
-        assert_eq!(a.read(1, ra, &mut x), Ok(8));
-        assert_eq!(b.read(1, rb, &mut y), Ok(8));
+        assert_eq!(a.read(1, ra, &mut x, &mut sa), Ok(8));
+        assert_eq!(b.read(1, rb, &mut y, &mut sb), Ok(8));
         assert_eq!(x, y);
         let mut z = [0u8; 8];
-        assert_eq!(a.read(1, ra, &mut z), Ok(8));
+        assert_eq!(a.read(1, ra, &mut z, &mut sa), Ok(8));
         assert_ne!(x, z);
         let mut w = [0xAAu8; 5];
-        assert_eq!(a.read(1, za, &mut w), Ok(5));
+        assert_eq!(a.read(1, za, &mut w, &mut sa), Ok(5));
         assert_eq!(w, [0u8; 5]);
+        assert_eq!(sa.calls, 2);
     }
 
     #[test]
@@ -1938,21 +1942,19 @@ mod tests {
         // null swallows writes and reports the full length
         assert_eq!(registry.write(1, null, b"abc"), Ok(3));
         assert_eq!(registry.write(1, null, b""), Ok(0));
-        // zero and random are read-only surfaces
+        // zero is a read-only surface; random accepts and discards writes,
+        // as Linux does without crediting entropy
         assert_eq!(
             registry.write(1, zero, b"abc"),
             Err(DeviceError::PermissionDenied)
         );
-        assert_eq!(
-            registry.write(1, rand, b"abc"),
-            Err(DeviceError::PermissionDenied)
-        );
+        assert_eq!(registry.write(1, rand, b"abc"), Ok(3));
         // foreign instance cannot reach the descriptor
         assert!(registry.write(2, null, b"abc").is_err());
     }
 
     #[test]
-    fn random_read_pins_xorshift_sequence() {
+    fn random_read_pins_entropy_source_bytes() {
         let mut registry: DeviceRegistry<8, 8> = DeviceRegistry::new();
         registry
             .assign(
@@ -1963,13 +1965,14 @@ mod tests {
             )
             .unwrap();
         let fd = registry.open(1, b"random").unwrap();
+        let mut source = entropy();
         let mut buf = [0u8; 4];
-        registry.read(1, fd, &mut buf).unwrap();
-        // pin first four bytes of xorshift64 from actual default seed 0x6a09_e667_f3bc_c909
-        assert_eq!(buf, [0xdb, 0xbe, 0xcd, 0xea]);
-        // second read continues the sequence (state persists)
+        registry.read(1, fd, &mut buf, &mut source).unwrap();
+        // the device passes the entropy source's bytes through unchanged
+        assert_eq!(buf, [0x81, 0x82, 0x83, 0x84]);
+        // a second read draws from the source again
         let mut buf2 = [0u8; 4];
-        registry.read(1, fd, &mut buf2).unwrap();
+        registry.read(1, fd, &mut buf2, &mut source).unwrap();
         assert_ne!(buf, buf2);
     }
 
