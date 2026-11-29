@@ -2574,6 +2574,13 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: executor-exec=",
                      executor > 0 && call4(61, executor, (word)&executor_status, 0, 0) == executor
                          ? (executor_status >> 8) & 0xff : -1);
+        /* A pipe has no name to link to: EXDEV, as on Linux. */
+        int link_pipe[2] = {-1, -1};
+        call3(293, (word)link_pipe, 0, 0);
+        char pipe_path[48];
+        print_result("GINUX_FIXTURE: proc-fd-link-pipe=",
+                     call5(265, (word)-100, (word)fd_path(pipe_path, "/proc/self/fd/", link_pipe[0]),
+                           (word)-100, (word)"/tmp/pipe-link", 0));
         /* stdin is a host file outside the root: it gets no name inside it. */
         print_result("GINUX_FIXTURE: propagate-link-host-file=",
                      call5(265, (word)-100, (word)"/proc/self/fd/0", (word)-100,

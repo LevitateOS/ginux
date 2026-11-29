@@ -11865,7 +11865,21 @@ fn supervise_native(
                     // call's read-only replay mapping. It is absolute, so the
                     // kernel ignores olddirfd.
                     let Some(target_len) = target_len else {
-                        native_fail(instance, pid, b"native linkat fd target resolution failed");
+                        // N's file has no instance path (a pipe, a socket, a
+                        // file outside the root). Linux refuses to link it
+                        // to a name on another filesystem: EXDEV.
+                        write_all(b"emulate surface=virtual-proc-fd-link result=-18\n");
+                        registers.orig_rax = u64::MAX;
+                        task.awaiting_exit = true;
+                        task.override_exit = true;
+                        task.override_result = -18;
+                        tasks[task_index] = Some(task);
+                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                            || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                        {
+                            native_fail(instance, pid, b"native proc fd link refusal failed");
+                        }
+                        continue;
                     };
                     if task
                         .path_call

@@ -699,7 +699,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # process's descriptor is ENOENT, fchmodat2 with AT_EMPTY_PATH of the
         # console is answered as the console, and fchmod of a regular file
         # duplicated onto stdout changes that file. An exec of
-        # /proc/self/fd/N runs the systemd executor, here a fixture copy.
+        # /proc/self/fd/N runs the systemd executor, here a fixture copy. A
+        # link of a pipe through /proc/self/fd/N is EXDEV.
         (root / "usr/lib/systemd").mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / "usr/bin/bash", root / "usr/lib/systemd/systemd-executor")
         (root / "usr/lib/systemd/systemd-executor").chmod(0o755)
@@ -727,6 +728,7 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: fchmodat2-console=0",
                               "GINUX_FIXTURE: fchmod-stdout-file=0",
                               "GINUX_FIXTURE: executor-exec=42",
+                              "GINUX_FIXTURE: proc-fd-link-pipe=-18",
                               "GINUX_FIXTURE: propagate-link-host-file=-18"]
               and (root / "tmp/fchmod-stdout").stat().st_mode & 0o7777 == 0o600
               and not os.path.lexists(root / "run/systemd/propagate/host-stdin"), code, out)
