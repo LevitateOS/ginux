@@ -684,7 +684,10 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # newfstatat(fd, "", AT_EMPTY_PATH), for a glibc-style clone,
         # fork(2) and a grandchild that inherits the duplicates.
         # readlink of /proc/self/fd/N is /dev/console only for the console
-        # (stdin), not for the piped stdout, and fchmod of a regular file
+        # (stdin), not for the piped stdout (pipe:[...], through the
+        # thread-self and task forms too), a closed descriptor or another
+        # process's descriptor is ENOENT, fchmodat2 with AT_EMPTY_PATH of the
+        # console is answered as the console, and fchmod of a regular file
         # duplicated onto stdout changes that file. An exec of
         # /proc/self/fd/N runs the systemd executor, here a fixture copy.
         (root / "usr/lib/systemd").mkdir(parents=True, exist_ok=True)
@@ -706,6 +709,12 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: fork-child=255",
                               "GINUX_FIXTURE: readlink-console-stdin=1",
                               "GINUX_FIXTURE: readlink-pipe-console=0",
+                              "GINUX_FIXTURE: readlink-pipe-name=1",
+                              "GINUX_FIXTURE: readlink-thread-self-pipe=1",
+                              "GINUX_FIXTURE: readlink-task-console=1",
+                              "GINUX_FIXTURE: readlink-closed=-2",
+                              "GINUX_FIXTURE: readlink-other-process=-2",
+                              "GINUX_FIXTURE: fchmodat2-console=0",
                               "GINUX_FIXTURE: fchmod-stdout-file=0",
                               "GINUX_FIXTURE: executor-exec=42",
                               "GINUX_FIXTURE: propagate-link-host-file=-18"]

@@ -2505,6 +2505,34 @@ long native_fixture_main(const word *stack)
         count = call3(89, (word)"/proc/self/fd/1", (word)link, sizeof link);
         print_result("GINUX_FIXTURE: readlink-pipe-console=",
                      count == 12 && link[5] == 'c' && link[11] == 'e');
+        /* A pipe reads back as the kernel names it, through the thread and
+         * task forms too; the console through its task form; a closed
+         * descriptor and another process's descriptor are not found. */
+        print_result("GINUX_FIXTURE: readlink-pipe-name=",
+                     call3(89, (word)"/proc/self/fd/1", (word)link, sizeof link) > 6
+                     && link[0] == 'p' && link[4] == ':' && link[5] == '[');
+        print_result("GINUX_FIXTURE: readlink-thread-self-pipe=",
+                     call3(89, (word)"/proc/thread-self/fd/1", (word)link, sizeof link) > 6
+                     && link[0] == 'p' && link[5] == '[');
+        char task_link[64];
+        const char *task_prefix = "/proc/self/task/";
+        word task_at = 0;
+        while (*task_prefix) task_link[task_at++] = *task_prefix++;
+        fd_path(task_link + task_at, "", (word)call3(186 /* gettid */, 0, 0, 0));
+        while (task_link[task_at]) ++task_at;
+        const char *task_suffix = "/fd/0";
+        while (*task_suffix) task_link[task_at++] = *task_suffix++;
+        task_link[task_at] = 0;
+        count = call3(89, (word)task_link, (word)link, sizeof link);
+        print_result("GINUX_FIXTURE: readlink-task-console=",
+                     count == 12 && link[5] == 'c' && link[11] == 'e');
+        print_result("GINUX_FIXTURE: readlink-closed=",
+                     call3(89, (word)"/proc/self/fd/999", (word)link, sizeof link));
+        print_result("GINUX_FIXTURE: readlink-other-process=",
+                     call3(89, (word)"/proc/99999/fd/0", (word)link, sizeof link));
+        /* fchmodat2 with AT_EMPTY_PATH on the console is the console's. */
+        print_result("GINUX_FIXTURE: fchmodat2-console=",
+                     call4(452, 0, (word)"", 0600, 0x1000 /* AT_EMPTY_PATH */));
         /* fchmod of a real file on a standard stream reaches it. */
         long saved = call3(32, 1, 0, 0);
         long file = call4(2, (word)"/tmp/fchmod-stdout", 0x42 /* O_RDWR|O_CREAT */, 0644, 0);

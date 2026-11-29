@@ -5417,23 +5417,94 @@ fn native_virtual_kernel_link(path: &[u8], current: TaskId, output: &mut [u8]) -
         let namespace = path.rsplit(|byte| *byte == b'/').next()?;
         native_buffer_append(output, &mut length, namespace)?;
         native_buffer_append(output, &mut length, b":[1]")?;
-    } else if path.windows(4).any(|part| part == b"/fd/") {
-        native_buffer_append(output, &mut length, b"/dev/console")?;
     } else {
         return None;
     }
     Some(length)
 }
 
+/// The descriptor number a `/proc` link path names for the calling task:
+/// `/proc/self/fd/N`, `/proc/<own pid>/fd/N`, `/proc/thread-self/fd/N` and
+/// `/proc/{self,<own pid>}/task/<own tid>/fd/N`. Another task's descriptor
+/// is None.
 fn native_virtual_proc_fd_number(path: &[u8], current: TaskId) -> Option<usize> {
+    let own = |id: &[u8]| id == b"self" || native_parse_u64(id) == Some(u64::from(current.pid));
     let rest = path.strip_prefix(b"/proc/")?;
-    let separator = rest.iter().position(|byte| *byte == b'/')?;
-    let pid = &rest[..separator];
-    if pid != b"self" && native_parse_u64(pid)? != u64::from(current.pid) {
-        return None;
-    }
-    let digits = rest[separator + 1..].strip_prefix(b"fd/")?;
+    let rest = match rest.strip_prefix(b"thread-self/") {
+        Some(rest) => rest,
+        None => {
+            let separator = rest.iter().position(|byte| *byte == b'/')?;
+            if !own(&rest[..separator]) {
+                return None;
+            }
+            let rest = &rest[separator + 1..];
+            match rest.strip_prefix(b"task/") {
+                Some(task) => {
+                    let separator = task.iter().position(|byte| *byte == b'/')?;
+                    if native_parse_u64(&task[..separator]) != Some(u64::from(current.pid)) {
+                        return None;
+                    }
+                    &task[separator + 1..]
+                }
+                None => rest,
+            }
+        }
+    };
+    let digits = rest.strip_prefix(b"fd/")?;
     usize::try_from(native_parse_u64(digits)?).ok()
+}
+
+/// What readlink of `/proc/self/fd/N` answers for the caller's descriptor N
+/// when it is no virtual kernel descriptor: its instance path; /dev/console
+/// for a console descriptor (`console`); the kernel's own name for a pipe, a
+/// socket or an anonymous inode (`pipe:[ino]`, `socket:[ino]`,
+/// `anon_inode:[eventfd]`); `/memfd:ginux-instance` for any other file,
+/// which lies outside the root and whose host name is not shown; ENOENT for
+/// a descriptor that is not open.
+#[inline(never)]
+fn native_fd_link_answer(
+    host_pid: usize,
+    fd: usize,
+    console: bool,
+    output: &mut [u8],
+) -> Result<usize, i64> {
+    if let Some(length) = native_fd_instance_target(host_pid, fd, output) {
+        return Ok(length);
+    }
+    let mut host = [0u8; 256];
+    let link: &[u8] = if console {
+        b"/dev/console"
+    } else {
+        let mut path = [0u8; 64];
+        native_task_fd_path(&mut path, host_pid, b"/fd/", fd).ok_or(-2i64)?;
+        let count = unsafe {
+            syscall4(
+                ginux_core::SYS_READLINKAT as usize,
+                AT_FDCWD,
+                path.as_ptr() as usize,
+                host.as_mut_ptr() as usize,
+                host.len(),
+            )
+        };
+        if count < 0 {
+            return Err(-2);
+        }
+        let name = &host[..count as usize];
+        if (name.starts_with(b"pipe:[")
+            || name.starts_with(b"socket:[")
+            || name.starts_with(b"anon_inode:"))
+            && name.len() < host.len()
+        {
+            name
+        } else {
+            b"/memfd:ginux-instance"
+        }
+    };
+    if link.len() > output.len() {
+        return Err(-36);
+    }
+    output[..link.len()].copy_from_slice(link);
+    Ok(link.len())
 }
 
 fn native_virtual_kernel_override(host_pid: usize, registers: &mut UserRegs, result: i64) -> bool {
@@ -9792,47 +9863,45 @@ fn supervise_native(
             {
                 let path = &virtual_path[..virtual_path_len.unwrap_or(0)];
                 let mut target = [0u8; NATIVE_PATH_MAX];
-                let target_len = native_virtual_proc_fd_number(path, task.virtual_id)
-                    .and_then(|fd| {
-                        native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64)
-                            .map(|descriptor| {
+                let target_len =
+                    if let Some(fd) = native_virtual_proc_fd_number(path, task.virtual_id) {
+                        match native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64) {
+                            Some(descriptor) => {
                                 let count = core::cmp::min(descriptor.path_len, target.len());
                                 target[..count].copy_from_slice(&descriptor.path[..count]);
-                                count
-                            })
-                            .or_else(|| native_fd_instance_target(host_pid, fd, &mut target))
-                            .or_else(|| {
-                                // A descriptor of the caller with no instance
-                                // path is /dev/console only if it is tracked as
-                                // the console; any other one answers as the
-                                // readlinkat arm does for it.
-                                let link: &[u8] = if native_fd_contains(
+                                Ok(count)
+                            }
+                            None => native_fd_link_answer(
+                                host_pid,
+                                fd,
+                                native_fd_contains(
                                     &descriptor_tables[task.descriptor_table].console_fds,
                                     fd,
-                                ) {
-                                    b"/dev/console"
-                                } else {
-                                    b"/memfd:ginux-instance"
-                                };
-                                target[..link.len()].copy_from_slice(link);
-                                Some(link.len())
-                            })
-                    })
-                    .or_else(|| native_virtual_kernel_link(path, task.virtual_id, &mut target));
+                                ),
+                                &mut target,
+                            ),
+                        }
+                    } else if path.windows(4).any(|part| part == b"/fd/") {
+                        // Another task's descriptor: not one this task can see.
+                        Err(-2)
+                    } else {
+                        native_virtual_kernel_link(path, task.virtual_id, &mut target).ok_or(-22)
+                    };
                 let (address, capacity) = if syscall == 89 {
                     (registers.rsi as usize, registers.rdx as usize)
                 } else {
                     (registers.rdx as usize, registers.r10 as usize)
                 };
-                let result = if let Some(length) = target_len {
-                    let count = core::cmp::min(length, capacity);
-                    if write_tracee_bytes(host_pid, address, &target[..count]) {
-                        count as i64
-                    } else {
-                        -EFAULT
+                let result = match target_len {
+                    Ok(length) => {
+                        let count = core::cmp::min(length, capacity);
+                        if write_tracee_bytes(host_pid, address, &target[..count]) {
+                            count as i64
+                        } else {
+                            -EFAULT
+                        }
                     }
-                } else {
-                    -22
+                    Err(error) => error,
                 };
                 write_all(b"emulate surface=virtual-kernel-link result=");
                 write_i64(result);
@@ -10725,11 +10794,10 @@ fn supervise_native(
                     && registers.rdx & !0o7777 == 0
                     && registers.r10 == 0x1000
                     && tracee_string_equals(host_pid, registers.rsi as usize, b"")
-                    && {
-                        let mut target = [0u8; 64];
-                        native_fd_instance_target(host_pid, registers.rdi as usize, &mut target)
-                            .is_some_and(|length| &target[..length] == b"/dev/console")
-                    } =>
+                    && native_fd_contains(
+                        &descriptor_tables[task.descriptor_table].console_fds,
+                        registers.rdi as u32 as usize,
+                    ) =>
             {
                 write_all(b"emulate surface=virtual-console-mode result=0\n");
                 registers.orig_rax = u64::MAX;
@@ -10998,76 +11066,6 @@ fn supervise_native(
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
                     native_fail(instance, pid, b"native virtual console stat failed");
-                }
-            }
-            Action::Mediate
-                if mode == 3
-                    && syscall == 89
-                    && (tracee_string_equals(
-                        host_pid,
-                        registers.rdi as usize,
-                        b"/proc/self/fd/0",
-                    ) || tracee_string_equals(
-                        host_pid,
-                        registers.rdi as usize,
-                        b"/proc/self/fd/1",
-                    ) || tracee_string_equals(
-                        host_pid,
-                        registers.rdi as usize,
-                        b"/proc/self/fd/2",
-                    ))
-                    && tracee_proc_self_fd_number(host_pid, registers.rdi as usize)
-                        .is_some_and(|fd| {
-                            native_fd_contains(
-                                &descriptor_tables[task.descriptor_table].console_fds,
-                                fd,
-                            )
-                        }) =>
-            {
-                let target = b"/dev/console";
-                let count = core::cmp::min(target.len(), registers.rdx as usize);
-                let allowed =
-                    write_tracee_bytes(host_pid, registers.rsi as usize, &target[..count]);
-                write_all(b"emulate surface=virtual-console-link result=");
-                write_i64(if allowed { count as i64 } else { -EPERM });
-                write_all(b"\n");
-                registers.orig_rax = u64::MAX;
-                task.awaiting_exit = true;
-                task.override_exit = true;
-                task.override_result = if allowed { count as i64 } else { -EPERM };
-                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
-                {
-                    native_fail(instance, pid, b"native virtual console readlink failed");
-                }
-            }
-            Action::Mediate
-                if mode == 3
-                    && syscall == ginux_core::SYS_READLINKAT
-                    && tracee_decimal_fd_path(host_pid, registers.rsi as usize) =>
-            {
-                let target: &[u8] = tracee_proc_self_fd_number(host_pid, registers.rsi as usize)
-                    .filter(|fd| {
-                        native_fd_contains(
-                            &descriptor_tables[task.descriptor_table].console_fds,
-                            *fd,
-                        )
-                    })
-                    .map_or(b"/memfd:ginux-instance", |_| b"/dev/console");
-                let count = core::cmp::min(target.len(), registers.r10 as usize);
-                let allowed =
-                    write_tracee_bytes(host_pid, registers.rdx as usize, &target[..count]);
-                write_all(b"emulate surface=virtual-proc result=");
-                write_i64(if allowed { count as i64 } else { -EPERM });
-                write_all(b"\n");
-                registers.orig_rax = u64::MAX;
-                task.awaiting_exit = true;
-                task.override_exit = true;
-                task.override_result = if allowed { count as i64 } else { -EPERM };
-                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
-                {
-                    native_fail(instance, pid, b"native virtual proc readlink failed");
                 }
             }
             Action::Mediate
