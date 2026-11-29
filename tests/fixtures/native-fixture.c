@@ -570,6 +570,43 @@ static void report_owners(const char *file, const char *path)
     print_owner(file, "statx", result, sx[5], sx[6]);
 }
 
+/* Run NUMBER while CHILDREN children exit, 20 ms and 120 ms into it. Under
+ * ptrace a child's SIGCHLD, ignored by default, still interrupts the call; a
+ * timed poll, relative clock_nanosleep or timed futex wait then returns
+ * ERESTART_RESTARTBLOCK and Linux continues it as restart_syscall. */
+static long while_child_exits(int children, long number, word a, word b, word c, word d)
+{
+    static const word delays[2][2] = {{0, 20000000}, {0, 120000000}};
+    long pids[2] = {0, 0};
+    int status = 0;
+    for (int at = 0; at < children; ++at) {
+        pids[at] = call3(57, 0, 0, 0);
+        if (pids[at] == 0) {
+            call4(230, 1 /* CLOCK_MONOTONIC */, 0, (word)delays[at], 0);
+            call3(231, 0, 0, 0);
+        }
+    }
+    long result = call4(number, a, b, c, d);
+    for (int at = 0; at < children; ++at) call4(61, pids[at], (word)&status, 0, 0);
+    return result;
+}
+
+static volatile int caught_signals;
+
+static void count_signal(int number)
+{
+    (void)number;
+    ++caught_signals;
+}
+
+/* The SA_RESTORER trampoline: rt_sigreturn. */
+void fixture_signal_return(void);
+__asm__(".global fixture_signal_return\n"
+        "fixture_signal_return:\n"
+        "mov $15, %eax\n"
+        "syscall\n"
+        "ud2\n");
+
 long native_fixture_main(const word *stack)
 {
     char scenario[16] = {0};
@@ -2769,6 +2806,61 @@ long native_fixture_main(const word *stack)
             report_owners("own", "/tmp/owner-probe");
             report_owners("root", "/scenario");
             report_owners("other", "/other-owned");
+            return 0;
+        }
+        /* "1-restart": each timed call below is interrupted by a child's
+         * exit and continues to its timeout: poll, ppoll (which Linux
+         * restarts as itself) and clock_nanosleep return 0 and the futex
+         * wait ETIMEDOUT; a poll interrupted twice still times out. With a
+         * SIGCHLD handler the interrupted poll returns EINTR instead, and
+         * restart_syscall after the handler, like restart_syscall on its
+         * own, stays unknown to the contract: ENOSYS. */
+        if (scenario[2] == 'r') {
+            static const word sleep_for[2] = {0, 300000000};
+            static int futex_word = 0;
+            int pipe[2] = {-1, -1};
+            int pollfd[2];
+            word timeout[2] = {0, 300000000};
+            print_result("GINUX_FIXTURE: restart-bare=", call3(219, 0, 0, 0));
+            if (call3(293, (word)pipe, 0, 0) != 0) return 82;
+            pollfd[0] = pipe[0];
+            pollfd[1] = 1 /* events POLLIN, revents 0 */;
+            print_result("GINUX_FIXTURE: restart-poll=",
+                         while_child_exits(1, 7, (word)pollfd, 1, 300, 0));
+            print_result("GINUX_FIXTURE: restart-ppoll=",
+                         while_child_exits(1, 271, (word)pollfd, 1, (word)timeout, 0));
+            print_result("GINUX_FIXTURE: restart-clock-nanosleep=",
+                         while_child_exits(1, 230, 1 /* CLOCK_MONOTONIC */, 0, (word)sleep_for, 0));
+            timeout[0] = 0;
+            timeout[1] = 300000000;
+            print_result("GINUX_FIXTURE: restart-futex=",
+                         while_child_exits(1, 202, (word)&futex_word, 128 /* FUTEX_WAIT_PRIVATE */,
+                                           0, (word)timeout));
+            print_result("GINUX_FIXTURE: restart-poll-twice=",
+                         while_child_exits(2, 7, (word)pollfd, 1, 300, 0));
+            word action[4] = {(word)count_signal, 0x04000000 /* SA_RESTORER */,
+                              (word)fixture_signal_return, 0};
+            print_result("GINUX_FIXTURE: restart-handler-installed=",
+                         call4(13, 17 /* SIGCHLD */, (word)action, 0, 8));
+            /* restart_syscall right after the handled interruption, with
+             * no other call between: the handler's rt_sigreturn ended any
+             * continuation (Linux itself would answer EINTR). */
+            static const word handled_delay[2] = {0, 20000000};
+            int handled_status = 0;
+            long handled_child = call3(57, 0, 0, 0);
+            if (handled_child == 0) {
+                call4(230, 1 /* CLOCK_MONOTONIC */, 0, (word)handled_delay, 0);
+                call3(231, 0, 0, 0);
+            }
+            long handled_poll = call4(7, (word)pollfd, 1, 300, 0);
+            long handled_bare = call3(219, 0, 0, 0);
+            call4(61, handled_child, (word)&handled_status, 0, 0);
+            print_result("GINUX_FIXTURE: restart-handled-poll=", handled_poll);
+            print_result("GINUX_FIXTURE: restart-handled-bare=", handled_bare);
+            print_result("GINUX_FIXTURE: restart-handler-ran=", caught_signals > 0);
+            action[0] = 0 /* SIG_DFL */;
+            call4(13, 17, (word)action, 0, 8);
+            print_result("GINUX_FIXTURE: restart-bare-after=", call3(219, 0, 0, 0));
             return 0;
         }
         /* git upload-pack runs pack-objects as a fork child with a pipe on
