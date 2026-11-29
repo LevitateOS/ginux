@@ -3656,6 +3656,9 @@ fn native_descriptor_barrier_syscall(syscall: u64) -> bool {
             | 72
             | 81
             | 85
+            | 91
+            | 190
+            | 199
             | 257..=269
             | 280
             | 292
