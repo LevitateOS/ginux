@@ -2285,6 +2285,55 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: proc-fd-link-propagate-denied=",
                      call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", ro), (word)-100,
                            (word)"/run/systemd/propagate/denied-alias", 0x400));
+        /* Inode flag and attribute ioctls change the file of a read-only
+         * descriptor too. A probe on an allowed file shows whether the
+         * filesystem has them; on the denied file (through descriptors 77,
+         * 78 and 79, which the policy lines name) they are refused before
+         * the kernel sees them, so the answer is EPERM either way. */
+        int inode_flags = 0;
+        long flags_probe = call4(2, (word)"/tmp/flags-allowed", 0x41 /* O_WRONLY|O_CREAT */,
+                                 0644, 0);
+        call3(16, flags_probe, 0x80086601 /* FS_IOC_GETFLAGS */, (word)&inode_flags);
+        inode_flags |= 0x40 /* FS_NODUMP_FL */;
+        print_result("GINUX_FIXTURE: setflags-allowed=",
+                     call3(16, flags_probe, 0x40086602 /* FS_IOC_SETFLAGS */, (word)&inode_flags));
+        inode_flags = 0;
+        call3(16, ro, 0x80086601, (word)&inode_flags);
+        inode_flags |= 0x40;
+        call3(33, ro, 77, 0);
+        print_result("GINUX_FIXTURE: setflags-denied=",
+                     call3(16, 77, 0x40086602, (word)&inode_flags));
+        struct { unsigned xflags, extsize, nextents, projid, cowextsize; char pad[8]; } fsx;
+        memset(&fsx, 0, sizeof fsx);
+        call3(16, ro, 0x801c581f /* FS_IOC_FSGETXATTR */, (word)&fsx);
+        fsx.xflags |= 0x80 /* FS_XFLAG_NODUMP */;
+        call3(33, ro, 78, 0);
+        print_result("GINUX_FIXTURE: fssetxattr-denied=",
+                     call3(16, 78, 0x401c5820 /* FS_IOC_FSSETXATTR */, (word)&fsx));
+        struct { unsigned version, hash_algorithm, block_size, salt_size; word salt;
+                 unsigned signature_size, reserved; word signature, more[11]; } verity;
+        memset(&verity, 0, sizeof verity);
+        verity.version = 1;
+        verity.hash_algorithm = 1 /* SHA-256 */;
+        verity.block_size = 4096;
+        call3(33, ro, 79, 0);
+        print_result("GINUX_FIXTURE: enable-verity-denied=",
+                     call3(16, 79, 0x40806685 /* FS_IOC_ENABLE_VERITY */, (word)&verity));
+        /* Any request that is not a known query is judged (descriptor 80);
+         * a query passes, and so does any request on a pipe, which is no
+         * file the deny list covers (the kernel answers ENOTTY). */
+        call3(33, ro, 80, 0);
+        print_result("GINUX_FIXTURE: setversion-denied=",
+                     call3(16, 80, 0x40087602 /* FS_IOC_SETVERSION */, (word)&inode_flags));
+        print_result("GINUX_FIXTURE: getflags-denied-passes=",
+                     call3(16, 77, 0x80086601, (word)&inode_flags) != -1);
+        int flags_pipe[2] = {-1, -1};
+        call3(293, (word)flags_pipe, 0, 0);
+        print_result("GINUX_FIXTURE: pipe-ioctl-passes=",
+                     call3(16, flags_pipe[0], 0x40086602, (word)&inode_flags));
+        /* A descriptor that cannot be examined (not open) is judged. */
+        print_result("GINUX_FIXTURE: closed-fd-ioctl=",
+                     call3(16, 900, 0x40086602, (word)&inode_flags));
         call3(33, ro, 0, 0);
         print_result("GINUX_FIXTURE: fchmod-stdin-denied=", call3(91, 0, 0644, 0));
         long allowed = call4(2, (word)"/tmp/allowed", 0x42 /* O_RDWR|O_CREAT */, 0644, 0);

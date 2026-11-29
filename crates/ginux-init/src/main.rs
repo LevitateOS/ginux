@@ -8649,6 +8649,14 @@ fn supervise_native(
                     registers.rdi as usize,
                     false,
                 ),
+                // An ioctl may change the inode of the descriptor's file
+                // whatever its access mode; only known queries pass unjudged.
+                16 if !native_read_only_ioctl(registers.rsi) => native_ioctl_write_denied(
+                    instance.config(),
+                    host_pid,
+                    registers.rdi,
+                    console_descriptor(registers.rdi),
+                ),
                 190 | 199 => native_fd_write_denied(
                     instance.config(),
                     host_pid,
@@ -14111,6 +14119,96 @@ fn native_fd_resolved_write_denied(
         write_all(b"\n");
     }
     denied
+}
+
+/// ioctl requests that only read: terminal queries, FIONREAD, the
+/// descriptor flag requests (FIONBIO, FIOCLEX, FIONCLEX) and the inode and
+/// extent queries. The kernel reads the request as 32 bits. Every other
+/// request is judged by the deny list (native_ioctl_write_denied), since
+/// many change the file their descriptor names, on a read-only descriptor
+/// too (FS_IOC_SETFLAGS, FS_IOC_FSSETXATTR, FS_IOC_SETVERSION,
+/// FS_IOC_ENABLE_VERITY, encryption policies, btrfs snapshots, ...).
+const fn native_read_only_ioctl(request: u64) -> bool {
+    matches!(
+        request as u32,
+        0x5401 // TCGETS
+            | 0x5405 // TCGETA
+            | 0x540f // TIOCGPGRP
+            | 0x5411 // TIOCOUTQ
+            | 0x5413 // TIOCGWINSZ
+            | 0x5415 // TIOCMGET
+            | 0x5419 // TIOCGSOFTCAR
+            | 0x541b // FIONREAD
+            | 0x5424 // TIOCGETD
+            | 0x5429 // TIOCGSID
+            | 0x802c_542a // TCGETS2
+            | 0x8004_5430 // TIOCGPTN
+            | 0x8004_5432 // TIOCGDEV
+            | 0x8004_5438 // TIOCGPKT
+            | 0x8004_5439 // TIOCGPTLCK
+            | 0x8004_5440 // TIOCGEXCL
+            | 0x5421 // FIONBIO
+            | 0x5450 // FIONCLEX
+            | 0x5451 // FIOCLEX
+            | 0x5460 // FIOQSIZE
+            | 0x8008_6601 // FS_IOC_GETFLAGS
+            | 0x8004_6601 // FS_IOC32_GETFLAGS
+            | 0x801c_581f // FS_IOC_FSGETXATTR
+            | 0x8008_7601 // FS_IOC_GETVERSION
+            | 0x8004_7601 // FS_IOC32_GETVERSION
+            | 0x2 // FIGETBSZ
+            | 0xc020_660b // FS_IOC_FIEMAP
+            | 0xc004_6686 // FS_IOC_MEASURE_VERITY
+    )
+}
+
+/// Whether an ioctl that is not a known query (native_read_only_ioctl) is
+/// refused by the deny list: it is judged as a write to the file its
+/// descriptor names (native_fd_write_denied). A descriptor that has an
+/// instance path is judged by it whatever its type. One without an
+/// instance path whose host file is not a regular file or a directory (a
+/// pipe, a socket, an event or terminal descriptor) is, like the console,
+/// nothing the deny list covers, so its requests reach the kernel; a regular
+/// file or directory without an instance path, or a descriptor that cannot
+/// be examined, cannot be judged and is denied. With no deny entries this
+/// returns at once.
+fn native_ioctl_write_denied(
+    config: &InstanceConfig,
+    host_pid: usize,
+    fd: u64,
+    console: bool,
+) -> bool {
+    if config.filesystem_write_deny.as_slice().is_empty() {
+        return false;
+    }
+    let exempt = console || !native_fd_names_file(host_pid, fd as u32 as usize);
+    native_fd_resolved_write_denied(config, host_pid, Some(fd as u32), exempt)
+}
+
+/// Whether the tracee's descriptor `fd` is open on a regular file or a
+/// directory, from `/proc/HOST/fd/N` of the calling task. A descriptor whose
+/// file cannot be examined counts as one, so it is judged (fail closed).
+fn native_fd_names_file(host_pid: usize, fd: usize) -> bool {
+    const SYS_NEWFSTATAT_HOST: usize = 262;
+    const S_IFMT: u32 = 0o170000;
+    let mut path = [0u8; 64];
+    if native_task_fd_path(&mut path, host_pid, b"/fd/", fd).is_none() {
+        return true;
+    }
+    let mut stat = [0u64; 18];
+    if unsafe {
+        syscall4(
+            SYS_NEWFSTATAT_HOST,
+            AT_FDCWD,
+            path.as_ptr() as usize,
+            stat.as_mut_ptr() as usize,
+            0,
+        )
+    } < 0
+    {
+        return true;
+    }
+    matches!(stat[3] as u32 & S_IFMT, 0o100000 | 0o040000)
 }
 
 /// A write through `dirfd` and a path (native_write_path_denied). With

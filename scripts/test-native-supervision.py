@@ -566,6 +566,9 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # reaches), so a denied file gets no new writable name, not even
         # through the systemd propagation link Ginux makes. With AT_FDCWD,
         # an empty path and AT_EMPTY_PATH the working directory is judged.
+        # Every ioctl but a known query on a read-only descriptor of a denied
+        # file is refused by Ginux (EPERM and a policy line), whether or not
+        # the filesystem supports it; queries and pipe ioctls pass.
         deny_config = work / "deny.toml"
         deny_config.write_text(configured.read_text().replace(
             'create = ["/"]\n[contract.kernel]',
@@ -586,6 +589,19 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         (root / "run/systemd/propagate").chmod(0o777)
         code, out = run("2-deny-resolution", deny_config, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        # Inode flag ioctls reach the kernel for an allowed file: 0 where the
+        # filesystem has FS_IOC_SETFLAGS, ENOTTY or EOPNOTSUPP where not.
+        flags_allowed = next((line.split("=", 1)[1] for line in fixture
+                              if line.startswith("GINUX_FIXTURE: setflags-allowed=")), None)
+
+        def inode_flags(path):
+            descriptor = os.open(path, os.O_RDONLY)
+            try:
+                flags = array.array("i", [0])
+                fcntl.ioctl(descriptor, 0x80086601, flags, True)  # FS_IOC_GETFLAGS
+                return flags[0]
+            finally:
+                os.close(descriptor)
         check("deny list resolves links before .., long paths and link names", code == 0
               and fixture == ["GINUX_FIXTURE: long-path=1",
                               "GINUX_FIXTURE: long-fd-fchmod=0",
@@ -609,6 +625,14 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: proc-fd-link-alias-write=-2",
                               "GINUX_FIXTURE: proc-fd-link-follow-denied=-1",
                               "GINUX_FIXTURE: proc-fd-link-propagate-denied=-1",
+                              f"GINUX_FIXTURE: setflags-allowed={flags_allowed}",
+                              "GINUX_FIXTURE: setflags-denied=-1",
+                              "GINUX_FIXTURE: fssetxattr-denied=-1",
+                              "GINUX_FIXTURE: enable-verity-denied=-1",
+                              "GINUX_FIXTURE: setversion-denied=-1",
+                              "GINUX_FIXTURE: getflags-denied-passes=1",
+                              "GINUX_FIXTURE: pipe-ioctl-passes=-25",
+                              "GINUX_FIXTURE: closed-fd-ioctl=-1",
                               "GINUX_FIXTURE: fchmod-stdin-denied=-1",
                               "GINUX_FIXTURE: empty-path-chmod-allowed=0",
                               "GINUX_FIXTURE: empty-path-utimens-allowed=0",
@@ -625,6 +649,12 @@ port_forwards = ["udp/lo/18083/18081"]'''))
               .stat().st_mode & 0o7777 == 0o600
               and int((root / "denied").stat().st_mtime) != 1
               and int((root / "tmp/cwd-allowed").stat().st_mtime) == 1
+              and flags_allowed in ("0", "-25", "-95")
+              and all(f"GINUX_POLICY_PATH: requested=fd:{number} resolved=/denied/file" in out
+                      for number in (77, 78, 79, 80))
+              and (flags_allowed != "0"
+                   or (inode_flags(root / "denied/file") & 0x40 == 0
+                       and inode_flags(root / "tmp/flags-allowed") & 0x40 != 0))
               and not os.path.lexists(root / "tmp/denied-alias")
               and not os.path.lexists(root / "tmp/denied-alias-follow")
               and not os.path.lexists(root / "run/systemd/propagate/denied-alias")
