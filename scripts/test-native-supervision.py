@@ -885,29 +885,42 @@ port_forwards = ["udp/lo/18083/18081"]'''))
               and (root / "tmp/fchmod-stdout").stat().st_mode & 0o7777 == 0o600
               and not os.path.lexists(root / "run/systemd/propagate/host-stdin"), code, out)
 
-        # With [access] uid = 1000 and gid = 1000 the workload runs as host
-        # uid 65534 but getuid and getgid answer 1000. A file it made reads
-        # as its own through fstat, newfstatat of the descriptor with
-        # AT_EMPTY_PATH, stat, lstat (as glibc's newfstatat with
-        # AT_SYMLINK_NOFOLLOW), newfstatat and statx (git compares lstat's
-        # owner with geteuid); root's /scenario and a file of another user
-        # keep their owners.
+        # The workload runs as host uid and gid 65534. Through fstat,
+        # newfstatat of the descriptor with AT_EMPTY_PATH, stat, lstat (as
+        # glibc's newfstatat with AT_SYMLINK_NOFOLLOW), newfstatat and statx
+        # (git compares lstat's owner with geteuid) a file of that host
+        # identity reads as the virtual identity, [access] uid = 1000 and
+        # gid = 1000 or root without it; any other owner reads as 65534, uid
+        # and gid separately, so root's /scenario and a file of another user
+        # never read as the workload's own. A statx with a NULL buffer does
+        # not disturb the next fstat.
         identity_config = work / "identity.toml"
         identity_config.write_text(configured.read_text() + "\n[access]\nuid = 1000\ngid = 1000\n")
         (root / "other-owned").write_text("other\n")
         os.chown(root / "other-owned", 4242, 4243)
-        code, out = run("1-owner", identity_config, configured_launch=True)
-        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        (root / "mixed-uid").write_text("mixed\n")
+        os.chown(root / "mixed-uid", 65534, 4243)
+        (root / "mixed-gid").write_text("mixed\n")
+        os.chown(root / "mixed-gid", 4242, 65534)
         methods = ("fstat", "fstatat-empty", "stat", "lstat", "fstatat", "statx")
-        check("stat-family owners follow the virtual identity", code == 0
-              and fixture == ["GINUX_FIXTURE: process-geteuid=1000:1000"]
-              + [f"GINUX_FIXTURE: own-{method}=1000:1000" for method in methods]
-              + [f"GINUX_FIXTURE: root-{method}=0:0" for method in methods]
-              + [f"GINUX_FIXTURE: other-{method}=4242:4243" for method in methods]
-              + ["GINUX_FIXTURE: statx-null-buffer=-14",
-                 "GINUX_FIXTURE: own-fstat-after-null-statx=1000:1000",
-                 "GINUX_FIXTURE: own-mode-after-null-statx=32768"]
-              and (root / "tmp/owner-probe").stat().st_uid == 65534, code, out)
+        for name, instance, virtual_uid, virtual_gid in (
+                ("[access] 1000:1000", identity_config, 1000, 1000),
+                ("root without [access]", configured, 0, 0)):
+            code, out = run("1-owner", instance, configured_launch=True)
+            fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+            owners = (("own", virtual_uid, virtual_gid), ("root", 65534, 65534),
+                      ("other", 65534, 65534), ("mixed-uid", virtual_uid, 65534),
+                      ("mixed-gid", 65534, virtual_gid))
+            check(f"stat-family owners follow the virtual identity ({name})", code == 0
+                  and fixture == [f"GINUX_FIXTURE: process-geteuid={virtual_uid}:{virtual_gid}"]
+                  + [f"GINUX_FIXTURE: {file}-{method}={uid}:{gid}"
+                     for file, uid, gid in owners for method in methods]
+                  + ["GINUX_FIXTURE: statx-null-buffer=-14",
+                     f"GINUX_FIXTURE: own-fstat-after-null-statx={virtual_uid}:{virtual_gid}",
+                     "GINUX_FIXTURE: own-mode-after-null-statx=32768"]
+                  and (root / "tmp/owner-probe").stat().st_uid == 65534, code, out)
+        for name in ("other-owned", "mixed-uid", "mixed-gid"):
+            os.unlink(root / name)
 
         # A child's exit interrupts each timed call (its SIGCHLD, ignored by
         # default, stops a traced task). poll, relative clock_nanosleep and a
