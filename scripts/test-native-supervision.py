@@ -558,7 +558,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
               and not (root / "tmp/dev-fd-script").exists(), code, out)
 
         # A filesystem deny entry: a link is resolved before the `..` after
-        # it, a path longer than 511 bytes in a writable directory works, and
+        # it, a path longer than 511 bytes in a writable directory works (also
+        # through its descriptor: fchmod, fstatfs, readlink), and
         # unlink and rename act on a link to a denied file, not on the file.
         # linkat of /proc/self/fd/N is judged by the file N names (through
         # an O_PATH link with AT_SYMLINK_FOLLOW, by the file the link
@@ -587,6 +588,9 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("deny list resolves links before .., long paths and link names", code == 0
               and fixture == ["GINUX_FIXTURE: long-path=1",
+                              "GINUX_FIXTURE: long-fd-fchmod=0",
+                              "GINUX_FIXTURE: long-fd-fstatfs=0",
+                              "GINUX_FIXTURE: long-fd-readlink=1",
                               "GINUX_FIXTURE: link-dir=0",
                               "GINUX_FIXTURE: dotdot-bypass=-1",
                               "GINUX_FIXTURE: denied-create=-1",
@@ -617,6 +621,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
               and not (root / "tmp/into-denied").is_symlink()
               and (root / "tmp/renamed-link").is_symlink()
               and (root / "denied/file").stat().st_mode & 0o7777 == 0o666
+              and (root / "tmp" / ("a" * 200) / ("b" * 200) / ("c" * 200) / "file")
+              .stat().st_mode & 0o7777 == 0o600
               and int((root / "denied").stat().st_mtime) != 1
               and int((root / "tmp/cwd-allowed").stat().st_mtime) == 1
               and not os.path.lexists(root / "tmp/denied-alias")

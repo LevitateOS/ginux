@@ -2219,6 +2219,16 @@ long native_fixture_main(const word *stack)
         deep[at] = 0;
         long deep_file = call4(2, (word)deep, 0x41 /* O_WRONLY|O_CREAT */, 0644, 0);
         print_result("GINUX_FIXTURE: long-path=", made == 3 && deep_file >= 0 && at > 511);
+        /* Its descriptor resolves to the whole path for fchmod, fstatfs and
+         * readlink of /proc/self/fd/N. */
+        char deep_link[48], deep_target[700];
+        word deep_statfs[15];
+        print_result("GINUX_FIXTURE: long-fd-fchmod=", call3(91, deep_file, 0600, 0));
+        print_result("GINUX_FIXTURE: long-fd-fstatfs=",
+                     call3(138, deep_file, (word)deep_statfs, 0));
+        print_result("GINUX_FIXTURE: long-fd-readlink=",
+                     call3(89, (word)fd_path(deep_link, "/proc/self/fd/", deep_file),
+                           (word)deep_target, sizeof deep_target) == (long)at);
         print_result("GINUX_FIXTURE: link-dir=",
                      call3(88, (word)"/denied/sub", (word)"/tmp/deny-dir-link", 0));
         print_result("GINUX_FIXTURE: dotdot-bypass=",

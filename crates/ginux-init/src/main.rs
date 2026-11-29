@@ -8596,7 +8596,7 @@ fn supervise_native(
                     ) {
                         false
                     } else {
-                        let mut target = [0u8; 512];
+                        let mut target = [0u8; NATIVE_PATH_MAX];
                         native_fd_instance_target(host_pid, registers.rdi as usize, &mut target)
                             .is_none_or(|length| {
                                 instance.config().filesystem_write_denied(&target[..length])
@@ -9163,7 +9163,7 @@ fn supervise_native(
                 _ => None,
             }
         };
-        let mut inotify_host_path = [0u8; 128];
+        let mut inotify_host_path = [0u8; NATIVE_PATH_MAX];
         let inotify_host_path_len = if mode == 3
             && syscall == 254
             && tracee_decimal_fd_path(host_pid, registers.rsi as usize)
@@ -9781,7 +9781,7 @@ fn supervise_native(
                     && virtual_path_len.is_some() =>
             {
                 let path = &virtual_path[..virtual_path_len.unwrap_or(0)];
-                let mut target = [0u8; 192];
+                let mut target = [0u8; NATIVE_PATH_MAX];
                 let target_len = native_virtual_proc_fd_number(path, task.virtual_id)
                     .and_then(|fd| {
                         native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64)
@@ -11306,7 +11306,7 @@ fn supervise_native(
                 let virtual_path =
                     native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
                         .map(|entry| &entry.path[..entry.path_len]);
-                let mut target = [0u8; 512];
+                let mut target = [0u8; NATIVE_PATH_MAX];
                 let target_len = if virtual_path.is_none() {
                     native_fd_instance_target(host_pid, registers.rdi as usize, &mut target)
                 } else {
@@ -13732,7 +13732,7 @@ fn native_proc_link_instance_target(
     native_buffer_append(&mut target_link, &mut target_len, suffix)?;
     target_link[target_len] = 0;
 
-    let mut root_target = [0u8; 256];
+    let mut root_target = [0u8; NATIVE_PATH_MAX];
     let root_count = unsafe {
         syscall4(
             ginux_core::SYS_READLINKAT as usize,
@@ -14152,7 +14152,7 @@ fn native_setid_fd_denied(config: &InstanceConfig, host_pid: usize, fd: usize, m
     if mode & 0o6000 == 0 {
         return false;
     }
-    let mut path = [0u8; 512];
+    let mut path = [0u8; NATIVE_PATH_MAX];
     let Some(length) = native_fd_instance_target(host_pid, fd, &mut path) else {
         return true;
     };
@@ -14285,7 +14285,7 @@ fn native_link_instance_target(
     native_buffer_append_u32(&mut fd_link, &mut fd_link_len, u32::try_from(fd).ok()?)?;
     fd_link[fd_link_len] = 0;
 
-    let mut root_target = [0u8; 256];
+    let mut root_target = [0u8; NATIVE_PATH_MAX];
     let root_count = unsafe {
         syscall4(
             ginux_core::SYS_READLINKAT as usize,
