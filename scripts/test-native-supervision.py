@@ -560,6 +560,10 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # A filesystem deny entry: a link is resolved before the `..` after
         # it, a path longer than 511 bytes in a writable directory works, and
         # unlink and rename act on a link to a denied file, not on the file.
+        # linkat of /proc/self/fd/N is judged by the file N names (through
+        # an O_PATH link with AT_SYMLINK_FOLLOW, by the file the link
+        # reaches), so a denied file gets no new writable name, not even
+        # through the systemd propagation link Ginux makes.
         deny_config = work / "deny.toml"
         deny_config.write_text(configured.read_text().replace(
             'create = ["/"]\n[contract.kernel]',
@@ -572,6 +576,9 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         (root / "denied/file").write_bytes(b"protected")
         (root / "denied/file").chmod(0o666)
         os.chown(root / "denied/file", 65534, 65534)
+        # Ginux makes systemd's propagation links into /run/systemd/propagate.
+        (root / "run/systemd/propagate").mkdir(parents=True, exist_ok=True)
+        (root / "run/systemd/propagate").chmod(0o777)
         code, out = run("2-deny-resolution", deny_config, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("deny list resolves links before .., long paths and link names", code == 0
@@ -590,15 +597,25 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: fsetxattr-denied=-1",
                               "GINUX_FIXTURE: removexattr-denied=-1",
                               "GINUX_FIXTURE: empty-path-chmod-denied=-1",
+                              "GINUX_FIXTURE: proc-fd-link-denied=-1",
+                              "GINUX_FIXTURE: proc-fd-link-alias-write=-2",
+                              "GINUX_FIXTURE: proc-fd-link-follow-denied=-1",
+                              "GINUX_FIXTURE: proc-fd-link-propagate-denied=-1",
                               "GINUX_FIXTURE: fchmod-stdin-denied=-1",
                               "GINUX_FIXTURE: empty-path-chmod-allowed=0",
-                              "GINUX_FIXTURE: empty-path-utimens-allowed=0"]
+                              "GINUX_FIXTURE: empty-path-utimens-allowed=0",
+                              "GINUX_FIXTURE: proc-fd-link-allowed=0"]
               and "GINUX_POLICY_PATH: requested=/tmp/deny-dir-link/../escape" in out
               and sorted(p.name for p in (root / "denied").iterdir()) == ["file", "sub"]
               and (root / "denied/file").read_bytes() == b"protected"
               and not (root / "tmp/into-denied").is_symlink()
               and (root / "tmp/renamed-link").is_symlink()
-              and (root / "denied/file").stat().st_mode & 0o7777 == 0o666, code, out)
+              and (root / "denied/file").stat().st_mode & 0o7777 == 0o666
+              and not os.path.lexists(root / "tmp/denied-alias")
+              and not os.path.lexists(root / "tmp/denied-alias-follow")
+              and not os.path.lexists(root / "run/systemd/propagate/denied-alias")
+              and (root / "tmp/allowed-alias").stat().st_ino
+              == (root / "tmp/allowed").stat().st_ino, code, out)
 
         # git: pack-objects, a fork child with a pipe dup2'd onto 1 and 2,
         # closes stdout itself; fstat(1) then fails with EBADF, so git does

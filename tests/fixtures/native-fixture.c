@@ -2253,6 +2253,28 @@ long native_fixture_main(const word *stack)
                      call3(197, (word)"/denied/file", (word)"user.ginux", 0));
         print_result("GINUX_FIXTURE: empty-path-chmod-denied=",
                      call4(452, ro, (word)"", 0644, 0x1000 /* AT_EMPTY_PATH */));
+        /* linkat of /proc/self/fd/N links the file N names, which is judged:
+         * a read-only descriptor of a denied file gets no writable name, nor
+         * does an O_PATH descriptor of a link to it with AT_SYMLINK_FOLLOW
+         * (olddirfd is not AT_FDCWD, so the call is not the systemd
+         * propagation link below), nor does the propagation link Ginux makes
+         * itself for an AT_FDCWD, AT_SYMLINK_FOLLOW call into
+         * /run/systemd/propagate/. */
+        print_result("GINUX_FIXTURE: proc-fd-link-denied=",
+                     call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", ro), (word)-100,
+                           (word)"/tmp/denied-alias", 0));
+        print_result("GINUX_FIXTURE: proc-fd-link-alias-write=",
+                     call3(2, (word)"/tmp/denied-alias", 1 /* O_WRONLY */, 0));
+        call3(88, (word)"/denied/file", (word)"/tmp/denied-symlink", 0);
+        long symlink_fd = call3(2, (word)"/tmp/denied-symlink",
+                                0x220000 /* O_PATH|O_NOFOLLOW */, 0);
+        long tmp_directory = call3(2, (word)"/tmp", 0x10000 /* O_DIRECTORY */, 0);
+        print_result("GINUX_FIXTURE: proc-fd-link-follow-denied=",
+                     call5(265, tmp_directory, (word)fd_path(path, "/proc/self/fd/", symlink_fd),
+                           (word)-100, (word)"/tmp/denied-alias-follow", 0x400 /* AT_SYMLINK_FOLLOW */));
+        print_result("GINUX_FIXTURE: proc-fd-link-propagate-denied=",
+                     call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", ro), (word)-100,
+                           (word)"/run/systemd/propagate/denied-alias", 0x400));
         call3(33, ro, 0, 0);
         print_result("GINUX_FIXTURE: fchmod-stdin-denied=", call3(91, 0, 0644, 0));
         long allowed = call4(2, (word)"/tmp/allowed", 0x42 /* O_RDWR|O_CREAT */, 0644, 0);
@@ -2260,6 +2282,10 @@ long native_fixture_main(const word *stack)
                      call4(452, allowed, (word)"", 0600, 0x1000));
         print_result("GINUX_FIXTURE: empty-path-utimens-allowed=",
                      call4(280, allowed, (word)"", 0, 0x1000));
+        /* An allowed file links through /proc/self/fd/N, olddirfd ignored. */
+        print_result("GINUX_FIXTURE: proc-fd-link-allowed=",
+                     call5(265, tmp_directory, (word)fd_path(path, "/proc/self/fd/", allowed),
+                           (word)-100, (word)"/tmp/allowed-alias", 0));
         return 0;
     }
     case '0': {

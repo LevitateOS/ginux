@@ -8504,6 +8504,27 @@ fn supervise_native(
         } else {
             None
         };
+        // A linkat whose source is `/proc/self/fd/N` links the file N names:
+        // the source is rewritten to that file's instance path
+        // (translate_proc_self_fd_target), read here once. The deny list
+        // judges this reading as well as the literal path, and the call then
+        // consumes exactly these bytes from the replay mapping. The
+        // descriptor barrier held for linkat keeps N from changing in
+        // between. The outer None is a source that is no such path, the
+        // inner one a descriptor whose file has no instance path.
+        let mut linkat_fd_source = [0u8; NATIVE_PATH_MAX];
+        let linkat_fd_source_len = if mode == 3
+            && syscall == ginux_core::SYS_LINKAT
+            && tracee_decimal_fd_path(host_pid, registers.rsi as usize)
+        {
+            Some(translate_proc_self_fd_target(
+                host_pid,
+                registers.rsi as usize,
+                &mut linkat_fd_source,
+            ))
+        } else {
+            None
+        };
         let path_policy_denied = mode == 3
             && !bootstrap_phase
             && match syscall {
@@ -8650,7 +8671,14 @@ fn supervise_native(
                     )
                 }
                 265 => {
-                    native_at_write_denied(
+                    linkat_fd_source_len.is_some_and(|length| {
+                        native_proc_fd_link_denied(
+                            instance.config(),
+                            root_descriptor,
+                            length.map(|length| &linkat_fd_source[..length]),
+                            registers.r8 & 0x400 != 0,
+                        )
+                    }) || native_at_write_denied(
                         instance.config(),
                         root_descriptor,
                         host_pid,
@@ -11712,24 +11740,25 @@ fn supervise_native(
                         native_fail(instance, pid, b"native pidfd selector translation failed");
                     }
                 }
-                if mode == 3
-                    && syscall == ginux_core::SYS_LINKAT
-                    && tracee_decimal_fd_path(host_pid, registers.rsi as usize)
-                {
-                    let mut target = [0u8; 512];
-                    let Some(target_len) = translate_proc_self_fd_target(
-                        host_pid,
-                        registers.rsi as usize,
-                        &mut target,
-                    ) else {
+                if let Some(target_len) = linkat_fd_source_len {
+                    // The source the deny list judged, installed in the
+                    // call's read-only replay mapping. It is absolute, so the
+                    // kernel ignores olddirfd.
+                    let Some(target_len) = target_len else {
                         native_fail(instance, pid, b"native linkat fd target resolution failed");
                     };
-                    let path_address = (registers.rsp as usize).saturating_sub(512);
-                    if !write_tracee_bytes(host_pid, path_address, &target[..=target_len]) {
+                    if task
+                        .path_call
+                        .install_translated_c_string(
+                            host_pid,
+                            1,
+                            &linkat_fd_source[..=target_len],
+                            &mut registers,
+                        )
+                        .is_err()
+                    {
                         native_fail(instance, pid, b"native linkat fd target translation failed");
                     }
-                    registers.rdi = (-100i32) as u32 as u64;
-                    registers.rsi = path_address as u64;
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
                         native_fail(instance, pid, b"native linkat register translation failed");
                     }
@@ -13586,6 +13615,44 @@ fn translate_proc_self_fd_target(
             input_len += 1;
         }
     }
+}
+
+/// Whether a linkat whose source is `/proc/self/fd/N` is refused by the
+/// filesystem deny list. `target` is the instance path the source is
+/// rewritten to (translate_proc_self_fd_target), None when N's file has no
+/// instance path. It is resolved in the instance root as the kernel will
+/// resolve the rewritten source, following its final link only with
+/// AT_SYMLINK_FOLLOW (`follow_final`), so an O_PATH descriptor of a link into
+/// a denied directory is judged by the file the link reaches. A source that
+/// cannot be judged is denied. With no deny entries this returns at once.
+#[inline(never)]
+fn native_proc_fd_link_denied(
+    config: &InstanceConfig,
+    root_descriptor: usize,
+    target: Option<&[u8]>,
+    follow_final: bool,
+) -> bool {
+    if config.filesystem_write_deny.as_slice().is_empty() {
+        return false;
+    }
+    let Some(target) = target else {
+        return true;
+    };
+    let mut resolved = [0u8; NATIVE_PATH_MAX + 1];
+    let Some(resolved_len) =
+        native_resolve_instance_path(root_descriptor, target, follow_final, &mut resolved)
+    else {
+        return true;
+    };
+    let denied = config.filesystem_write_denied(&resolved[..resolved_len]);
+    if denied {
+        write_all(b"GINUX_POLICY_PATH: requested=");
+        write_all(target);
+        write_all(b" resolved=");
+        write_all(&resolved[..resolved_len]);
+        write_all(b"\n");
+    }
+    denied
 }
 
 fn read_tracee_c_string(pid: usize, address: usize, output: &mut [u8]) -> Option<usize> {
