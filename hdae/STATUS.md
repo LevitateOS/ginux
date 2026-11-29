@@ -2,28 +2,162 @@
 
 ## Current checkpoint
 
-### Gate 48 immutable pathname Unix send snapshot
+### Gate 53 complete filesystem mediation
 
-- Gate 48 is active on `hdae/immutable-unix-sendmsg-snapshot` as the remaining
-  issue #297 security follow-up after Gate 47 and pull request #308.
-- Current `main` validates pathname Unix `sendmsg` from mutable guest memory,
-  then lets the host kernel reread the original header, vectors, destination,
-  and ancillary data. A sharing sibling can therefore change what executes
-  after validation.
-- The approved correction extends the existing bounded read-only native-network
-  snapshot/replay path to connected and pathname-addressed Unix `sendto`,
-  `sendmsg`, and `sendmmsg`; abstract addresses and `SCM_RIGHTS` remain denied.
-- Implementation commit `9d0e30d7` routes the complete Unix send object graph
-  through the read-only snapshot owner and adds a ptrace-controlled regression
-  that mutates the original pathname and payload after replay is staged.
-- Last evidence: `make check`, `make test-unit`, and isolated Python compilation
-  pass. Linux native, security, aggregate, and exact-head CI remain pending.
-- Open decisions or limitations: none; issue #300 remains a separate gate.
-- Exact next action: inspect pull request #315 exact-head CI, repair any
-  regression on this branch, and stop for human security review when it passes.
-- Delivery: pull request https://github.com/gmkurtzer/ginux/pull/315 is open;
-  reciprocal source and pull-request comments are posted. Exact-head CI is the
-  next evidence boundary.
+- Gate 53 implements issue #290's complete FS-001 through FS-019 boundary on
+  `hdae/filesystem-mediation-complete`; it remains a human security checkpoint
+  in `gates-todo`.
+- Every inventory-owned filesystem path now uses the Gate 31 immutable context,
+  typed root/cwd/descriptor authority, generation checks, protected pathname
+  replay, and one per-instance namespace commit barrier from policy resolution
+  through host syscall completion.
+- Read operations share a stable generation; namespace, metadata, cwd, and
+  `fchdir` changes are exclusive. A deterministic native FIFO/open and rename
+  schedule proves waiting-writer ordering, later-reader liveness, ptrace-stop
+  stability, exact object movement, and safe task-death cleanup.
+- Exec/execveat, inotify, shared-address-space teardown, task-table reuse,
+  null-path `utimensat`, contract-specific denial errno, and replay signal-mask
+  lifecycle gaps found during review are fixed. Replay addresses use a bounded
+  monotonic task-lifetime slot; shared-VM interruption fails the instance
+  closed.
+- `docs/filesystem-mediation.md` records supported and denied forms, exact
+  bounds, residual risks, and FS-001 through FS-019 enforcement/evidence
+  traceability. `docs/security-boundary.md` now describes the implemented lane.
+- Fresh local evidence passes `make check`, `make test-unit`, all six focused
+  filesystem suites, `make test-contract`, every aggregate `make test`
+  prerequisite, `make test-security`, `make test-recovery`,
+  `make test-multi-instance`, isolated `make test-native-vfs`, the complete
+  `make test-systemd` matrix, and `make test-rpm`.
+- The aggregate Gate 2 image check required a temporary worktree-local cache
+  because Docker cannot follow this worktree's absolute shared-cache symlink;
+  with that topology corrected it passed all eight checks, and the original
+  cache link was restored unchanged.
+- Local `sudo make test-native-supervision` is unavailable because the macOS
+  host requires an interactive sudo password. Required PR CI supplies this
+  privileged Linux run, including the deterministic native filesystem schedule.
+- Exact-head workflow run 45923555245 passes `changes`, `launch-integration`,
+  and `static-and-unit` at `90714388`, including complete privileged native
+  supervision. Gate 53 is technically passed.
+- Active skill: `hdae-development`
+- Skill path: `.agents/skills/hdae-development/SKILL.md`
+- Reload after context shift: required
+- Open decisions or limitations: the host kernel remains trusted while the
+  commit barrier holds the namespace generation stable; this is not complete
+  VFS compatibility or a hardware boundary. Gate 53 may not merge, close issue
+  #290, or move to `gates-done` before explicit acceptance.
+- Exact next action: commit and push this final evidence-only checkpoint, wait
+  for its exact-head required CI, mark pull request #349 ready, and stop for
+  human security review.
+- Delivery: draft pull request https://github.com/gmkurtzer/ginux/pull/349 is
+  open against `main` from `hdae/filesystem-mediation-complete`, is mergeable,
+  and contains `Closes #290`; it must not be merged before the human accepts
+  this checkpoint.
+
+## Prior checkpoint
+
+### Gate 52 native replay signal semantics
+
+- The human approved the three-phase signal design for issue #316 on
+  2026-11-25: block only across private stage transitions, restore the caller
+  mask for the real operation, then block private cleanup and return signal and
+  restart handling to the kernel with the caller's original state.
+- Gate 52 was explicitly accepted by the human on 2026-11-25 and is closed in
+  `hdae/gates-done/52-native-replay-signal-semantics.md`.
+- Scope covers staged clone3, shared-network send/sendmmsg, and inbound
+  SCM_RIGHTS cleanup plus deterministic handler-context and restart coverage.
+- The implementation now blocks workload signals only across private replay
+  transitions, restores the caller mask for the real operation, blocks again
+  for cleanup, and restores the complete caller frame before delivery.
+- Fresh evidence passes `make build`, `make check`, `make test-unit`, Python
+  syntax and patch checks, and all ten focused native cases in a disposable
+  Rocky 10 x86-64 QEMU host, including partial sendmmsg progress after the
+  second replayed message is interrupted.
+- Exact-head code-bearing commit `db6e8d0d` passed workflow run 45685303840:
+  `changes`, `static-and-unit`, and `launch-integration` are green, including
+  the complete native-supervision, process-native, gate-setup, and tracee-loss
+  regression matrix.
+- CI at `1f52c201` passed `static-and-unit` and found a fast-host fixture race:
+  consecutive blocking TCP cases reused port 18083. The cases now use isolated
+  ports 18083 through 18085, and all ten passed again in Rocky before the
+  subsequent exact-head run.
+- CI at `47f3dc2a` then passed static/unit and the preexisting native matrix but
+  timed out in `SA_RESTART`: one 64-KiB read did not always drain the faster
+  host's queued TCP data. The fixture now performs ten bounded nonblocking
+  drain rounds with a bounded receive buffer; all ten focused cases pass again.
+- CI at `6d4574b3` passed the blocking-send cases but showed TCP could free one
+  byte before the second sendmmsg replay. The partial-progress fixture now uses
+  a connected full Unix-stream peer, which cannot drain without a reader; local
+  x86-64 syntax checks and all ten Rocky cases pass with that transport.
+- Pull request https://github.com/gmkurtzer/ginux/pull/338 merged into `main` as
+  `0d668ffd`; fresh integrated-main workflow run 45708975262 passed.
+- Issue #316 is closed with the verified result and Gate 52 is in
+  `gates-done`.
+- Active skill: `hdae-development`
+- Skill path: `.agents/skills/hdae-development/SKILL.md`
+- Reload after context shift: required
+- Exact next action: none; Gate 52 is closed.
+
+### Gate 51 HDAE gate-ledger reconciliation
+
+- The human approved the reconciled Gate 51 checkpoint on 2026-11-24 after
+  pull request #333 merged as `f4b85186`.
+- The 27 technically delivered records reconciled by Gate 51 and Gate 51 itself
+  are closed under that consolidated acceptance. Gate 43 remains the only open
+  implementation gate. Gates 11 and 14 remain intentionally deferred under
+  their recorded return conditions.
+- Active skill: `hdae-development`
+- Skill path: `.agents/skills/hdae-development/SKILL.md`
+- Reload after context shift: required
+- Last evidence: post-acceptance verification passes `make check test-cli
+  test-unit test-bench-compare test-gate15-report`, aggregate `make test`,
+  `make test-security test-recovery test-contract test-systemd
+  test-multi-instance`, fresh RPM/allocator verification, the full 400-sample
+  dispatch matrix, and block, network, and systemd benchmarks. Five stale
+  harness or packaged-workflow assumptions were repaired in signed local
+  commits `d478e6ff`, `15b0bea7`, `10fd8080`, `eb5b54e5`, and `ac4f62c0`.
+- Performance status: selective CPU, memory, and mutex remain near native.
+  Selective thread-yield remains the known Gate 11 limitation at 0.8995x to
+  0.9387x native; paranoid thread-yield remains 0.0285x to 0.0360x native. The
+  guarded allocator remains the known Gate 43 baseline at 0.680x, 0.665x, and
+  0.573x native for 1, 2, and 4 threads. No new performance regression was
+  identified.
+- Open decisions or limitations: Gate 43 is unstarted and requires its own
+  explicit authorization. The post-acceptance corrective branch has not been
+  pushed or opened as a pull request.
+- Delivery: Gate 51 is merged through
+  https://github.com/gmkurtzer/ginux/pull/333. Corrective verification work is
+  local on `hdae/post-acceptance-verification-fixes`.
+- Exact next action: ask the human whether to push the corrective branch and
+  open its follow-up pull request. Do not begin Gate 43.
+
+### Prior checkpoint: Gate 50 scoped freestanding Rust flags
+
+- Gate 50 is active on `hdae/scope-freestanding-rustflags` for issue #318.
+- The x86-64 GNU target configuration applied freestanding linker flags to
+  ordinary host units whenever an x86-64 Linux host shared that triple.
+- The correction removes those repository-wide target flags and supplies the
+  unchanged flag set only to explicit freestanding package commands that also
+  specify `--target x86_64-unknown-linux-gnu`.
+- Linux CI now compiles every ordinary host package before the canonical
+  freestanding build; the five freestanding-only packages are excluded from
+  that host check.
+- Last evidence: the scoped host workspace check, `make check`, `make
+  test-unit`, and `make build` pass on macOS arm64. Exact x86-64 Linux behavior
+  remains delegated to pull-request CI.
+- Open decisions or limitations: none.
+- Signed implementation commit `f845cbf9` contains the correction and local
+  evidence.
+- Delivery: pull request https://github.com/gmkurtzer/ginux/pull/322 and both
+  reciprocal discussion links are present.
+- Exact next action: require exact-head Linux CI before integration.
+
+### Prior checkpoint: Gate 48 immutable pathname Unix send snapshot
+
+- Gate 48 was delivered through pull request #315 and merged into `main` as
+  `30250641`; issue #297 is closed.
+- Exact-head pull-request CI and fresh post-merge CI passed the changes,
+  static/unit, release-overflow, and launch-integration jobs.
+- Gate 48 remains in `gates-todo/` as a human security checkpoint record.
 
 ### Prior checkpoint: Gate 47 shared-network socket alias authority
 

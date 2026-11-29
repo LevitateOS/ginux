@@ -2100,4 +2100,129 @@ mod tests {
         assert_eq!(decide_balanced(435).action, Action::Deny(38));
         assert_eq!(decide_balanced(247).action, Action::Deny(38));
     }
+
+    #[test]
+    fn writev_admission_pins_fd_and_iovec_boundaries() {
+        // writev (20) mirrors write: only stdout/stderr, bounded iovec count.
+        for fd in 0u64..6 {
+            for iovcnt in [0u64, 1, 15, 16, 17, 32, 100] {
+                let allowed = matches!(fd, 1 | 2) && iovcnt <= 16;
+                assert_eq!(
+                    balanced_arguments_allowed(20, fd, 0, iovcnt),
+                    allowed,
+                    "writev fd {fd} iovcnt {iovcnt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn balanced_identity_reports_virtual_parent_and_group() {
+        assert_eq!(
+            balanced_identity_result(SYS_GETPID),
+            Some(BALANCED_VIRTUAL_PID)
+        );
+        assert_eq!(balanced_identity_result(SYS_GETPPID), Some(1));
+        assert_eq!(
+            balanced_identity_result(SYS_GETPGRP),
+            Some(BALANCED_VIRTUAL_PID)
+        );
+        assert_eq!(balanced_identity_result(SYS_GETUID), Some(0));
+        assert_eq!(balanced_identity_result(999), None);
+    }
+
+    #[test]
+    fn balanced_surface_maps_random_and_lifecycle() {
+        assert_eq!(balanced_surface(318), BalancedSurface::Random);
+        assert_eq!(balanced_surface(SYS_EXIT), BalancedSurface::Lifecycle);
+        assert_eq!(balanced_surface(SYS_EXIT_GROUP), BalancedSurface::Lifecycle);
+        assert_eq!(balanced_surface(1), BalancedSurface::Console);
+        assert_eq!(balanced_surface(9), BalancedSurface::Memory);
+        assert_eq!(balanced_surface(999), BalancedSurface::Denied);
+    }
+
+    #[test]
+    fn netlink_ack_rejects_malformed_and_matches_sequence() {
+        // Valid ACK: len=20, kind=2, seq=42, ack=0
+        let mut msg = [0u8; 20];
+        msg[0..4].copy_from_slice(&20u32.to_ne_bytes());
+        msg[4..6].copy_from_slice(&2u16.to_ne_bytes());
+        msg[8..12].copy_from_slice(&42u32.to_ne_bytes());
+        msg[16..20].copy_from_slice(&0i32.to_ne_bytes());
+        assert_eq!(loopback_netlink_ack_index(&msg, &[40, 42]), Ok(Some(1)));
+        assert_eq!(loopback_netlink_ack_index(&msg, &[99]), Ok(None));
+        // Positive ack -> not matched
+        msg[16..20].copy_from_slice(&1i32.to_ne_bytes());
+        assert_eq!(loopback_netlink_ack_index(&msg, &[42]), Ok(None));
+        // Malformed: message_length < 16
+        let mut bad = [0u8; 20];
+        bad[0..4].copy_from_slice(&12u32.to_ne_bytes());
+        assert_eq!(loopback_netlink_ack_index(&bad, &[42]), Err(-22));
+        // Malformed: exceeds payload
+        bad[0..4].copy_from_slice(&100u32.to_ne_bytes());
+        assert_eq!(loopback_netlink_ack_index(&bad, &[42]), Err(-22));
+        // Too-short payload
+        assert_eq!(loopback_netlink_ack_index(&[0; 12], &[42]), Ok(None));
+        // Multi-message: non-ACK (kind=3) then ACK at aligned offset
+        let mut multi = [0u8; 44];
+        // First msg: len=21 (needs padding to 24), kind=3 (not ACK)
+        multi[0..4].copy_from_slice(&21u32.to_ne_bytes());
+        multi[4..6].copy_from_slice(&3u16.to_ne_bytes());
+        // Second msg at offset 24: len=20, kind=2, seq=7, ack=-1
+        multi[24..28].copy_from_slice(&20u32.to_ne_bytes());
+        multi[28..30].copy_from_slice(&2u16.to_ne_bytes());
+        multi[32..36].copy_from_slice(&7u32.to_ne_bytes());
+        multi[40..44].copy_from_slice(&(-1i32).to_ne_bytes());
+        assert_eq!(loopback_netlink_ack_index(&multi, &[7]), Ok(Some(0)));
+    }
+
+    #[test]
+    fn prctl_admission_pins_option_and_arg_bounds() {
+        // option must be 0, arg1 <= 15
+        assert!(balanced_arguments_allowed(302, 0, 0, 0));
+        assert!(balanced_arguments_allowed(302, 0, 15, 0));
+        assert!(!balanced_arguments_allowed(302, 0, 16, 0));
+        assert!(!balanced_arguments_allowed(302, 1, 0, 0));
+        assert!(!balanced_arguments_allowed(302, 0, 100, 0));
+    }
+
+    #[test]
+    fn mmap_mprotect_reject_wx_and_wait4_rejects_pid_zero() {
+        for prot in 0u64..8 {
+            let wx = prot & 2 != 0 && prot & 4 != 0;
+            assert_eq!(
+                balanced_arguments_allowed(9, 0, 0x1000, prot),
+                !wx,
+                "mmap prot {prot}"
+            );
+            assert_eq!(
+                balanced_arguments_allowed(10, 0, 0x1000, prot),
+                !wx,
+                "mprotect prot {prot}"
+            );
+        }
+        assert!(!balanced_arguments_allowed(9, 0, 0x1000, 6 | 0x100));
+        assert!(!balanced_arguments_allowed(SYS_WAIT4, 0, 0, 0));
+        assert!(balanced_arguments_allowed(SYS_WAIT4, u64::MAX, 0, 0));
+        assert!(balanced_arguments_allowed(SYS_WAIT4, 1, 0, 0));
+    }
+
+    #[test]
+    fn write_admission_rejects_stdin_and_netlink_requires_ack_kind() {
+        // write(1) is console-only: stdin (fd 0) must never be admitted
+        assert!(!balanced_arguments_allowed(1, 0, 0x1000, 1));
+        assert!(balanced_arguments_allowed(1, 1, 0x1000, 1));
+        assert!(balanced_arguments_allowed(1, 2, 0x1000, 1));
+        assert!(!balanced_arguments_allowed(1, 3, 0x1000, 1));
+        // a well-formed non-ACK message (kind=3) must not retire a sequence
+        let mut msg = [0u8; 20];
+        msg[0..4].copy_from_slice(&20u32.to_ne_bytes());
+        msg[4..6].copy_from_slice(&3u16.to_ne_bytes());
+        msg[8..12].copy_from_slice(&7u32.to_ne_bytes());
+        msg[16..20].copy_from_slice(&0i32.to_ne_bytes());
+        assert_eq!(loopback_netlink_ack_index(&msg, &[7]), Ok(None));
+        // same bytes with kind=2 do retire it
+        msg[4..6].copy_from_slice(&2u16.to_ne_bytes());
+        assert_eq!(loopback_netlink_ack_index(&msg, &[7]), Ok(Some(0)));
+    }
 }

@@ -34,6 +34,7 @@ mod launch_storage;
 mod launch_tasks;
 mod native_clone;
 mod native_network;
+mod native_path;
 mod native_result;
 mod network_hooks;
 mod path_hooks;
@@ -3447,11 +3448,23 @@ fn native_tracee_setup_fail(code: usize) -> ! {
 #[derive(Clone, Copy)]
 struct NativeSupervisorTask {
     host_pid: usize,
+    // Unique for this task lifetime. A successful exec from CLONE_VM leaves
+    // its replay mapping in the siblings' old mm, so task-table slots cannot
+    // safely double as reusable mapping identities.
+    path_snapshot_slot: usize,
     clone_call: native_clone::Pending,
     network_call: native_network::Pending,
+    path_call: native_path::Pending,
+    filesystem_lease: ginux_fs_policy::namespace_commit::Lease,
+    filesystem_wait: ginux_fs_policy::namespace_commit::Lease,
+    replay_signal_mask: NativeReplaySignalMask,
     lifetime_pidfd: isize,
     virtual_id: TaskId,
     start_ticks: u64,
+    // A CLONE event shares the caller's address space. Private replay
+    // mappings can disappear with an ordinary forked task, but a shared-VM
+    // task cannot leave one behind for a sibling.
+    shared_vm: bool,
     awaiting_exit: bool,
     override_exit: bool,
     override_result: i64,
@@ -3475,8 +3488,6 @@ struct NativeSupervisorTask {
     pending_socket_cloexec: bool,
     pending_socket_family: u16,
     pending_socket_type: u8,
-    pending_sockaddr: usize,
-    pending_sockaddr_word: u64,
     pending_getsockname: usize,
     cgroup_procs_fds: [u64; NATIVE_PROC_FD_LIMIT / 64],
     pending_cgroup_procs_open: bool,
@@ -3513,6 +3524,84 @@ struct NativeScmRightsCleanup {
     count: usize,
     current: usize,
     rip: u64,
+    arguments: [u64; 6],
+}
+
+#[derive(Clone, Copy)]
+struct NativeReplaySignalMask {
+    caller: u64,
+    active: bool,
+    blocked: bool,
+}
+
+const EMPTY_REPLAY_SIGNAL_MASK: NativeReplaySignalMask = NativeReplaySignalMask {
+    caller: 0,
+    active: false,
+    blocked: false,
+};
+
+fn native_signal_mask_set(host_pid: usize, mask: u64) -> bool {
+    const PTRACE_SETSIGMASK: usize = 0x420b;
+    ptrace(
+        PTRACE_SETSIGMASK,
+        host_pid,
+        core::mem::size_of_val(&mask),
+        &mask as *const _ as usize,
+    ) >= 0
+}
+
+fn native_signal_mask_get_and_block(host_pid: usize, caller: &mut u64) -> bool {
+    const PTRACE_GETSIGMASK: usize = 0x420a;
+    if ptrace(
+        PTRACE_GETSIGMASK,
+        host_pid,
+        core::mem::size_of_val(caller),
+        caller as *mut _ as usize,
+    ) < 0
+    {
+        return false;
+    }
+    native_signal_mask_set(host_pid, u64::MAX)
+}
+
+fn native_replay_signal_begin(host_pid: usize, state: &mut NativeReplaySignalMask) -> bool {
+    if state.active {
+        return false;
+    }
+    let mut caller = 0;
+    if !native_signal_mask_get_and_block(host_pid, &mut caller) {
+        return false;
+    }
+    *state = NativeReplaySignalMask {
+        caller,
+        active: true,
+        blocked: true,
+    };
+    true
+}
+
+fn native_replay_signal_enter_call(host_pid: usize, state: &mut NativeReplaySignalMask) -> bool {
+    if !state.active || !state.blocked || !native_signal_mask_set(host_pid, state.caller) {
+        return false;
+    }
+    state.blocked = false;
+    true
+}
+
+fn native_replay_signal_enter_private(host_pid: usize, state: &mut NativeReplaySignalMask) -> bool {
+    if !state.active || state.blocked || !native_signal_mask_set(host_pid, u64::MAX) {
+        return false;
+    }
+    state.blocked = true;
+    true
+}
+
+fn native_replay_signal_finish(host_pid: usize, state: &mut NativeReplaySignalMask) -> bool {
+    if !state.active || !state.blocked || !native_signal_mask_set(host_pid, state.caller) {
+        return false;
+    }
+    *state = EMPTY_REPLAY_SIGNAL_MASK;
+    true
 }
 
 const EMPTY_SCM_RIGHTS_CLEANUP: NativeScmRightsCleanup = NativeScmRightsCleanup {
@@ -3521,6 +3610,7 @@ const EMPTY_SCM_RIGHTS_CLEANUP: NativeScmRightsCleanup = NativeScmRightsCleanup 
     count: 0,
     current: 0,
     rip: 0,
+    arguments: [0; 6],
 };
 
 #[derive(Clone, Copy)]
@@ -3554,7 +3644,28 @@ const EMPTY_NATIVE_DESCRIPTOR_TABLE: NativeDescriptorTable = NativeDescriptorTab
 fn native_descriptor_barrier_syscall(syscall: u64) -> bool {
     matches!(
         syscall,
-        2 | 3 | 16 | 32 | 33 | 47 | 56 | 57 | 58 | 59 | 72 | 257 | 292 | 293 | 299 | 435 | 436
+        2 | 3
+            | 16
+            | 32
+            | 33
+            | 47
+            | 56
+            | 57
+            | 58
+            | 59
+            | 72
+            | 81
+            | 85
+            | 257..=269
+            | 280
+            | 292
+            | 293
+            | 299
+            | 316
+            | 332
+            | 435..=437
+            | 439
+            | 452
     )
 }
 
@@ -5836,10 +5947,16 @@ fn supervise_native(
         root_object,
         Rights::LOOKUP.union(Rights::READ),
     );
-    let cwd_capability = Capability::unavailable(
+    // The tracee kernel fs context owns cwd.  Ginux never reconstructs it
+    // from a host pathname; chdir/fchdir and CLONE_FS operate on that same
+    // same-instance kernel object under continuous supervision.
+    let cwd_capability = Capability::new(
         CapabilityKind::WorkingDirectory,
         instance_token,
         instance_start_ns.max(1),
+        1,
+        root_object,
+        Rights::LOOKUP,
     );
 
     let mut status = 0i32;
@@ -5921,6 +6038,8 @@ fn supervise_native(
     let mut tasks: [Option<NativeSupervisorTask>; 128] = [None; 128];
     let mut network_buffers: [native_network::Buffer; 128] =
         core::array::from_fn(|_| native_network::Buffer::empty());
+    let mut path_buffers: [native_path::Buffer; 128] =
+        core::array::from_fn(|_| native_path::Buffer::empty());
     let mut retired_credentials = [EMPTY_RETIRED_CREDENTIAL; 128];
     let mut next_retired_credential = 0usize;
     let mut virtual_kernel_fds = [EMPTY_VIRTUAL_KERNEL_FD; NATIVE_VIRTUAL_KERNEL_FD_LIMIT];
@@ -5950,14 +6069,22 @@ fn supervise_native(
         mutation_owner: 0,
     };
     let mut next_descriptor_generation = 2u64;
+    let mut next_path_snapshot_slot = 1usize;
     let mut deferred_stops = [0i32; 128];
+    let mut filesystem_barrier = ginux_fs_policy::namespace_commit::Barrier::new();
     tasks[0] = Some(NativeSupervisorTask {
         host_pid: pid,
+        path_snapshot_slot: 0,
         clone_call: native_clone::Pending::empty(),
         network_call: native_network::Pending::empty(),
+        path_call: native_path::Pending::empty(),
+        filesystem_lease: ginux_fs_policy::namespace_commit::Lease::None,
+        filesystem_wait: ginux_fs_policy::namespace_commit::Lease::None,
+        replay_signal_mask: EMPTY_REPLAY_SIGNAL_MASK,
         lifetime_pidfd: -1,
         virtual_id: root_virtual,
         start_ticks: 0,
+        shared_vm: false,
         awaiting_exit: false,
         override_exit: false,
         override_result: 0,
@@ -5974,8 +6101,6 @@ fn supervise_native(
         pending_socket_cloexec: false,
         pending_socket_family: 0,
         pending_socket_type: 0,
-        pending_sockaddr: 0,
-        pending_sockaddr_word: 0,
         pending_getsockname: 0,
         cgroup_procs_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
         pending_cgroup_procs_open: false,
@@ -6005,18 +6130,24 @@ fn supervise_native(
         limits: native_default_limits(),
     });
     loop {
+        let deferred_ready = |slot: usize, status: &i32| {
+            if *status == 0 {
+                return false;
+            }
+            tasks[slot].is_some_and(|candidate| {
+                let owner = descriptor_tables[candidate.descriptor_table].mutation_owner;
+                (owner == 0 || owner == candidate.host_pid)
+                    && filesystem_barrier.can_acquire(
+                        slot,
+                        candidate.host_pid,
+                        candidate.filesystem_wait,
+                    )
+            })
+        };
         let ready_deferred = deferred_stops
             .iter()
             .enumerate()
-            .position(|(slot, status)| {
-                if *status == 0 {
-                    return false;
-                }
-                tasks[slot].is_some_and(|candidate| {
-                    let owner = descriptor_tables[candidate.descriptor_table].mutation_owner;
-                    owner == 0 || owner == candidate.host_pid
-                })
-            });
+            .position(|(slot, status)| deferred_ready(slot, status));
         let waited = if let Some(slot) = ready_deferred {
             status = deferred_stops[slot];
             deferred_stops[slot] = 0;
@@ -6088,6 +6219,24 @@ fn supervise_native(
                     b"native clone interrupted during private setup",
                 );
             }
+            if task.path_call.phase != native_path::Phase::Idle && task.shared_vm {
+                native_fail(
+                    instance,
+                    pid,
+                    b"native shared path interrupted during private setup",
+                );
+            }
+            // A non-CLONE child has a private mm. Its immutable replay mapping
+            // is destroyed with the task, so no tracee cleanup syscall is
+            // required before releasing the task-owned lease.
+            task.path_call = native_path::Pending::empty();
+            if task.filesystem_lease != ginux_fs_policy::namespace_commit::Lease::None
+                && !filesystem_barrier.release(task_index, task.host_pid, task.filesystem_lease)
+            {
+                native_fail(instance, pid, b"native filesystem barrier release failed");
+            }
+            task.filesystem_lease = ginux_fs_policy::namespace_commit::Lease::None;
+            task.filesystem_wait = ginux_fs_policy::namespace_commit::Lease::None;
             let exit_status = if status & 0x7f == 0 {
                 status >> 8
             } else {
@@ -6268,17 +6417,28 @@ fn supervise_native(
                 descriptor_tables[table].mutation_owner = 0;
                 table
             };
+            if next_path_snapshot_slot >= native_path::MAX_SLOTS {
+                native_fail(instance, pid, b"native path snapshot lifetime limit");
+            }
+            let child_path_snapshot_slot = next_path_snapshot_slot;
+            next_path_snapshot_slot += 1;
             tasks[child_slot] = Some(NativeSupervisorTask {
                 host_pid: child_host_pid,
+                path_snapshot_slot: child_path_snapshot_slot,
                 clone_call: if task.clone_call.phase == native_clone::Phase::Call {
                     task.clone_call.child()
                 } else {
                     native_clone::Pending::empty()
                 },
                 network_call: native_network::Pending::empty(),
+                path_call: native_path::Pending::empty(),
+                filesystem_lease: ginux_fs_policy::namespace_commit::Lease::None,
+                filesystem_wait: ginux_fs_policy::namespace_commit::Lease::None,
+                replay_signal_mask: EMPTY_REPLAY_SIGNAL_MASK,
                 lifetime_pidfd,
                 virtual_id: child_virtual,
                 start_ticks: child_start_ticks,
+                shared_vm: event == PTRACE_EVENT_CLONE,
                 awaiting_exit: false,
                 override_exit: false,
                 override_result: 0,
@@ -6295,8 +6455,6 @@ fn supervise_native(
                 pending_socket_cloexec: false,
                 pending_socket_family: 0,
                 pending_socket_type: 0,
-                pending_sockaddr: 0,
-                pending_sockaddr_word: 0,
                 pending_getsockname: 0,
                 cgroup_procs_fds: task.cgroup_procs_fds,
                 pending_cgroup_procs_open: false,
@@ -6352,6 +6510,35 @@ fn supervise_native(
             continue;
         }
         if event == PTRACE_EVENT_EXEC {
+            // The successful exec destroyed the old private pathname mapping.
+            // Release the read generation here because Linux reports the exec
+            // event instead of the ordinary syscall-exit cleanup path.
+            if task.path_call.phase != native_path::Phase::Idle {
+                task.path_call = native_path::Pending::empty();
+            }
+            if task.filesystem_lease != ginux_fs_policy::namespace_commit::Lease::None {
+                if !filesystem_barrier.release(task_index, task.host_pid, task.filesystem_lease) {
+                    native_fail(instance, pid, b"native exec filesystem barrier lost");
+                }
+                task.filesystem_lease = ginux_fs_policy::namespace_commit::Lease::None;
+            }
+            // The real exec ran with the caller's signal mask restored.  It
+            // replaces the old address space before the private cleanup phase,
+            // so there is no mapping to unmap and no blocked mask to restore;
+            // only the supervisor bookkeeping remains to be retired.
+            if task.replay_signal_mask.active {
+                if task.replay_signal_mask.blocked {
+                    native_fail(instance, pid, b"native exec replay mask remained blocked");
+                }
+                task.replay_signal_mask = EMPTY_REPLAY_SIGNAL_MASK;
+            }
+            // PTRACE_EVENT_EXEC replaces the successful exec's ordinary
+            // syscall-exit stop. The new program therefore has no host call
+            // pending when it begins, including if a signal stop arrives
+            // before its first seccomp entry.
+            task.awaiting_exit = false;
+            task.override_exit = false;
+            task.shared_vm = false;
             let _ = processes.exec(task.virtual_id);
             if mode == 3 {
                 native_virtual_kernel_exec(&mut virtual_kernel_fds, host_pid);
@@ -6569,21 +6756,6 @@ fn supervise_native(
             continue;
         }
 
-        if entry_syscall.is_some_and(native_descriptor_barrier_syscall)
-            && task.descriptor_barrier == usize::MAX
-        {
-            let table = task.descriptor_table;
-            if descriptor_tables[table].mutation_owner != 0 {
-                native_fail(
-                    instance,
-                    pid,
-                    b"native descriptor mutation barrier collision",
-                );
-            }
-            descriptor_tables[table].mutation_owner = task.host_pid;
-            task.descriptor_barrier = table;
-        }
-
         if task.initial_exec_pending && entry_syscall == Some(59) {
             let mut listener = -1isize;
             if !direct_yield
@@ -6712,6 +6884,58 @@ fn supervise_native(
             unsafe { registers.assume_init() }
         };
 
+        // A mode-3 pathname's first stop only snapshots its caller bytes. Its
+        // replay stop is the policy/commit boundary. Acquire namespace and
+        // descriptor protection there, before restoring the caller's signal
+        // mask for the real operation. A conflicting replay remains safely in
+        // its private blocked-mask phase while deferred.
+        let starts_path_snapshot = seccomp_entry
+            && mode == 3
+            && task.path_call.phase == native_path::Phase::Idle
+            && native_path::has_snapshot(registers.orig_rax);
+        if seccomp_entry && !starts_path_snapshot {
+            let syscall = registers.orig_rax;
+            let requested_filesystem_lease = if task.filesystem_wait.is_waiting() {
+                task.filesystem_wait
+            } else {
+                ginux_fs_policy::namespace_commit::lease_for(syscall)
+            };
+            if task.filesystem_lease == ginux_fs_policy::namespace_commit::Lease::None
+                && requested_filesystem_lease.is_waiting()
+            {
+                if !filesystem_barrier.acquire(
+                    task_index,
+                    task.host_pid,
+                    requested_filesystem_lease,
+                ) {
+                    if deferred_stops[task_index] != 0 {
+                        native_fail(instance, pid, b"native filesystem stop already deferred");
+                    }
+                    task.filesystem_wait = requested_filesystem_lease;
+                    deferred_stops[task_index] = status;
+                    tasks[task_index] = Some(task);
+                    continue;
+                }
+                task.filesystem_lease = requested_filesystem_lease;
+                task.filesystem_wait = ginux_fs_policy::namespace_commit::Lease::None;
+            }
+            // Namespace acquisition precedes descriptor-table acquisition.
+            // The reverse order can deadlock when a shared-table sibling owns
+            // the namespace generation and must reach its exit stop.
+            if native_descriptor_barrier_syscall(syscall) && task.descriptor_barrier == usize::MAX {
+                let table = task.descriptor_table;
+                if descriptor_tables[table].mutation_owner != 0 {
+                    native_fail(
+                        instance,
+                        pid,
+                        b"native descriptor mutation barrier collision",
+                    );
+                }
+                descriptor_tables[table].mutation_owner = task.host_pid;
+                task.descriptor_barrier = table;
+            }
+        }
+
         if seccomp_entry
             && matches!(
                 task.clone_call.phase,
@@ -6720,6 +6944,11 @@ fn supervise_native(
         {
             if !task.clone_call.matches_entry(&registers) {
                 native_fail(instance, pid, b"native clone replay mismatch");
+            }
+            if task.clone_call.phase == native_clone::Phase::Call
+                && !native_replay_signal_enter_call(host_pid, &mut task.replay_signal_mask)
+            {
+                native_fail(instance, pid, b"native clone call mask restore failed");
             }
             task.awaiting_exit = true;
             tasks[task_index] = Some(task);
@@ -6737,12 +6966,38 @@ fn supervise_native(
             if !task.network_call.matches_entry(&registers) {
                 native_fail(instance, pid, b"native network replay mismatch");
             }
+            if task.network_call.phase == native_network::Phase::Call
+                && !native_replay_signal_enter_call(host_pid, &mut task.replay_signal_mask)
+            {
+                native_fail(instance, pid, b"native network call mask restore failed");
+            }
             task.awaiting_exit = true;
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
                 native_fail(instance, pid, b"native network replay resume failed");
             }
             continue;
+        }
+        if seccomp_entry
+            && matches!(
+                task.path_call.phase,
+                native_path::Phase::Call | native_path::Phase::Unmap
+            )
+        {
+            if !task.path_call.matches_entry(&registers) {
+                native_fail(instance, pid, b"native path replay mismatch");
+            }
+            if task.path_call.phase == native_path::Phase::Unmap {
+                task.awaiting_exit = true;
+                tasks[task_index] = Some(task);
+                if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
+                    native_fail(instance, pid, b"native path cleanup resume failed");
+                }
+                continue;
+            }
+            if !native_replay_signal_enter_call(host_pid, &mut task.replay_signal_mask) {
+                native_fail(instance, pid, b"native path call mask restore failed");
+            }
         }
         if seccomp_entry && task.close_range_split.stage == NativeCloseRangeStage::Upper {
             // The upper part of a close_range that spans the protected
@@ -6798,9 +7053,20 @@ fn supervise_native(
             registers.rip = cleanup.rip;
             registers.rax = (-EPERM) as u64;
             registers.orig_rax = task.syscall;
+            [
+                registers.rdi,
+                registers.rsi,
+                registers.rdx,
+                registers.r10,
+                registers.r8,
+                registers.r9,
+            ] = cleanup.arguments;
             task.scm_rights_cleanup = EMPTY_SCM_RIGHTS_CLEANUP;
             task.awaiting_exit = false;
             task.override_exit = false;
+            if !native_replay_signal_finish(host_pid, &mut task.replay_signal_mask) {
+                native_fail(instance, pid, b"native SCM_RIGHTS mask restore failed");
+            }
             if task.descriptor_barrier == usize::MAX
                 || descriptor_tables[task.descriptor_barrier].mutation_owner != task.host_pid
             {
@@ -6819,6 +7085,60 @@ fn supervise_native(
                 );
             }
             continue;
+        }
+
+        if !seccomp_entry && task.awaiting_exit && task.path_call.phase != native_path::Phase::Idle
+        {
+            use native_path::Phase;
+            match task.path_call.phase {
+                Phase::Map => {
+                    task.path_call
+                        .mapped(host_pid, &path_buffers[task_index], &mut registers)
+                        .unwrap_or_else(|_| {
+                            native_fail(instance, pid, b"native path snapshot write failed")
+                        });
+                    task.awaiting_exit = false;
+                    tasks[task_index] = Some(task);
+                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                        || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
+                    {
+                        native_fail(instance, pid, b"native path snapshot resume failed");
+                    }
+                    continue;
+                }
+                Phase::Call => {
+                    if !native_replay_signal_enter_private(host_pid, &mut task.replay_signal_mask) {
+                        native_fail(instance, pid, b"native path cleanup mask failed");
+                    }
+                    let result = if task.override_exit {
+                        task.override_result
+                    } else {
+                        registers.rax as i64
+                    };
+                    task.path_call.unmap(&mut registers, result);
+                    task.awaiting_exit = false;
+                    task.override_exit = false;
+                    tasks[task_index] = Some(task);
+                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                        || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
+                    {
+                        native_fail(instance, pid, b"native path cleanup start failed");
+                    }
+                    continue;
+                }
+                Phase::Unmap => {
+                    if registers.rax as i64 != 0 {
+                        native_fail(instance, pid, b"native path snapshot cleanup failed");
+                    }
+                    let _reissued = task.path_call.restore(&mut registers);
+                    if !native_replay_signal_finish(host_pid, &mut task.replay_signal_mask) {
+                        native_fail(instance, pid, b"native path mask restore failed");
+                    }
+                    task.override_exit = true;
+                    task.override_result = registers.rax as i64;
+                }
+                Phase::Idle => {}
+            }
         }
 
         let mut network_reissued = false;
@@ -6844,6 +7164,9 @@ fn supervise_native(
                     continue;
                 }
                 Phase::Call => {
+                    if !native_replay_signal_enter_private(host_pid, &mut task.replay_signal_mask) {
+                        native_fail(instance, pid, b"native network cleanup mask failed");
+                    }
                     task.network_call
                         .completed_call(host_pid, &mut registers)
                         .unwrap_or_else(|_| {
@@ -6865,6 +7188,9 @@ fn supervise_native(
                         native_fail(instance, pid, b"native network snapshot cleanup failed");
                     }
                     network_reissued = task.network_call.restore(&mut registers);
+                    if !native_replay_signal_finish(host_pid, &mut task.replay_signal_mask) {
+                        native_fail(instance, pid, b"native network mask restore failed");
+                    }
                     task.override_exit = true;
                     task.override_result = registers.rax as i64;
                 }
@@ -6897,6 +7223,9 @@ fn supervise_native(
                     } else {
                         registers.rax as i64
                     };
+                    if !native_replay_signal_enter_private(host_pid, &mut task.replay_signal_mask) {
+                        native_fail(instance, pid, b"native clone cleanup mask failed");
+                    }
                     task.clone_call.unmap(&mut registers, result);
                     task.awaiting_exit = false;
                     task.override_exit = false;
@@ -6915,6 +7244,9 @@ fn supervise_native(
                         native_fail(instance, pid, b"native clone snapshot cleanup failed");
                     }
                     reissued = task.clone_call.restore(&mut registers);
+                    if !native_replay_signal_finish(host_pid, &mut task.replay_signal_mask) {
+                        native_fail(instance, pid, b"native clone mask restore failed");
+                    }
                     task.override_exit = true;
                     task.override_result = registers.rax as i64;
                 }
@@ -7093,16 +7425,9 @@ fn supervise_native(
                 // The upper part returned. The caller's own signal mask
                 // comes back, and a signal blocked between the parts is
                 // delivered as the call returns.
-                const PTRACE_SETSIGMASK: usize = 0x420b;
                 let mask = task.close_range_split.mask;
                 task.close_range_split = NativeCloseRangeSplit::IDLE;
-                if ptrace(
-                    PTRACE_SETSIGMASK,
-                    host_pid,
-                    core::mem::size_of_val(&mask),
-                    &mask as *const _ as usize,
-                ) < 0
-                {
+                if !native_signal_mask_set(host_pid, mask) {
                     native_fail(instance, pid, b"native close range mask restore failed");
                 }
             }
@@ -7154,8 +7479,9 @@ fn supervise_native(
                 write_all(b" contract=");
                 write_all(contract.digest());
                 write_all(b" phase=exit result=");
-                // A reissued clone3 has its number back in RAX; record what
-                // the kernel returned for the abandoned attempt.
+                // A restart-coded staged call is restored into the caller's
+                // syscall frame so Linux applies its signal restart rules;
+                // audit the private call's result before that delivery.
                 write_i64(if reissued {
                     task.clone_call.result
                 } else {
@@ -7284,7 +7610,18 @@ fn supervise_native(
                             count: received.count,
                             current: 0,
                             rip: registers.rip,
+                            arguments: [
+                                registers.rdi,
+                                registers.rsi,
+                                registers.rdx,
+                                registers.r10,
+                                registers.r8,
+                                registers.r9,
+                            ],
                         };
+                        if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
+                            native_fail(instance, pid, b"native SCM_RIGHTS mask block failed");
+                        }
                         write_all(b"GINUX_NETWORK_AUDIT: action=deny-scm-rights direction=receive descriptors=");
                         write_u64(received.count as u64);
                         write_all(b" result=-1\n");
@@ -7421,19 +7758,6 @@ fn supervise_native(
                     socket.source_bound = true;
                 }
             }
-            if task.pending_sockaddr != 0 {
-                if ptrace(
-                    PTRACE_POKEDATA,
-                    host_pid,
-                    task.pending_sockaddr,
-                    task.pending_sockaddr_word as usize,
-                ) < 0
-                {
-                    native_fail(instance, pid, b"native translated sockaddr restore failed");
-                }
-                task.pending_sockaddr = 0;
-                task.pending_sockaddr_word = 0;
-            }
             if task.pending_getsockname != 0 && registers.rax as i64 == 0 {
                 let internal_port = task.descriptor_table;
                 let internal_port =
@@ -7568,6 +7892,12 @@ fn supervise_native(
                 }
                 task.descriptor_barrier = usize::MAX;
             }
+            if task.filesystem_lease != ginux_fs_policy::namespace_commit::Lease::None {
+                if !filesystem_barrier.release(task_index, task.host_pid, task.filesystem_lease) {
+                    native_fail(instance, pid, b"native filesystem barrier lost");
+                }
+                task.filesystem_lease = ginux_fs_policy::namespace_commit::Lease::None;
+            }
             if close_range_upper && task.descriptor_barrier == usize::MAX {
                 descriptor_tables[task.descriptor_table].mutation_owner = task.host_pid;
                 task.descriptor_barrier = task.descriptor_table;
@@ -7586,23 +7916,8 @@ fn supervise_native(
             if close_range_upper {
                 // Block every signal the kernel lets a tracer block until the
                 // upper part's exit stop, keeping the caller's mask.
-                const PTRACE_GETSIGMASK: usize = 0x420a;
-                const PTRACE_SETSIGMASK: usize = 0x420b;
                 let mut mask = 0u64;
-                let blocked = u64::MAX;
-                if ptrace(
-                    PTRACE_GETSIGMASK,
-                    host_pid,
-                    core::mem::size_of_val(&mask),
-                    &mut mask as *mut _ as usize,
-                ) < 0
-                    || ptrace(
-                        PTRACE_SETSIGMASK,
-                        host_pid,
-                        core::mem::size_of_val(&blocked),
-                        &blocked as *const _ as usize,
-                    ) < 0
-                {
+                if !native_signal_mask_get_and_block(host_pid, &mut mask) {
                     native_fail(instance, pid, b"native close range mask failed");
                 }
                 task.close_range_split.replay(&mut registers, mask);
@@ -7624,6 +7939,50 @@ fn supervise_native(
             native_fail(instance, pid, b"unexpected native syscall-exit stop");
         }
 
+        if seccomp_entry
+            && mode == 3
+            && task.path_call.phase == native_path::Phase::Idle
+            && native_path::has_snapshot(registers.orig_rax)
+        {
+            match native_path::Pending::snapshot(
+                host_pid,
+                task.path_snapshot_slot,
+                &registers,
+                &mut path_buffers[task_index],
+            ) {
+                Ok(snapshot) => {
+                    task.path_call = snapshot;
+                    if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
+                        native_fail(instance, pid, b"native path mask block failed");
+                    }
+                    task.path_call.map(&mut registers);
+                    task.awaiting_exit = true;
+                    tasks[task_index] = Some(task);
+                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                        || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                    {
+                        native_fail(instance, pid, b"native path snapshot setup failed");
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    sequence += 1;
+                    task.syscall = registers.orig_rax;
+                    registers.orig_rax = u64::MAX;
+                    task.awaiting_exit = true;
+                    task.override_exit = true;
+                    task.override_result = error;
+                    line(b"emulate surface=immutable-filesystem-path result=invalid");
+                    tasks[task_index] = Some(task);
+                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                        || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                    {
+                        native_fail(instance, pid, b"native path snapshot denial failed");
+                    }
+                    continue;
+                }
+            }
+        }
         sequence += 1;
         let syscall = entry_syscall.unwrap_or_else(|| {
             native_fail(instance, pid, b"native syscall entry missing seccomp event")
@@ -7719,11 +8078,12 @@ fn supervise_native(
             task.pending_getsockname = registers.rsi as usize;
         }
         if shared_network && matches!(syscall, 42 | 49) {
-            if native_socket_family(
+            let socket_family = native_socket_family(
                 &descriptor_tables[task.descriptor_table],
                 &socket_objects,
                 registers.rdi,
-            ) == Some(1)
+            );
+            if socket_family == Some(1)
                 && !native_unix_address_allowed(host_pid, registers.rsi as usize, registers.rdx)
             {
                 write_all(b"emulate surface=unsupported-unix-address length=");
@@ -7741,47 +8101,55 @@ fn supervise_native(
                 }
                 continue;
             }
-            let protocol = native_socket_protocol(
-                &descriptor_tables[task.descriptor_table],
-                &socket_objects,
-                registers.rdi,
-            );
-            if let Some((word, port)) =
-                native_sockaddr_port(host_pid, registers.rsi as usize, registers.rdx)
-            {
+            if matches!(socket_family, Some(2 | 10)) {
+                let protocol = native_socket_protocol(
+                    &descriptor_tables[task.descriptor_table],
+                    &socket_objects,
+                    registers.rdi,
+                );
                 let ingress = syscall == 49;
                 let network_protocol = match protocol {
                     1 => Some(NetworkProtocol::Tcp),
                     2 => Some(NetworkProtocol::Udp),
                     _ => None,
                 };
-                if network_protocol.is_none()
-                    || !instance.config().network_allows(
+                let mut snapshot = native_network::Pending::snapshot_sockaddr(
+                    host_pid,
+                    task_index,
+                    &registers,
+                    &mut network_buffers[task_index],
+                );
+                let mut error = None;
+                let port = snapshot
+                    .as_ref()
+                    .ok()
+                    .and_then(|candidate| candidate.destinations().first().copied().flatten())
+                    .map(|destination| destination.port);
+                if network_protocol.is_none() {
+                    error = Some(-EPERM);
+                } else if let Some(port) = port {
+                    if !instance.config().network_allows(
                         ingress,
                         network_protocol.unwrap_or(NetworkProtocol::Tcp),
                         port,
-                    )
-                {
+                    ) {
+                        error = Some(-EPERM);
+                    }
+                } else if let Err(snapshot_error) = &snapshot {
+                    error = Some(*snapshot_error);
+                } else {
+                    error = Some(-EINVAL);
+                }
+                if error == Some(-EPERM) {
                     write_all(b"GINUX_NETWORK_AUDIT: action=deny direction=");
                     write_all(if ingress { b"ingress" } else { b"egress" });
                     write_all(b" port=");
-                    write_u64(port as u64);
+                    write_u64(port.unwrap_or_default() as u64);
                     write_all(b" result=-");
                     write_u64(EPERM as u64);
                     write_all(b"\n");
-                    registers.orig_rax = u64::MAX;
-                    task.awaiting_exit = true;
-                    task.override_exit = true;
-                    task.override_result = -EPERM;
-                    tasks[task_index] = Some(task);
-                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                        || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
-                    {
-                        native_fail(instance, pid, b"native network policy denial failed");
-                    }
-                    continue;
                 }
-                if !ingress {
+                if error.is_none() && !ingress {
                     if let Some(source) = instance.config().network_source_ipv4() {
                         let socket_index = native_socket_object_index(
                             &descriptor_tables[task.descriptor_table],
@@ -7803,10 +8171,13 @@ fn supervise_native(
                         }
                     }
                 }
-                if ingress {
+                if error.is_none() && ingress {
+                    let candidate = snapshot.as_mut().unwrap_or_else(|_| unreachable!());
+                    let word = candidate.sockaddr_word();
+                    let port = port.unwrap_or_default();
                     let mut translated = word;
                     if let Some(source) = instance.config().network_source_ipv4() {
-                        if word >> 32 == 0 {
+                        if word & 0xffff == 2 {
                             translated = native_sockaddr_with_source(translated, source);
                         }
                     }
@@ -7833,19 +8204,40 @@ fn supervise_native(
                         write_all(b"\n");
                     }
                     if translated != word {
-                        if ptrace(
-                            PTRACE_POKEDATA,
-                            host_pid,
-                            registers.rsi as usize,
-                            translated as usize,
-                        ) < 0
-                        {
-                            native_fail(instance, pid, b"native network translation failed");
-                        }
-                        task.pending_sockaddr = registers.rsi as usize;
-                        task.pending_sockaddr_word = word;
+                        candidate.set_sockaddr_word(&mut network_buffers[task_index], translated);
                     }
                 }
+                task.awaiting_exit = true;
+                match (snapshot, error) {
+                    (Ok(snapshot), None) => {
+                        task.network_call = snapshot;
+                        if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
+                            native_fail(instance, pid, b"native network mask block failed");
+                        }
+                        task.network_call.map(&mut registers);
+                        line(b"mediate surface=immutable-network-address result=pending");
+                    }
+                    (_, Some(error)) => {
+                        write_all(b"emulate surface=immutable-network-address result=");
+                        write_i64(error);
+                        write_all(b"\n");
+                        registers.orig_rax = u64::MAX;
+                        task.override_exit = true;
+                        task.override_result = error;
+                    }
+                    _ => unreachable!(),
+                }
+                tasks[task_index] = Some(task);
+                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                {
+                    native_fail(
+                        instance,
+                        pid,
+                        b"native network-address snapshot setup failed",
+                    );
+                }
+                continue;
             }
         }
         let transfers_descriptor = shared_network
@@ -7909,6 +8301,9 @@ fn supervise_native(
                         socket.netlink_count += 1;
                     }
                     task.network_call = snapshot;
+                    if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
+                        native_fail(instance, pid, b"native netlink mask block failed");
+                    }
                     task.network_call.map(&mut registers);
                     line(b"mediate surface=validated-loopback-netlink result=pending");
                 }
@@ -7970,6 +8365,9 @@ fn supervise_native(
             match snapshot {
                 Ok(snapshot) => {
                     task.network_call = snapshot;
+                    if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
+                        native_fail(instance, pid, b"native Unix-send mask block failed");
+                    }
                     task.network_call.map(&mut registers);
                     line(b"mediate surface=immutable-unix-send result=pending");
                 }
@@ -8066,6 +8464,9 @@ fn supervise_native(
             match (snapshot, error) {
                 (Ok(snapshot), None) => {
                     task.network_call = snapshot;
+                    if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
+                        native_fail(instance, pid, b"native network mask block failed");
+                    }
                     task.network_call.map(&mut registers);
                     line(b"mediate surface=immutable-network-send result=pending");
                 }
@@ -8327,8 +8728,10 @@ fn supervise_native(
         let clone_memory_denied = mode == 3 && native_clone::changes_snapshot(syscall, &registers);
         let network_memory_denied =
             mode == 3 && native_network::changes_snapshot(syscall, &registers);
+        let path_memory_denied = mode == 3 && native_path::changes_snapshot(syscall, &registers);
         let local_policy_denied = clone_memory_denied
             || network_memory_denied
+            || path_memory_denied
             || path_policy_denied
             || setid_policy_denied
             || device_node_policy_denied;
@@ -8338,6 +8741,8 @@ fn supervise_native(
                 b"clone-arguments"
             } else if network_memory_denied {
                 b"network-arguments"
+            } else if path_memory_denied {
+                b"filesystem-path-snapshot"
             } else if path_policy_denied {
                 b"filesystem-write"
             } else if setid_policy_denied {
@@ -8430,42 +8835,66 @@ fn supervise_native(
                 root: root_capability,
                 cwd: cwd_capability,
                 descriptor_table: descriptor_capability,
-                cwd_generation: 0,
+                cwd_generation: 1,
                 descriptor_generation: table_generation,
             },
             ContractAuthorization::from(contract_action),
         );
-        let implementation_decision =
-            if local_policy_denied || matches!(contract_action, ContractAction::Deny(_)) {
+        // Preserve the contract's exact unsupported errno. Descriptor
+        // authority is an additional guard only for admitted operations; a
+        // contract denial must not be rewritten to EPERM merely because the
+        // route correctly refuses a denied authorization.
+        let descriptor_authority_denied = !matches!(contract_action, ContractAction::Deny(_))
+            && ginux_fs_policy::operation(syscall)
+                .is_some_and(|operation| operation.owner == ginux_fs_policy::Owner::DescriptorCore)
+            && ginux_fs_policy::descriptor_kernel_route(&call).is_err();
+        let explicit_filesystem_denial = ginux_fs_policy::operation(syscall)
+            .filter(|operation| operation.owner == ginux_fs_policy::Owner::ExplicitDeny)
+            .map(|operation| operation.unsupported_errno);
+        let implementation_decision = if local_policy_denied
+            || descriptor_authority_denied
+            || matches!(contract_action, ContractAction::Deny(_))
+        {
+            NativeDecision::Contract(ginux_core::Decision {
+                syscall,
+                action: Action::Deny(EPERM as i32),
+            })
+        } else if let Some(errno) = explicit_filesystem_denial {
+            NativeDecision::Contract(ginux_core::Decision {
+                syscall,
+                action: Action::Deny(errno),
+            })
+        } else if mode == 3 {
+            if fs_hooks::claims(syscall) {
+                match fs_hooks::claim(&call, !local_policy_denied) {
+                    fs_hooks::Claim::Denied(result) => NativeDecision::Hooked {
+                        lane: Lane::Filesystem,
+                        result,
+                    },
+                    fs_hooks::Claim::Continue => {
+                        NativeDecision::Contract(decide_systemd(syscall, shared_network))
+                    }
+                    fs_hooks::Claim::Unclaimed => {
+                        NativeDecision::Contract(decide_systemd(syscall, shared_network))
+                    }
+                }
+            } else if let Some(result) =
+                process_hooks::claim(syscall, registers.rdi, registers.rsi, registers.rdx)
+            {
                 NativeDecision::Contract(ginux_core::Decision {
                     syscall,
-                    action: Action::Deny(EPERM as i32),
+                    action: Action::Deny((-result) as i32),
                 })
-            } else if mode == 3 {
-                if fs_hooks::claims(syscall) {
-                    match fs_hooks::claim(&call, !local_policy_denied) {
-                        fs_hooks::Claim::Denied(result) => NativeDecision::Hooked {
-                            lane: Lane::Filesystem,
-                            result,
-                        },
-                        fs_hooks::Claim::Unclaimed => {
-                            NativeDecision::Contract(decide_systemd(syscall, shared_network))
-                        }
-                    }
-                } else if let Some(result) =
-                    process_hooks::claim(syscall, registers.rdi, registers.rsi, registers.rdx)
-                {
-                    NativeDecision::Contract(ginux_core::Decision {
-                        syscall,
-                        action: Action::Deny((-result) as i32),
-                    })
-                } else {
-                    NativeDecision::Contract(decide_systemd(syscall, shared_network))
-                }
             } else {
-                decide_native(&call)
-            };
-        if !local_policy_denied && !matches!(contract_action, ContractAction::Deny(_)) {
+                NativeDecision::Contract(decide_systemd(syscall, shared_network))
+            }
+        } else {
+            decide_native(&call)
+        };
+        if !local_policy_denied
+            && !descriptor_authority_denied
+            && !matches!(contract_action, ContractAction::Deny(_))
+        {
             if let NativeDecision::Hooked { lane, result } = implementation_decision {
                 let lane_name: &[u8] = match lane {
                     Lane::Process => b"process",
@@ -8492,7 +8921,7 @@ fn supervise_native(
                 continue;
             }
         }
-        let decision = if local_policy_denied {
+        let decision = if local_policy_denied || descriptor_authority_denied {
             ginux_core::Decision {
                 syscall,
                 action: Action::Deny(EPERM as i32),
@@ -8830,8 +9259,10 @@ fn supervise_native(
                         task.pending_console_cloexec = flags & O_CLOEXEC != 0;
                         task.pending_reopen_truncate = truncate;
                         line(b"mediate surface=virtual-proc-fd copy=descriptor result=pending");
+                        // The caller's own arguments, not the path snapshot
+                        // replay's (native_path), are restored at exit.
                         task.pending_device_arguments =
-                            Some([registers.rdi, registers.rsi, registers.rdx]);
+                            Some(task.path_call.caller_arguments(&registers));
                         registers.orig_rax = SYS_FCNTL;
                         registers.rdi = fd as u64;
                         registers.rsi = if flags & O_CLOEXEC != 0 {
@@ -11004,7 +11435,7 @@ fn supervise_native(
                 task.pending_console_open = !null_device;
                 task.pending_console_cloexec = flags & O_CLOEXEC != 0;
                 line(b"mediate surface=virtual-device result=pending");
-                task.pending_device_arguments = Some([registers.rdi, registers.rsi, registers.rdx]);
+                task.pending_device_arguments = Some(task.path_call.caller_arguments(&registers));
                 // The open becomes a copy of the instance device descriptor.
                 // Of its flags only close-on-exec belongs to the new
                 // descriptor rather than to the device's shared open file,
@@ -11047,13 +11478,20 @@ fn supervise_native(
                 }
             }
             Action::Mediate if mode == 3 && syscall == 254 && inotify_host_path_len.is_some() => {
-                let path_address = (registers.rsp as usize).saturating_sub(512);
                 let path_len = inotify_host_path_len.unwrap_or(0);
-                if !write_tracee_bytes(host_pid, path_address, &inotify_host_path[..=path_len]) {
+                if task
+                    .path_call
+                    .install_translated_c_string(
+                        host_pid,
+                        1,
+                        &inotify_host_path[..=path_len],
+                        &mut registers,
+                    )
+                    .is_err()
+                {
                     native_fail(instance, pid, b"native inotify path translation failed");
                 }
                 line(b"translate surface=virtual-inotify-path result=pending");
-                registers.rsi = path_address as u64;
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
@@ -11202,6 +11640,9 @@ fn supervise_native(
                 match snapshot {
                     Ok(snapshot) => {
                         task.clone_call = snapshot;
+                        if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
+                            native_fail(instance, pid, b"native clone mask block failed");
+                        }
                         task.clone_call.map(&mut registers);
                         line(b"mediate surface=immutable-clone-arguments result=pending");
                     }
@@ -11511,6 +11952,9 @@ fn native_clone_start_child(task: &mut NativeSupervisorTask) -> Option<()> {
         return None;
     }
     let mut registers = unsafe { registers.assume_init() };
+    if !native_replay_signal_begin(task.host_pid, &mut task.replay_signal_mask) {
+        return None;
+    }
     task.clone_call.unmap(&mut registers, 0);
     if ptrace(
         PTRACE_SETREGS,
@@ -12108,22 +12552,6 @@ fn native_bind_socket_source(pid: usize, fd: i64, source: [u8; 4]) -> bool {
     let _ = unsafe { syscall1(SYS_CLOSE_HOST, duplicate as usize) };
     let _ = unsafe { syscall1(SYS_CLOSE_HOST, pidfd as usize) };
     result == 0
-}
-
-fn native_sockaddr_port(pid: usize, address: usize, length: u64) -> Option<(u64, u16)> {
-    if address == 0 || length < 4 {
-        return None;
-    }
-    let mut word = 0u64;
-    if ptrace(PTRACE_PEEKDATA, pid, address, &mut word as *mut _ as usize) < 0 {
-        return None;
-    }
-    let family = word & 0xffff;
-    if family != 2 && family != 10 {
-        return None;
-    }
-    let port = ((((word >> 16) & 0xff) << 8) | ((word >> 24) & 0xff)) as u16;
-    Some((word, port))
 }
 
 fn native_unix_address_allowed(pid: usize, address: usize, length: u64) -> bool {
@@ -13302,10 +13730,11 @@ fn native_instance_path(
 /// later `..` is applied, so `..` always leaves a real directory. The final
 /// component is followed only with `follow_final` (calls that remove,
 /// rename or create a name act on the link itself). At most 40 links are
-/// followed, as by the kernel. Once a component does not exist, the rest of
-/// the path cannot name a link and is applied by name. A path that cannot be
-/// resolved within those bounds (too long, a link that cannot be read, too
-/// many links) is None, which callers treat as denied.
+/// followed, as by the kernel, and at most 256 components are walked, link
+/// targets included. Once a component does not exist, the rest of the path
+/// cannot name a link and is applied by name. A path that cannot be resolved
+/// within those bounds (too long, a link that cannot be read, too many links
+/// or components) is None, which callers treat as denied.
 fn native_resolve_instance_path(
     root_descriptor: usize,
     path: &[u8],
@@ -13317,6 +13746,7 @@ fn native_resolve_instance_path(
     const S_IFMT: u32 = 0o170000;
     const S_IFLNK: u32 = 0o120000;
     const MAX_SYMLINKS: usize = 40;
+    const MAX_COMPONENTS: usize = 256;
 
     // `pending[position..pending_len]` is what is left to walk; `current`
     // the resolved prefix, relative to the root and NUL-terminated.
@@ -13327,6 +13757,7 @@ fn native_resolve_instance_path(
     let mut current = [0u8; NATIVE_PATH_MAX];
     let mut current_len = 0usize;
     let mut links = 0usize;
+    let mut components = 0usize;
     let mut missing = false;
     loop {
         while position < pending_len && pending[position] == b'/' {
@@ -13341,6 +13772,10 @@ fn native_resolve_instance_path(
             .map_or(pending_len, |offset| position + offset);
         let (start, end) = (position, component_end);
         position = component_end;
+        components += 1;
+        if components > MAX_COMPONENTS {
+            return None;
+        }
         let last = pending[position..pending_len]
             .iter()
             .all(|byte| *byte == b'/');

@@ -2,6 +2,14 @@
  * supervision checks. `native` always runs bash with fixed arguments, so the
  * scenario is read from /scenario in the instance root. */
 typedef unsigned long word;
+
+void *memset(void *destination, int value, word length)
+{
+    unsigned char *bytes = destination;
+    for (word at = 0; at < length; ++at) bytes[at] = (unsigned char)value;
+    return destination;
+}
+
 #ifdef CLONE_SNAPSHOT_COLLISION
 __attribute__((used, section(".ginux_clone_collision")))
 static const char occupied_snapshot_page[4096] = {0x5a};
@@ -213,10 +221,93 @@ static void sigchld_handler(int signal)
 
 static volatile int restart_signals;
 
+void sigchld_restorer(void);
+
 static void restart_handler(int signal)
 {
     (void)signal;
     ++restart_signals;
+}
+
+/* What a SIGUSR1 handler saw in its ucontext: count, rip, rax, rdi, rsi.
+ * scripts/test-native-replay-signal.py reads it from the fixture's memory. */
+static volatile word replay_signal_context[5];
+
+static void replay_signal_handler(int signal, void *info, void *context)
+{
+    /* x86-64 ucontext: uc_flags, uc_link, uc_stack (24 bytes), then
+     * sigcontext r8..r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip. */
+    const word *registers = (const word *)((const char *)context + 40);
+    (void)signal;
+    (void)info;
+    replay_signal_context[1] = registers[16];
+    replay_signal_context[2] = registers[13];
+    replay_signal_context[3] = registers[8];
+    replay_signal_context[4] = registers[9];
+    ++replay_signal_context[0];
+}
+
+static void print_replay_signal(word caller_rdi, word caller_rsi)
+{
+    print_result("GINUX_FIXTURE: replay-signal-handled=", replay_signal_context[0]);
+    print_result("GINUX_FIXTURE: replay-signal-handler-args-match=",
+                 replay_signal_context[0] == 0
+                     || (replay_signal_context[3] == caller_rdi
+                         && replay_signal_context[4] == caller_rsi));
+}
+
+static long replay_signal_blocking_send(int restart)
+{
+    struct address { unsigned short family, port; unsigned address; char zero[8]; };
+    struct address loopback = {2, restart ? 0xa446 : 0xa346,
+                               0x0100007f, {0}}; /* 18083 or 18084 */
+    static char fill[4096], payload = 'r', drained[65536];
+    int send_buffer = 1024, status = 0;
+    struct { word seconds, nanoseconds; } pause = {0, 50000000};
+    struct { word handler, flags, restorer, mask; } action = {
+        (word)replay_signal_handler,
+        0x04000004 | (restart ? 0x10000000 : 0) /* SA_RESTORER | SA_SIGINFO | SA_RESTART */,
+        (word)sigchld_restorer, 0};
+    long listener = call3(41, 2, 1 /* SOCK_STREAM */, 0);
+    long sender = call3(41, 2, 1, 0);
+    if (listener < 0 || sender < 0
+        || call5(54, sender, 1 /* SOL_SOCKET */, 7 /* SO_SNDBUF */,
+                 (word)&send_buffer, sizeof send_buffer) < 0
+        || call5(54, listener, 1 /* SOL_SOCKET */, 8 /* SO_RCVBUF */,
+                 (word)&send_buffer, sizeof send_buffer) < 0
+        || call3(49, listener, (word)&loopback, sizeof loopback) < 0
+        || call3(50, listener, 1, 0) < 0
+        || call3(42, sender, (word)&loopback, sizeof loopback) < 0)
+        return -100;
+    long receiver = call3(43, listener, 0, 0);
+    if (receiver < 0 || call3(72, sender, 4 /* F_SETFL */, 0x800 /* O_NONBLOCK */) < 0)
+        return -101;
+    long filled = 0;
+    for (int attempt = 0; attempt < 1024; ++attempt) {
+        long sent = call6(44, sender, (word)fill, sizeof fill, 0, 0, 0);
+        if (sent == -11) break;
+        if (sent <= 0) return -102;
+        filled += sent;
+    }
+    if (filled == 0 || call3(72, sender, 4 /* F_SETFL */, 0) < 0
+        || call4(13, 10, (word)&action, 0, 8) != 0)
+        return -103;
+    long child = call3(57, 0, 0, 0);
+    if (child == 0) {
+        call3(72, receiver, 4 /* F_SETFL */, 0x800 /* O_NONBLOCK */);
+        for (int round = 0; round < 10; ++round) {
+            call3(35, (word)&pause, 0, 0);
+            while (call6(45, receiver, (word)drained, sizeof drained, 0, 0, 0) > 0) {}
+        }
+        call3(231, 0, 0, 0);
+    }
+    if (child < 0) return -104;
+    print_result("GINUX_FIXTURE: replay-signal-ready=", 1);
+    long result = call6(44, sender, (word)&payload, 1, 0, 0, 0);
+    call4(61, child, (word)&status, 0, 0);
+    print_result("GINUX_FIXTURE: replay-signal-blocking-send=", result);
+    print_replay_signal(sender, (word)&payload);
+    return result;
 }
 
 static volatile int close_range_signals;
@@ -418,6 +509,122 @@ long native_fixture_main(const word *stack)
     case 'w': {
         print_result("GINUX_FIXTURE: yield=", call3(24, 0, 0, 0));
         return 0;
+    }
+    case 'X': {
+        /* Deterministic FS-T02 namespace commit window. The reader blocks in
+         * a FIFO open while holding a shared namespace generation. After the
+         * host releases the rename child, rename must remain stopped until a
+         * later FIFO writer is admitted under another shared lease. Without
+         * the commit barrier the directory replacement moves the FIFO before
+         * its peer can open it. */
+        static const char first[] = "/tmp/ginux-fs-a";
+        static const char second[] = "/tmp/ginux-fs-b";
+        static const char fifo[] = "/tmp/ginux-fs-a/gate";
+        static const char moved_fifo[] = "/tmp/ginux-fs-b/gate";
+        const word at_fdcwd = (word)(long)-100;
+        int report[2] = {-1, -1}, statuses[3] = {0, 0, 0};
+        char byte = 0;
+        if (call3(83, (word)first, 0700, 0) < 0
+            || call3(83, (word)second, 0700, 0) < 0
+            || call3(133, (word)fifo, 0010600, 0) < 0
+            || call3(293, (word)report, 0, 0) < 0)
+            return 90;
+
+        long reader = call3(57, 0, 0, 0);
+        if (reader == 0) {
+            long input = call3(2, (word)fifo, 0, 0);
+            long read = input < 0 ? input : call3(0, input, (word)&byte, 1);
+            call3(231, read == 1 && byte == 'x' ? 0 : 91, 0, 0);
+        }
+        if (reader < 0) return 92;
+
+        long exchange = call3(57, 0, 0, 0);
+        if (exchange == 0) {
+            call3(3, report[0], 0, 0);
+            if (call3(0, 0, (word)&byte, 1) != 1
+                || call3(1, report[1], (word)"r", 1) != 1)
+                call3(231, 93, 0, 0);
+            long result = call3(82, (word)first, (word)second, 0);
+            call3(231, result == 0 ? 0 : 94, 0, 0);
+        }
+        if (exchange < 0) return 95;
+        call3(3, report[1], 0, 0);
+        if (call3(0, report[0], (word)&byte, 1) != 1) return 96;
+        print("GINUX_FIXTURE: fs-commit-exchange-entering=1\n");
+        /* The host writes this byte only after observing the exchange task in
+         * a persistent tracing stop. */
+        if (call3(0, 0, (word)&byte, 1) != 1) return 97;
+
+        long writer = call3(57, 0, 0, 0);
+        if (writer == 0) {
+            long output = call3(2, (word)fifo, 1, 0);
+            long wrote = output < 0 ? output : call3(1, output, (word)"x", 1);
+            call3(231, wrote == 1 ? 0 : 98, 0, 0);
+        }
+        if (writer < 0) return 99;
+
+        long waited_reader = call4(61, reader, (word)&statuses[0], 0, 0);
+        long waited_writer = call4(61, writer, (word)&statuses[1], 0, 0);
+        long waited_exchange = call4(61, exchange, (word)&statuses[2], 0, 0);
+        char stat[144];
+        long moved = call4(262, at_fdcwd, (word)moved_fifo, (word)stat, 0);
+        int passed = waited_reader == reader && waited_writer == writer
+                     && waited_exchange == exchange
+                     && statuses[0] == 0 && statuses[1] == 0 && statuses[2] == 0
+                     && moved == 0;
+        print_result("GINUX_FIXTURE: fs-commit-reader=", statuses[0] == 0);
+        print_result("GINUX_FIXTURE: fs-commit-peer=", statuses[1] == 0);
+        print_result("GINUX_FIXTURE: fs-commit-exchange=", statuses[2] == 0);
+        print_result("GINUX_FIXTURE: fs-commit-object-moved-after=", moved == 0);
+        if (!passed) return 100;
+
+        /* A task killed while blocked in the host open syscall must release
+         * only its own read lease. The waiting rename then commits without a
+         * stale owner or a replacement task inheriting authority. */
+        static const char death_first[] = "/tmp/ginux-fs-c";
+        static const char death_second[] = "/tmp/ginux-fs-d";
+        static const char death_fifo[] = "/tmp/ginux-fs-c/gate";
+        static const char death_moved_fifo[] = "/tmp/ginux-fs-d/gate";
+        int death_report[2] = {-1, -1}, death_statuses[2] = {0, 0};
+        if (call3(83, (word)death_first, 0700, 0) < 0
+            || call3(83, (word)death_second, 0700, 0) < 0
+            || call3(133, (word)death_fifo, 0010600, 0) < 0
+            || call3(293, (word)death_report, 0, 0) < 0)
+            return 101;
+
+        long doomed_reader = call3(57, 0, 0, 0);
+        if (doomed_reader == 0) {
+            (void)call3(2, (word)death_fifo, 0, 0);
+            call3(231, 102, 0, 0);
+        }
+        if (doomed_reader < 0) return 103;
+
+        long death_exchange = call3(57, 0, 0, 0);
+        if (death_exchange == 0) {
+            call3(3, death_report[0], 0, 0);
+            if (call3(0, 0, (word)&byte, 1) != 1
+                || call3(1, death_report[1], (word)"d", 1) != 1)
+                call3(231, 104, 0, 0);
+            long result = call3(82, (word)death_first, (word)death_second, 0);
+            call3(231, result == 0 ? 0 : 105, 0, 0);
+        }
+        if (death_exchange < 0) return 106;
+        call3(3, death_report[1], 0, 0);
+        if (call3(0, death_report[0], (word)&byte, 1) != 1) return 107;
+        print("GINUX_FIXTURE: fs-commit-death-exchange-entering=1\n");
+
+        long waited_doomed = call4(61, doomed_reader, (word)&death_statuses[0], 0, 0);
+        long waited_death_exchange = call4(61, death_exchange, (word)&death_statuses[1], 0, 0);
+        long death_moved = call4(262, at_fdcwd, (word)death_moved_fifo, (word)stat, 0);
+        int death_passed = waited_doomed == doomed_reader
+                           && waited_death_exchange == death_exchange
+                           && death_statuses[0] != 0 && death_statuses[1] == 0
+                           && death_moved == 0;
+        print_result("GINUX_FIXTURE: fs-commit-death-reader-reaped=",
+                     waited_doomed == doomed_reader && death_statuses[0] != 0);
+        print_result("GINUX_FIXTURE: fs-commit-death-release=",
+                     death_statuses[1] == 0 && death_moved == 0);
+        return death_passed ? 0 : 108;
     }
     case 'f': {
         /* fork: the native loop has no child supervision, so it must be denied. */
@@ -837,6 +1044,43 @@ long native_fixture_main(const word *stack)
                      && call3(72, passed[0], 1 /* F_GETFD */, 0) == -9);
         return 0;
     }
+    case 'J': {
+        /* A signal queued while Ginux closes denied inbound SCM_RIGHTS must
+         * run only after every received fd is closed and recvmsg is restored. */
+        struct local_address { unsigned short family; char path[108]; };
+        struct iovec { void *base; word length; };
+        struct message {
+            void *name; unsigned name_length, name_padding;
+            struct iovec *iov; word iov_count;
+            void *control; word control_length;
+            unsigned flags, flags_padding;
+        };
+        static struct local_address server = {1, "/tmp/inbound-rights.sock"};
+        char payload = 0;
+        struct iovec iov = {&payload, 1};
+        word control[16] = {0};
+        struct message message = {0, 0, 0, &iov, 1,
+                                  control, sizeof control, 0, 0};
+        struct { word handler, flags, restorer, mask; } action = {
+            (word)replay_signal_handler, 0x04000004 /* SA_RESTORER | SA_SIGINFO */,
+            (word)sigchld_restorer, 0};
+        long receiver = call3(41, 1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0);
+        if (receiver < 0
+            || call3(42, receiver, (word)&server, sizeof server) < 0
+            || call4(13, 10, (word)&action, 0, 8) != 0
+            || call3(1, receiver, (word)"1", 1) != 1) return 94;
+        print_result("GINUX_FIXTURE: replay-signal-context=", (word)replay_signal_context);
+        print_result("GINUX_FIXTURE: replay-signal-ready=", 1);
+        long received = call3(47, receiver, (word)&message, 0);
+        int *passed = (int *)((char *)control + 16);
+        print_result("GINUX_FIXTURE: inbound-rights-signal-recvmsg=", received);
+        print_result("GINUX_FIXTURE: inbound-rights-signal-closed=",
+                     received == -1 && message.control_length >= 24
+                     && call3(72, passed[0], 1 /* F_GETFD */, 0) == -9
+                     && call3(72, passed[1], 1, 0) == -9);
+        print_replay_signal(receiver, (word)&message);
+        return 0;
+    }
     case 'U': {
         /* The outer regression mutates this message after Ginux snapshots it.
          * The host must still see the original pathname and payload. */
@@ -886,6 +1130,40 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: network-race-send=",
                      call6(44, sender, (word)&payload, 1, 0, (word)&allowed, sizeof allowed));
         print_result("GINUX_FIXTURE: network-race-recv=",
+                     call6(45, receiver, (word)&received, 1, 0, 0, 0));
+        print_result("GINUX_FIXTURE: network-race-mutated=", allowed.port == 0xa246);
+        return 0;
+    }
+    case 'B': {
+        struct address { unsigned short family, port; unsigned address; char zero[8]; };
+        static struct address allowed = {2, 0xa146, 0x0100007f, {0}};
+        struct address actual = {0};
+        unsigned actual_length = sizeof actual;
+        long socket = call3(41, 2, 2, 0);
+        if (socket < 0) return 97;
+        print_result("GINUX_FIXTURE: network-race-address=", (word)&allowed);
+        print_result("GINUX_FIXTURE: network-race-bind=",
+                     call3(49, socket, (word)&allowed, sizeof allowed));
+        print_result("GINUX_FIXTURE: network-race-bound-allowed=",
+                     call3(51, socket, (word)&actual, (word)&actual_length) == 0
+                     && actual.port == 0xa146);
+        print_result("GINUX_FIXTURE: network-race-mutated=", allowed.port == 0xa246);
+        return 0;
+    }
+    case 'D': {
+        struct address { unsigned short family, port; unsigned address; char zero[8]; };
+        static struct address allowed = {2, 0xa146, 0x0100007f, {0}};
+        char payload = 'x', received = 0;
+        long receiver = call3(41, 2, 2, 0), sender = call3(41, 2, 2, 0);
+        if (receiver < 0 || sender < 0
+            || call3(49, receiver, (word)&allowed, sizeof allowed) < 0)
+            return 98;
+        print_result("GINUX_FIXTURE: network-race-address=", (word)&allowed);
+        print_result("GINUX_FIXTURE: network-race-connect=",
+                     call3(42, sender, (word)&allowed, sizeof allowed));
+        print_result("GINUX_FIXTURE: network-race-connected-send=",
+                     call6(44, sender, (word)&payload, 1, 0, 0, 0));
+        print_result("GINUX_FIXTURE: network-race-connected-recv=",
                      call6(45, receiver, (word)&received, 1, 0, 0, 0));
         print_result("GINUX_FIXTURE: network-race-mutated=", allowed.port == 0xa246);
         return 0;
@@ -1163,6 +1441,109 @@ long native_fixture_main(const word *stack)
         int status = 0;
         print_result("GINUX_FIXTURE: restart-clone3=", pid > 0 ? 1 : pid);
         print_result("GINUX_FIXTURE: restart-child=", pid > 0 && call4(61, pid, (word)&status, 0, 0) == pid && status == 1792);
+        return 0;
+    }
+    case 'S': {
+        /* scripts/test-native-replay-signal.py queues a SIGUSR1 with a
+         * handler at a stage boundary of Ginux's private clone3 replay. */
+        struct { word flags, pidfd, child_tid, parent_tid, exit_signal, stack,
+            stack_size, tls, set_tid, set_tid_size, cgroup; } args = {0};
+        struct { word handler, flags, restorer, mask; } action = {
+            (word)replay_signal_handler, 0x04000004 /* SA_RESTORER | SA_SIGINFO */,
+            (word)sigchld_restorer, 0};
+        args.exit_signal = 17;
+        if (call4(13, 10, (word)&action, 0, 8) != 0) return 88;
+        print_result("GINUX_FIXTURE: replay-signal-context=", (word)replay_signal_context);
+        long pid = call3(435, (word)&args, sizeof args, 0);
+        if (pid == 0) return 7;
+        int status = 0;
+        print_result("GINUX_FIXTURE: replay-signal-clone3=", pid > 0 ? 1 : pid);
+        print_result("GINUX_FIXTURE: replay-signal-child=", pid > 0 && call4(61, pid, (word)&status, 0, 0) == pid && status == 1792);
+        print_replay_signal((word)&args, sizeof args);
+        return 0;
+    }
+    case 'V': {
+        /* As 'S', for the shared-network sendto snapshot replay. */
+        struct address { unsigned short family, port; unsigned address; char zero[8]; };
+        static struct address allowed = {2, 0xa146, 0x0100007f, {0}};
+        static char payload = 'x';
+        char received = 0;
+        struct { word handler, flags, restorer, mask; } action = {
+            (word)replay_signal_handler, 0x04000004 /* SA_RESTORER | SA_SIGINFO */,
+            (word)sigchld_restorer, 0};
+        long receiver = call3(41, 2, 2, 0), sender = call3(41, 2, 2, 0);
+        if (receiver < 0 || sender < 0 || call3(49, receiver, (word)&allowed, sizeof allowed) < 0)
+            return 90;
+        if (call4(13, 10, (word)&action, 0, 8) != 0) return 88;
+        print_result("GINUX_FIXTURE: replay-signal-context=", (word)replay_signal_context);
+        print_result("GINUX_FIXTURE: replay-signal-send=",
+                     call6(44, sender, (word)&payload, 1, 0, (word)&allowed, sizeof allowed));
+        print_result("GINUX_FIXTURE: replay-signal-recv=",
+                     call6(45, receiver, (word)&received, 1, 0, 0, 0) == 1 && received == 'x');
+        print_replay_signal(sender, (word)&payload);
+        return 0;
+    }
+    case 'O': {
+        /* Ginux replays sendmmsg as individual sendmsg calls. The first
+         * zero-length stream message completes even when the send buffer is
+         * full; a signal interrupts the second blocking message, so Linux
+         * requires the completed count rather than EINTR. */
+        struct local_address { unsigned short family; char path[108]; };
+        struct iovec { void *base; word length; };
+        struct message {
+            void *name; unsigned name_length, name_padding;
+            struct iovec *iov; word iov_count;
+            void *control; word control_length;
+            unsigned flags, flags_padding;
+        };
+        struct multimessage { struct message message; unsigned length, padding; };
+        static struct local_address allowed = {1, "/tmp/sendmmsg-partial.sock"};
+        static char fill[4096], payload = 'b';
+        int send_buffer = 1024;
+        struct iovec iov[2] = {{&payload, 0}, {&payload, 1}};
+        struct multimessage batch[2] = {0};
+        struct { word handler, flags, restorer, mask; } action = {
+            (word)replay_signal_handler, 0x04000004 /* SA_RESTORER | SA_SIGINFO */,
+            (word)sigchld_restorer, 0};
+        long listener = call3(41, 1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0);
+        long sender = call3(41, 1, 1, 0);
+        if (listener < 0 || sender < 0
+            || call5(54, sender, 1 /* SOL_SOCKET */, 7 /* SO_SNDBUF */,
+                     (word)&send_buffer, sizeof send_buffer) < 0
+            || call3(49, listener, (word)&allowed, sizeof allowed) < 0
+            || call3(50, listener, 1, 0) < 0
+            || call3(42, sender, (word)&allowed, sizeof allowed) < 0) return 95;
+        long receiver = call3(43, listener, 0, 0);
+        if (receiver < 0 || call3(72, sender, 4 /* F_SETFL */, 0x800 /* O_NONBLOCK */) < 0)
+            return 96;
+        long filled = 0;
+        for (int attempt = 0; attempt < 1024; ++attempt) {
+            long sent = call6(44, sender, (word)fill, sizeof fill, 0, 0, 0);
+            if (sent == -11) break;
+            if (sent <= 0) return 97;
+            filled += sent;
+        }
+        if (filled == 0 || call3(72, sender, 4 /* F_SETFL */, 0) < 0
+            || call4(13, 10, (word)&action, 0, 8) != 0) return 98;
+        for (int at = 0; at < 2; ++at) {
+            batch[at].message.iov = &iov[at];
+            batch[at].message.iov_count = 1;
+        }
+        print_result("GINUX_FIXTURE: replay-signal-context=", (word)replay_signal_context);
+        print_result("GINUX_FIXTURE: replay-signal-ready=", 1);
+        print_result("GINUX_FIXTURE: replay-signal-sendmmsg-partial=",
+                     call4(307, sender, (word)batch, 2, 0));
+        print_replay_signal(sender, (word)batch);
+        return 0;
+    }
+    case 'E': {
+        /* A handled signal without SA_RESTART interrupts a blocked send. */
+        replay_signal_blocking_send(0);
+        return 0;
+    }
+    case 'H': {
+        /* SA_RESTART restarts the blocked send after the handler returns. */
+        replay_signal_blocking_send(1);
         return 0;
     }
 #ifdef CLONE_SNAPSHOT_COLLISION
@@ -1720,7 +2101,7 @@ long native_fixture_main(const word *stack)
                      && call3(72, 241, 1, 0) == 0);
         return 0;
     }
-    case 'D': {
+    case 'Z': {
         /* bash reopens a script it holds open through /dev/fd/N, also once
          * the file is unlinked. The chrooted root has no /proc, so Ginux
          * reopens the descriptor: a linked file by its path, from its start;
@@ -1768,7 +2149,7 @@ long native_fixture_main(const word *stack)
                      call3(2, (word)fd_path(path, "/dev/fd/0", held), 0, 0));
         /* /scenario was read to its end on fd; a linked file reopens by path. */
         reopened = call3(2, (word)fd_path(path, "/dev/fd/", fd), 0, 0);
-        print_result("GINUX_FIXTURE: dev-fd-linked=", reads_exactly(reopened, "D-dev-fd-reopen"));
+        print_result("GINUX_FIXTURE: dev-fd-linked=", reads_exactly(reopened, "Z-dev-fd-reopen"));
         call3(3, reopened, 0, 0);
         int pipe[2] = {-1, -1};
         if (call3(293, (word)pipe, 0, 0) != 0) return 84;
@@ -1817,7 +2198,7 @@ long native_fixture_main(const word *stack)
                      call3(2, (word)fd_path(path, "/dev/fd/", 4294967296UL + held), 0, 0));
         return 0;
     }
-    case 'X': {
+    case '2': {
         /* scripts/test-native-supervision.py denies writes below /denied.
          * The deny list resolves a link before the `..` after it, accepts
          * paths longer than 511 bytes, and judges unlink and rename by the
@@ -1881,7 +2262,7 @@ long native_fixture_main(const word *stack)
                      call4(280, allowed, (word)"", 0, 0x1000));
         return 0;
     }
-    case 'E': {
+    case '0': {
         /* A sibling thread puts a read-only file on the number a reopen
          * with O_TRUNC is about to return, over and over. The truncation
          * reaches only the open file the reopen was checked against. */
@@ -1916,7 +2297,7 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: race-ro-intact=", reads_exactly(check, precious));
         return 0;
     }
-    case 'H': {
+    case '1': {
         /* git upload-pack runs pack-objects as a fork child with a pipe on
          * its standard output; pack-objects closes that descriptor when the
          * pack is written, and git then checks fstat(1) before closing

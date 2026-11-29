@@ -531,7 +531,7 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         host_file = work / "host-stdin"
         host_file.write_bytes(b"keep\n")
         with host_file.open("r+b") as stream:
-            code, out = run("D-dev-fd-reopen", configured, stdin=stream)
+            code, out = run("Z-dev-fd-reopen", configured, stdin=stream)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("/dev/fd and /proc/self/fd reopen the caller's descriptor", code == 0
               and fixture == ["GINUX_FIXTURE: dev-fd-unlinked=1",
@@ -572,7 +572,7 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         (root / "denied/file").write_bytes(b"protected")
         (root / "denied/file").chmod(0o666)
         os.chown(root / "denied/file", 65534, 65534)
-        code, out = run("X-deny-resolution", deny_config, configured_launch=True)
+        code, out = run("2-deny-resolution", deny_config, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("deny list resolves links before .., long paths and link names", code == 0
               and fixture == ["GINUX_FIXTURE: long-path=1",
@@ -606,7 +606,7 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # console is the kernel's (a FIFO here), through fstat and through
         # newfstatat(fd, "", AT_EMPTY_PATH), for a glibc-style clone,
         # fork(2) and a grandchild that inherits the duplicates.
-        code, out = run("H-git-stdout", configured)
+        code, out = run("1-git-stdout", configured)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("fork children see their duplicated standard streams", code == 0
               and fixture == ["GINUX_FIXTURE: glibc-fork-child=255",
@@ -615,7 +615,7 @@ port_forwards = ["udp/lo/18083/18081"]'''))
 
         # A sibling thread dup2s a read-only file onto the number an O_TRUNC
         # reopen returns, in a loop: only the checked open file is truncated.
-        code, out = run("E-reopen-truncate-race", configured, timeout=120)
+        code, out = run("0-reopen-truncate-race", configured, timeout=120)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("O_TRUNC reopen truncates only the checked open file", code == 0
               and fixture == ["GINUX_FIXTURE: race-opened=1", "GINUX_FIXTURE: race-ro-intact=1"]

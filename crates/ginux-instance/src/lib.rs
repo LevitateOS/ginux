@@ -2664,6 +2664,58 @@ policy = "stop"
     }
 
     #[test]
+    fn parse_section_rejects_malformed_headers_and_accepts_minimal() {
+        // minimal-length header of an unknown section: shape passes, section unknown
+        assert!(matches!(
+            parse_section(b"[a]"),
+            Err(ConfigError::UnknownSection)
+        ));
+        // too short
+        assert!(matches!(
+            parse_section(b"[]"),
+            Err(ConfigError::InvalidSyntax)
+        ));
+        // missing closing bracket
+        assert!(matches!(
+            parse_section(b"[audit"),
+            Err(ConfigError::InvalidSyntax)
+        ));
+        // nested opening bracket inside the name
+        assert!(matches!(
+            parse_section(b"[a[b]"),
+            Err(ConfigError::InvalidSyntax)
+        ));
+        // known sections still resolve
+        assert!(matches!(parse_section(b"[audit]"), Ok(Section::Audit)));
+        assert!(matches!(
+            parse_section(b"[instance]"),
+            Ok(Section::Instance)
+        ));
+    }
+
+    #[test]
+    fn execution_backend_override_intake_mapping_and_fail_closed() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.apply_override(b"execution.backend", b"\"interpreter\"")
+            .unwrap();
+        assert!(matches!(c.execution_backend, ExecutionBackend::Interpreter));
+        // ptrace pairings are refused under the security profile
+        assert!(matches!(
+            c.apply_override(b"execution.backend", b"\"ptrace-native\""),
+            Err(ConfigError::UnsupportedExecution)
+        ));
+        assert!(matches!(
+            c.apply_override(b"execution.backend", b"\"ptrace-sysemu\""),
+            Err(ConfigError::UnsupportedExecution)
+        ));
+        // unknown backend names are refused fail-closed
+        assert!(matches!(
+            c.apply_override(b"execution.backend", b"\"bogus\""),
+            Err(ConfigError::InvalidValue)
+        ));
+    }
+
+    #[test]
     fn parses_and_normalizes_versioned_config() {
         let config = InstanceConfig::parse(VALID.as_bytes()).unwrap();
         assert_eq!(config.schema_version, 1);
@@ -2725,6 +2777,26 @@ failure = "stop"
             let recipe = VALID.replace("[audit]", &std::format!("[hooks]\n{hooks}\n[audit]"));
             assert!(InstanceConfig::parse(recipe.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn kernel_grants_derive_read_and_write_families() {
+        let recipe = VALID.replace(
+            "[storage]",
+            "[contract.kernel]\ndefault = \"deny\"\nproc_read = [\"/\"]\nproc_write = []\nsys_read = [\"/\"]\nsys_write = []\n[storage]",
+        );
+        let c = InstanceConfig::parse(recipe.as_bytes()).unwrap();
+        let read_has = |t: &[u8]| c.contract_read.as_slice().iter().any(|x| x.as_bytes() == t);
+        let write_has = |t: &[u8]| {
+            c.contract_write
+                .as_slice()
+                .iter()
+                .any(|x| x.as_bytes() == t)
+        };
+        assert!(read_has(b"proc.**"));
+        assert!(read_has(b"sys.**"));
+        assert!(!write_has(b"proc.**"));
+        assert!(!write_has(b"sys.**"));
     }
 
     #[test]
@@ -3004,6 +3076,22 @@ failure = "stop"
     }
 
     #[test]
+    fn override_hooks_and_access_arms_apply_exactly() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.apply_override(b"hooks.pre_boot", b"[\"/usr/bin/true\"]")
+            .unwrap();
+        assert_eq!(c.pre_boot_hooks.as_slice().len(), 1);
+        assert_eq!(c.pre_boot_hooks.as_slice()[0].as_bytes(), b"/usr/bin/true");
+        c.apply_override(b"access.uid", b"1000").unwrap();
+        assert_eq!(c.access_uid, 1000);
+        // re-pinning hooks must not touch the pinned access uid
+        c.apply_override(b"hooks.pre_boot", b"[\"/usr/bin/false\"]")
+            .unwrap();
+        assert_eq!(c.pre_boot_hooks.as_slice()[0].as_bytes(), b"/usr/bin/false");
+        assert_eq!(c.access_uid, 1000);
+    }
+
+    #[test]
     fn accepts_mediated_network_without_host_authority() {
         let mediated = VALID
             .replace(
@@ -3027,6 +3115,26 @@ failure = "stop"
             .as_bytes()
             .windows(b"backend = \"shared\"".len())
             .any(|window| window == b"backend = \"shared\""));
+    }
+
+    #[test]
+    fn network_source_ipv4_parses_exact_octets_and_rejects_bad_shapes() {
+        let c0 = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        assert!(c0.network_source_ipv4().is_none());
+        let mut c = c0;
+        c.network_source = Text::from_bytes(b"10.0.0.2").unwrap();
+        assert_eq!(c.network_source_ipv4(), Some([10, 0, 0, 2]));
+        c.network_source = Text::from_bytes(b"255.0.0.1").unwrap();
+        assert_eq!(c.network_source_ipv4(), Some([255, 0, 0, 1]));
+        for bad in [
+            &b"256.0.0.1"[..],
+            &b"1.2.3"[..],
+            &b"1.2.3.4.5"[..],
+            &b"a.b.c.d"[..],
+        ] {
+            c.network_source = Text::from_bytes(bad).unwrap();
+            assert_eq!(c.network_source_ipv4(), None);
+        }
     }
 
     #[test]
@@ -3100,6 +3208,43 @@ failure = "stop"
         assert!(config.network_allows(false, NetworkProtocol::Tcp, 443));
         assert!(config.network_allows(false, NetworkProtocol::Udp, 53));
         assert!(!config.network_allows(false, NetworkProtocol::Tcp, 80));
+    }
+
+    #[test]
+    fn apply_override_sets_init_and_args_typed_list() {
+        let mut config = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        config
+            .apply_override(b"instance.init", b"\"/sbin/runit\"")
+            .unwrap();
+        assert_eq!(config.init.as_bytes(), b"/sbin/runit");
+        config
+            .apply_override(b"instance.args", b"[\"-v\", \"--net\"]")
+            .unwrap();
+        assert_eq!(config.args.as_slice().len(), 2);
+        assert_eq!(config.args.as_slice()[0].as_bytes(), b"-v");
+        assert_eq!(config.args.as_slice()[1].as_bytes(), b"--net");
+        // re-pinning one key leaves the other untouched (no cross-talk)
+        config
+            .apply_override(b"instance.args", b"[\"-q\"]")
+            .unwrap();
+        assert_eq!(config.args.as_slice().len(), 1);
+        assert_eq!(config.init.as_bytes(), b"/sbin/runit");
+    }
+
+    #[test]
+    fn override_contract_default_validation_arms_fail_closed() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.apply_override(b"contract.network.default", b"\"deny\"")
+            .unwrap();
+        c.apply_override(b"contract.kernel.default", b"\"deny\"")
+            .unwrap();
+        // each section validates its default strictly
+        assert!(c
+            .apply_override(b"contract.network.default", b"\"maybe\"")
+            .is_err());
+        assert!(c
+            .apply_override(b"contract.kernel.default", b"\"maybe\"")
+            .is_err());
     }
 
     #[test]
@@ -3212,6 +3357,25 @@ failure = "stop"
             config.root.as_bytes(),
             b"docker.io/rockylinux/rockylinux@sha256:e372170ca863"
         );
+    }
+
+    #[test]
+    fn privilege_setid_denial_follows_path_allowlists_exactly() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.apply_override(b"contract.privileges.setuid", b"[\"/bin/su\"]")
+            .unwrap();
+        c.apply_override(b"contract.privileges.setgid", b"[\"/usr/bin/chsh\"]")
+            .unwrap();
+        // allowed paths pass; boundary siblings and everything else denied
+        assert!(!c.privilege_setid_denied(b"/bin/su", true, false));
+        assert!(c.privilege_setid_denied(b"/bin/su-x", true, false));
+        assert!(c.privilege_setid_denied(b"/bin/other", true, false));
+        assert!(!c.privilege_setid_denied(b"/usr/bin/chsh", false, true));
+        assert!(c.privilege_setid_denied(b"/usr/bin/chsh-x", false, true));
+        // setuid checks consult the setuid list, never the setgid list
+        assert!(c.privilege_setid_denied(b"/usr/bin/chsh", true, true));
+        // nothing requested is never denied
+        assert!(!c.privilege_setid_denied(b"/bin/other", false, false));
     }
 
     #[test]
@@ -3355,5 +3519,189 @@ failure = "stop"
         assert_eq!(runtime.state(), InstanceState::Failed);
         assert!(!runtime.resources_acquired());
         assert!(!runtime.managed_task());
+    }
+
+    #[test]
+    fn validate_enforces_vcpu_and_memory_bounds() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.vcpus = 0;
+        assert!(c.validate().is_err());
+        c.vcpus = 65;
+        assert!(c.validate().is_err());
+        c.vcpus = 64;
+        c.memory_mib = 16;
+        assert!(c.validate().is_ok());
+        c.memory_mib = 15;
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn create_only_filesystem_grants_derive_write() {
+        let recipe = VALID.replace(
+            "[storage]",
+            "[contract.filesystem]\ndefault = \"deny\"\nread = []\nwrite = []\ncreate = [\"/tmp\"]\ndeny = []\n[contract.kernel]\ndefault = \"deny\"\nproc_read = [\"/\"]\nproc_write = []\nsys_read = [\"/\"]\nsys_write = []\n[storage]",
+        );
+        let c = InstanceConfig::parse(recipe.as_bytes()).unwrap();
+        assert!(c.filesystem_write.as_slice().is_empty());
+        assert_eq!(c.filesystem_create.as_slice().len(), 1);
+        // create-only policy must still mediate writes (create implies write path)
+        assert!(c
+            .contract_write
+            .as_slice()
+            .iter()
+            .any(|t| t.as_bytes() == b"filesystem.**"));
+        // read stays empty: no read grant without read policy
+        assert!(!c
+            .contract_read
+            .as_slice()
+            .iter()
+            .any(|t| t.as_bytes() == b"filesystem.**"));
+    }
+
+    #[test]
+    fn validate_pins_identifier_and_hostname_edges() {
+        let src = VALID.replace(
+            "[resources]",
+            "[identity]\nhostname = \"host.example\"\n\n[resources]",
+        );
+        let mut c = InstanceConfig::parse(src.as_bytes()).unwrap();
+        assert_eq!(c.hostname.as_bytes(), b"host.example");
+        assert!(c.validate().is_ok());
+        // id edges: empty and space rejected, alnum accepted
+        c.id = Text::from_bytes(b"").unwrap();
+        assert!(c.validate().is_err());
+        c.id = Text::from_bytes(b"bad id").unwrap();
+        assert!(c.validate().is_err());
+        c.id = Text::from_bytes(b"demo").unwrap();
+        assert!(c.validate().is_ok());
+        // hostname edges are validated independently of id
+        c.hostname = Text::from_bytes(b"bad host").unwrap();
+        assert!(c.validate().is_err());
+        c.hostname = Text::from_bytes(b"").unwrap();
+        assert!(c.validate().is_err());
+        c.hostname = Text::from_bytes(b"host-2.example").unwrap();
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn override_instance_id_and_reject_unknown() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.apply_override(b"instance.id", b"\"other\"").unwrap();
+        assert_eq!(c.id.as_bytes(), b"other");
+        // unknown keys fail closed without partial mutation
+        assert!(c.apply_override(b"instance.nope", b"\"x\"").is_err());
+        // unquoted value is a syntax error, not a silent accept
+        assert!(c.apply_override(b"instance.id", b"bare").is_err());
+        assert_eq!(c.id.as_bytes(), b"other");
+    }
+
+    #[test]
+    fn memory_override_enforces_exact_bounds() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.apply_override(b"resources.memory_mib", b"256").unwrap();
+        assert_eq!(c.memory_mib, 256);
+        // exact lower bound accepted, one below rejected without partial mutation
+        c.apply_override(b"resources.memory_mib", b"16").unwrap();
+        assert_eq!(c.memory_mib, 16);
+        assert!(c.apply_override(b"resources.memory_mib", b"15").is_err());
+        assert_eq!(c.memory_mib, 16);
+        // non-numeric values fail closed
+        assert!(c
+            .apply_override(b"resources.memory_mib", b"\"256\"")
+            .is_err());
+        assert_eq!(c.memory_mib, 16);
+    }
+
+    #[test]
+    fn override_arms_apply_values_and_reject_unknown() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.apply_override(b"instance.workdir", b"\"/work\"").unwrap();
+        assert_eq!(c.workdir.as_bytes(), b"/work");
+        c.apply_override(b"instance.environment", b"[\"A=1\"]")
+            .unwrap();
+        assert_eq!(c.environment.as_slice().len(), 1);
+        c.apply_override(b"contract.syscalls.control", b"\"selective\"")
+            .unwrap();
+        assert_eq!(c.dispatch_mode, DispatchMode::Selective);
+        // catalog is pinned to the compiled CATALOG_VERSION: valid re-set ok, wrong version rejected
+        c.apply_override(b"contract.catalog", b"2").unwrap();
+        assert_eq!(c.contract_catalog_version, 2);
+        assert!(c.apply_override(b"contract.catalog", b"3").is_err());
+        assert_eq!(c.contract_catalog_version, 2);
+        assert!(c.apply_override(b"no.such.key", b"\"x\"").is_err());
+        assert!(c.apply_override(b"contract.digest", b"\"x\"").is_err());
+    }
+
+    #[test]
+    fn finish_preserves_explicit_workdir_and_rejects_partial_recipe() {
+        let src = VALID.replace("id = \"demo\"", "id = \"demo\"\nworkdir = \"/custom\"");
+        let c = InstanceConfig::parse(src.as_bytes()).unwrap();
+        assert_eq!(c.workdir.as_bytes(), b"/custom");
+        let d = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        assert_eq!(d.workdir.as_bytes(), b"/work");
+        let partial = VALID.replace("default = \"deny\"\n", "");
+        assert!(InstanceConfig::parse(partial.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn override_filesystem_lists_and_contract_default_apply_exactly() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.apply_override(b"contract.filesystem.read", b"[\"/etc/**\"]")
+            .unwrap();
+        assert_eq!(c.filesystem_read.as_slice().len(), 1);
+        c.apply_override(b"contract.filesystem.write", b"[\"/tmp/**\"]")
+            .unwrap();
+        assert_eq!(c.filesystem_write.as_slice().len(), 1);
+        c.apply_override(b"contract.filesystem.create", b"[\"/tmp/new\"]")
+            .unwrap();
+        assert_eq!(c.filesystem_create.as_slice().len(), 1);
+        c.apply_override(b"contract.filesystem.deny", b"[\"/etc/shadow\"]")
+            .unwrap();
+        assert_eq!(c.filesystem_write_deny.as_slice().len(), 1);
+        c.apply_override(b"contract.allow", b"[\"syscall.clock_*\"]")
+            .unwrap();
+        assert_eq!(c.contract_allow.as_slice().len(), 1);
+        c.apply_override(b"contract.deny", b"[\"syscall.mount*\"]")
+            .unwrap();
+        assert_eq!(c.contract_deny.as_slice().len(), 1);
+    }
+
+    #[test]
+    fn parse_field_duplicate_detection_pins_contract_allow_deny_bits() {
+        let dup_allow = VALID.replace("allow = []", "allow = []\nallow = [\"syscall.clock_*\"]");
+        assert_eq!(
+            InstanceConfig::parse(dup_allow.as_bytes()),
+            Err(ConfigError::DuplicateField)
+        );
+        let dup_deny = VALID.replace("deny = []", "deny = []\ndeny = [\"syscall.mount*\"]");
+        assert_eq!(
+            InstanceConfig::parse(dup_deny.as_bytes()),
+            Err(ConfigError::DuplicateField)
+        );
+        // single occurrence still parses cleanly
+        assert!(InstanceConfig::parse(VALID.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn override_policy_channels_devices_process_kernel_apply_exactly() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.apply_override(b"contract.devices.read", b"[\"/dev/null\"]")
+            .unwrap();
+        assert_eq!(c.device_read.as_slice().len(), 1);
+        assert_eq!(c.device_read.as_slice()[0].as_bytes(), b"/dev/null");
+        c.apply_override(b"contract.devices.write", b"[\"/dev/zero\"]")
+            .unwrap();
+        assert_eq!(c.device_write.as_slice().len(), 1);
+        c.apply_override(b"contract.devices.create", b"[\"/dev/custom\"]")
+            .unwrap();
+        assert_eq!(c.device_create.as_slice().len(), 1);
+        assert!(c.filesystem_device_nodes);
+        c.apply_override(b"contract.process.signals", b"[\"signal.kill\"]")
+            .unwrap();
+        assert_eq!(c.process_signals.as_slice().len(), 1);
+        c.apply_override(b"contract.kernel.proc_read", b"[\"/proc/**\"]")
+            .unwrap();
+        assert_eq!(c.kernel_proc_read.as_slice().len(), 1);
+        assert_eq!(c.kernel_proc_read.as_slice()[0].as_bytes(), b"/proc/**");
     }
 }

@@ -398,4 +398,141 @@ mod tests {
         assert_eq!(cgroups.remove(b"/instance.slice", 0), Err(ViewError::Busy));
         assert_eq!(cgroups.create(b"/../host", 0), Err(ViewError::InvalidPath));
     }
+
+    #[test]
+    fn controller_files_enumerate_exactly_and_paths_cap_at_max() {
+        let mut cgroups: CgroupFs<4> = CgroupFs::new();
+        cgroups.create(b"/system.slice", 0).unwrap();
+        let mut output = [0u8; 128];
+        let len = cgroups
+            .read(b"/system.slice/cgroup.controllers", &mut output)
+            .unwrap();
+        assert_eq!(&output[..len], b"cpu memory pids\n");
+        cgroups
+            .write(b"/system.slice/cgroup.subtree_control", b"+cpu +pids\n", 0)
+            .unwrap();
+        let len = cgroups
+            .read(b"/system.slice/cgroup.subtree_control", &mut output)
+            .unwrap();
+        assert_eq!(&output[..len], b"cpu pids \n");
+        // a path of exactly MAX_PATH bytes is admitted, one more is rejected
+        let mut long = [0u8; MAX_PATH + 1];
+        long[0] = b'/';
+        for slot in long[1..].iter_mut() {
+            *slot = b'a';
+        }
+        assert_eq!(cgroups.create(&long[..MAX_PATH], 0), Ok(()));
+        assert_eq!(cgroups.create(&long[..], 0), Err(ViewError::InvalidPath));
+    }
+
+    #[test]
+    fn group_path_validation_rejects_each_unsafe_shape() {
+        let mut cgroups: CgroupFs<8> = CgroupFs::new();
+        // trailing slash, double slash, dot-dot segment, bad charset, empty, too long
+        assert_eq!(cgroups.create(b"/a/", 0), Err(ViewError::InvalidPath));
+        assert_eq!(cgroups.create(b"/a//b", 0), Err(ViewError::InvalidPath));
+        assert_eq!(cgroups.create(b"/a/../b", 0), Err(ViewError::InvalidPath));
+        assert_eq!(cgroups.create(b"/a b", 0), Err(ViewError::InvalidPath));
+        assert_eq!(cgroups.create(b"/a;b", 0), Err(ViewError::InvalidPath));
+        assert_eq!(cgroups.create(b"", 0), Err(ViewError::InvalidPath));
+        assert_eq!(cgroups.create(b"a", 0), Err(ViewError::InvalidPath));
+        let mut p = [b'a'; 301];
+        p[0] = b'/';
+        assert_eq!(cgroups.create(&p, 0), Err(ViewError::InvalidPath));
+        // valid shapes still accepted (dot and dash and underscore allowed)
+        cgroups.create(b"/ok.slice-1_x", 0).unwrap();
+    }
+
+    #[test]
+    fn attach_moves_pid_between_groups_and_enforces_limits() {
+        let mut cgroups: CgroupFs<4> = CgroupFs::new();
+        cgroups.create(b"/a", 0).unwrap();
+        cgroups.create(b"/b", 0).unwrap();
+        // pid 0 is rejected
+        assert_eq!(cgroups.attach(b"/a", 0, 0), Err(ViewError::InvalidPath));
+        // non-root is rejected
+        assert_eq!(
+            cgroups.attach(b"/a", 7, 1000),
+            Err(ViewError::PermissionDenied)
+        );
+        cgroups.attach(b"/a", 7, 0).unwrap();
+        // moving the same pid to /b removes it from /a (single membership)
+        cgroups.attach(b"/b", 7, 0).unwrap();
+        let mut out = [0u8; 32];
+        let len = cgroups.read(b"/a/cgroup.procs", &mut out).unwrap();
+        assert_eq!(&out[..len], b"");
+        let len = cgroups.read(b"/b/cgroup.procs", &mut out).unwrap();
+        assert_eq!(&out[..len], b"7\n");
+        // pids_max boundary: cap /b at 1, second distinct pid must fail
+        cgroups.write(b"/b/pids.max", b"1\n", 0).unwrap();
+        assert_eq!(cgroups.attach(b"/b", 8, 0), Err(ViewError::LimitExceeded));
+    }
+
+    #[test]
+    fn cgroup_attach_compacts_source_membership_without_holes() {
+        let mut cg: CgroupFs<4> = CgroupFs::new();
+        cg.create(b"/src", 0).unwrap();
+        cg.create(b"/dst", 0).unwrap();
+        // three members in /src
+        for pid in [7u32, 8, 9] {
+            cg.attach(b"/src", pid, 0).unwrap();
+        }
+        // move the MIDDLE member: compaction must shift the tail down, no holes
+        cg.attach(b"/dst", 8, 0).unwrap();
+        let mut out = [0u8; 64];
+        let len = cg.read(b"/src/cgroup.procs", &mut out).unwrap();
+        assert_eq!(&out[..len], b"7\n9\n");
+        let len = cg.read(b"/dst/cgroup.procs", &mut out).unwrap();
+        assert_eq!(&out[..len], b"8\n");
+        // moving the last remaining tail member keeps ordering intact
+        cg.attach(b"/dst", 9, 0).unwrap();
+        let len = cg.read(b"/src/cgroup.procs", &mut out).unwrap();
+        assert_eq!(&out[..len], b"7\n");
+        let len = cg.read(b"/dst/cgroup.procs", &mut out).unwrap();
+        assert_eq!(&out[..len], b"8\n9\n");
+    }
+
+    #[test]
+    fn remove_busy_only_for_active_children_not_inactive_slots() {
+        let mut cg: CgroupFs<4> = CgroupFs::new();
+        cg.create(b"/a.slice", 0).unwrap();
+        cg.create(b"/a.slice/child", 0).unwrap();
+        // active child blocks parent removal (Busy), even with zero members
+        assert_eq!(cg.remove(b"/a.slice", 0), Err(ViewError::Busy));
+        // leaf with no children and no members removes cleanly
+        cg.remove(b"/a.slice/child", 0).unwrap();
+        cg.remove(b"/a.slice", 0).unwrap();
+        // freed slots are inactive: must not block re-creation or sibling removal
+        cg.create(b"/b.slice", 0).unwrap();
+        cg.create(b"/b.slice/kid", 0).unwrap();
+        cg.remove(b"/b.slice/kid", 0).unwrap();
+        cg.remove(b"/b.slice", 0).unwrap();
+        // root is never removable; non-root uid denied
+        assert_eq!(cg.remove(b"/", 0), Err(ViewError::PermissionDenied));
+        cg.create(b"/c.slice", 0).unwrap();
+        assert_eq!(
+            cg.remove(b"/c.slice", 1000),
+            Err(ViewError::PermissionDenied)
+        );
+        cg.remove(b"/c.slice", 0).unwrap();
+    }
+
+    #[test]
+    fn parse_controllers_accumulates_and_skips_empty_tokens() {
+        // single controller
+        assert_eq!(parse_controllers(b"+cpu"), Ok(CPU));
+        // multiple controllers accumulate via OR
+        assert_eq!(parse_controllers(b"+cpu +memory"), Ok(CPU | MEMORY));
+        assert_eq!(
+            parse_controllers(b"+cpu +memory +pids"),
+            Ok(CPU | MEMORY | PIDS)
+        );
+        // trailing/double spaces produce empty tokens that must be skipped, not error
+        assert_eq!(parse_controllers(b"+cpu "), Ok(CPU));
+        assert_eq!(parse_controllers(b"+cpu  +pids"), Ok(CPU | PIDS));
+        // unknown token rejected
+        assert_eq!(parse_controllers(b"+io"), Err(ViewError::PermissionDenied));
+        // empty input yields zero controllers
+        assert_eq!(parse_controllers(b""), Ok(0));
+    }
 }

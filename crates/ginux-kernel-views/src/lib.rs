@@ -475,6 +475,27 @@ mod tests {
     }
 
     #[test]
+    fn procfs_task_paths_resolve_identity_exactly() {
+        assert_eq!(
+            parse_task_path(b"/proc/self/status", 7).unwrap(),
+            (7, &b"status"[..])
+        );
+        assert_eq!(
+            parse_task_path(b"/proc/123/status", 7).unwrap(),
+            (123, &b"status"[..])
+        );
+        assert_eq!(
+            parse_task_path(b"/proc/1/statm", 7).unwrap(),
+            (1, &b"statm"[..])
+        );
+        assert!(parse_task_path(b"/proc//status", 7).is_err());
+        assert!(parse_task_path(b"/proc/4294967296/status", 7).is_err());
+        assert!(parse_task_path(b"/proc/12x/status", 7).is_err());
+        assert!(parse_task_path(b"/proc/12", 7).is_err());
+        assert!(parse_task_path(b"/task/12/status", 7).is_err());
+    }
+
+    #[test]
     fn procfs_exposes_only_virtual_tasks_and_identity() {
         let (tasks, count) = fixture();
         let mounts = [
@@ -575,6 +596,74 @@ mod tests {
     }
 
     #[test]
+    fn sysfs_leaves_are_bound_to_device_kind() {
+        let mut registry: DeviceRegistry<6, 2> = DeviceRegistry::new();
+        registry
+            .assign(7, 100, DeviceName::new(b"vda").unwrap(), DeviceKind::Block)
+            .unwrap();
+        registry
+            .assign(
+                7,
+                101,
+                DeviceName::new(b"net0").unwrap(),
+                DeviceKind::Network,
+            )
+            .unwrap();
+        let placeholder = DeviceView {
+            name: DeviceName::new(b"none").unwrap(),
+            kind: DeviceKind::Null,
+            major: 0,
+            minor: 0,
+        };
+        let mut projected = [placeholder; 4];
+        let count = registry.views(7, &mut projected);
+        let sysfs = SysFs::new(&projected[..count], 1);
+        let mut output = [0u8; 64];
+        assert_eq!(
+            sysfs.read(b"/sys/class/net/net0/dev", &mut output),
+            Err(ViewError::NotFound)
+        );
+        assert_eq!(
+            sysfs.read(b"/sys/class/block/vda/type", &mut output),
+            Err(ViewError::NotFound)
+        );
+        assert!(sysfs.read(b"/sys/class/block/vda/dev", &mut output).is_ok());
+        assert!(sysfs.read(b"/sys/class/net/net0/type", &mut output).is_ok());
+    }
+
+    #[test]
+    fn identity_hostname_read_and_pid_uts_namespace_links_are_exact() {
+        let (tasks, count) = fixture();
+        let identity = IdentityView {
+            hostname: b"instance-a",
+            machine_id: b"0123456789abcdef0123456789abcdef",
+            boot_id: b"11111111-2222-3333-4444-555555555555",
+        };
+        let identities = IdentityFs::new(
+            &tasks[..count],
+            identity,
+            NamespaceView {
+                mount: 101,
+                pid: 102,
+                uts: 103,
+                cgroup: 104,
+            },
+        );
+        let mut output = [0u8; 128];
+        let len = identities.read(b"/etc/hostname", &mut output).unwrap();
+        assert_eq!(&output[..len], b"instance-a\n");
+        let len = identities.readlink(b"/proc/1/ns/pid", &mut output).unwrap();
+        assert_eq!(&output[..len], b"pid:[102]");
+        let len = identities.readlink(b"/proc/1/ns/uts", &mut output).unwrap();
+        assert_eq!(&output[..len], b"uts:[103]");
+        // unknown namespace leaf still NotFound
+        assert_eq!(
+            identities.readlink(b"/proc/1/ns/net", &mut output),
+            Err(ViewError::NotFound)
+        );
+    }
+
+    #[test]
     fn sysfs_projects_only_assigned_virtual_devices() {
         let mut registry: DeviceRegistry<6, 2> = DeviceRegistry::new();
         registry
@@ -663,6 +752,113 @@ mod tests {
         assert_eq!(
             identities.write(b"/etc/hostname", b"host-name"),
             Err(ViewError::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn sysfs_list_devices_truncates_to_output_capacity() {
+        let devices = [
+            DeviceView {
+                name: DeviceName::new(b"null").unwrap(),
+                kind: DeviceKind::Null,
+                major: 1,
+                minor: 3,
+            },
+            DeviceView {
+                name: DeviceName::new(b"zero").unwrap(),
+                kind: DeviceKind::Zero,
+                major: 1,
+                minor: 5,
+            },
+            DeviceView {
+                name: DeviceName::new(b"random").unwrap(),
+                kind: DeviceKind::Random,
+                major: 1,
+                minor: 8,
+            },
+        ];
+        let sys = SysFs::new(&devices, 2);
+        let pad = DeviceView {
+            name: DeviceName::new(b"pad").unwrap(),
+            kind: DeviceKind::Null,
+            major: 0,
+            minor: 0,
+        };
+        // smaller output: truncated, prefix preserved
+        let mut small = [pad; 2];
+        assert_eq!(sys.list_devices(&mut small), 2);
+        assert_eq!(small[0].name.as_bytes(), b"null");
+        assert_eq!(small[1].name.as_bytes(), b"zero");
+        // exact fit
+        let mut exact = [pad; 3];
+        assert_eq!(sys.list_devices(&mut exact), 3);
+        assert_eq!(exact[2].name.as_bytes(), b"random");
+        // larger output: untouched tail
+        let mut big = [pad; 4];
+        assert_eq!(sys.list_devices(&mut big), 3);
+        assert_eq!(big[3].name.as_bytes(), b"pad");
+        // empty output
+        assert_eq!(sys.list_devices(&mut []), 0);
+    }
+
+    #[test]
+    fn sysfs_cpu_online_pins_single_zero_and_range() {
+        let devices: [DeviceView; 0] = [];
+        let mut output = [0u8; 32];
+        // single cpu: "0\n" (no range suffix)
+        let one = SysFs::new(&devices, 1);
+        let len = one
+            .read(b"/sys/devices/system/cpu/online", &mut output)
+            .unwrap();
+        assert_eq!(&output[..len], b"0\n");
+        // zero cpus: NotFound (fail-closed)
+        let zero = SysFs::new(&devices, 0);
+        assert_eq!(
+            zero.read(b"/sys/devices/system/cpu/online", &mut output),
+            Err(ViewError::NotFound)
+        );
+        // many cpus: upper bound is count-1
+        let many = SysFs::new(&devices, 4);
+        let len = many
+            .read(b"/sys/devices/system/cpu/online", &mut output)
+            .unwrap();
+        assert_eq!(&output[..len], b"0-3\n");
+    }
+
+    #[test]
+    fn procfs_stat_labels_init_and_managed_and_running_state() {
+        let (views, count) = fixture();
+        let tasks = &views[..count];
+        let mounts: [MountView<'_>; 0] = [];
+        let procfs = ProcFs::new(
+            tasks,
+            2,
+            12_340_000_000,
+            MemoryView {
+                total_bytes: 512 * 1024 * 1024,
+                available_bytes: 384 * 1024 * 1024,
+            },
+            IdentityView {
+                hostname: b"instance-a",
+                machine_id: b"0123456789abcdef0123456789abcdef",
+                boot_id: b"11111111-2222-3333-4444-555555555555",
+            },
+            &mounts,
+        );
+        let mut out = [0u8; 256];
+        let len = procfs.read(b"/proc/1/stat", &mut out).unwrap();
+        assert!(
+            out[..len].windows(8).any(|w| w == b" (init) "),
+            "init label missing"
+        );
+        let len = procfs.read(b"/proc/2/stat", &mut out).unwrap();
+        assert!(
+            out[..len].windows(11).any(|w| w == b" (managed) "),
+            "managed label missing"
+        );
+        assert!(
+            out[..len].windows(3).any(|w| w == b" R "),
+            "running state missing"
         );
     }
 }

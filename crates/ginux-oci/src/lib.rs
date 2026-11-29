@@ -496,16 +496,45 @@ fn unpack_entries<R: Read>(mut archive: Archive<R>, destination: &Path) -> Resul
     Ok(())
 }
 
+/// Resolve a whiteout's parent directory under `root` without following any
+/// symlink component. A whiteout must only ever affect the rootfs being
+/// assembled; a symlinked directory (from a lower layer) would otherwise let
+/// `read_dir`/`remove_path` escape the root and delete arbitrary host files.
+fn safe_whiteout_dir(root: &Path, parent: &Path) -> Result<PathBuf, String> {
+    let mut current = root.to_path_buf();
+    for component in parent.components() {
+        match component {
+            Component::Normal(value) => {
+                current.push(value);
+                match fs::symlink_metadata(&current) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(format!(
+                            "OCI whiteout path traverses a symlink: {}",
+                            current.display()
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_error(error)),
+                }
+            }
+            _ => return Err(format!("unsafe OCI whiteout path: {}", parent.display())),
+        }
+    }
+    Ok(current)
+}
+
 fn apply_whiteout(root: &Path, path: &Path) -> Result<(), String> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "OCI whiteout name is not UTF-8".to_owned())?;
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let parent_target = safe_whiteout_dir(root, parent)?;
     let target = if name == ".wh..wh..opq" {
-        root.join(parent)
+        parent_target
     } else {
-        root.join(parent).join(name.trim_start_matches(".wh."))
+        parent_target.join(name.trim_start_matches(".wh."))
     };
     if name == ".wh..wh..opq" {
         if target.is_dir() {
@@ -707,6 +736,21 @@ mod tests {
         assert!(safe_tar_path(Path::new("/absolute")).is_err());
     }
 
+    #[test]
+    fn reference_rejects_empty_registry_or_repository_parts() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        assert!(parse_reference(&format!("/alpine@{digest}")).is_err());
+        assert!(parse_reference(&format!("docker.io/@{digest}")).is_err());
+    }
+
+    #[test]
+    fn digest_requires_exactly_64_hex_digits() {
+        assert!(validate_digest("sha256:aaaa").is_err());
+        assert!(validate_digest(&format!("sha256:{}", "a".repeat(63))).is_err());
+        assert!(validate_digest(&format!("sha256:{}", "a".repeat(64))).is_ok());
+        assert!(validate_digest(&format!("sha256:{}", "a".repeat(65))).is_err());
+    }
+
     fn cache_bytes(cache: &Path, bytes: &[u8]) -> String {
         let hex = format!("{:x}", Sha256::digest(bytes));
         let directory = cache.join("blobs/sha256");
@@ -798,6 +842,23 @@ mod tests {
     }
 
     #[test]
+    fn safe_whiteout_dir_rejects_non_normal_components_and_missing_leaf_is_ok() {
+        let root = temp_dir("whiteout-components");
+        // parent with a CurDir component is rejected (non-Normal)
+        assert!(safe_whiteout_dir(&root, Path::new("./sub")).is_err());
+        // parent with ParentDir is rejected
+        assert!(safe_whiteout_dir(&root, Path::new("../escape")).is_err());
+        // absolute prefix is rejected
+        assert!(safe_whiteout_dir(&root, Path::new("/abs")).is_err());
+        // plain missing directories are tolerated (created later by the layer)
+        let ok = safe_whiteout_dir(&root, Path::new("fresh/deeper")).unwrap();
+        assert_eq!(ok, root.join("fresh/deeper"));
+        // empty parent resolves to the root itself
+        assert_eq!(safe_whiteout_dir(&root, Path::new("")).unwrap(), root);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn blob_downloads_only_on_a_miss_and_repairs_verified_content() {
         let cache = temp_dir("repair");
         let bytes = b"image content".as_slice();
@@ -828,5 +889,70 @@ mod tests {
         header.set_mode(0o644);
         header.set_cksum();
         builder.append_data(&mut header, path, body).unwrap();
+    }
+
+    #[test]
+    fn whiteouts_do_not_follow_symlinks_out_of_root() {
+        let root = temp_dir("whiteout-symlink");
+        let outside = temp_dir("whiteout-outside");
+        fs::write(outside.join("victim.txt"), b"secret").unwrap();
+        // opaque whiteout under a symlinked directory must not escape the root
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        assert!(apply_whiteout(&root, Path::new("link/.wh..wh..opq")).is_err());
+        assert!(outside.join("victim.txt").exists());
+        // regular whiteout through an intermediate symlink must not escape either
+        std::os::unix::fs::symlink(&outside, root.join("a")).unwrap();
+        assert!(apply_whiteout(&root, Path::new("a/.wh.victim.txt")).is_err());
+        assert!(outside.join("victim.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn select_manifest_requires_linux_amd64_no_variant() {
+        let good = serde_json::json!({"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":1,"platform":{"os":"linux","architecture":"amd64"}}]});
+        assert!(select_manifest(&good).unwrap().is_some());
+        // wrong OS must not be selected even if arch matches
+        let bad_os = serde_json::json!({"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":1,"platform":{"os":"windows","architecture":"amd64"}}]});
+        assert!(select_manifest(&bad_os).is_err());
+        // wrong arch must not be selected even if os matches
+        let bad_arch = serde_json::json!({"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":1,"platform":{"os":"linux","architecture":"arm64"}}]});
+        assert!(select_manifest(&bad_arch).is_err());
+        // non-empty variant must not match the plain amd64 slot
+        let variant = serde_json::json!({"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":1,"platform":{"os":"linux","architecture":"amd64","variant":"v8"}}]});
+        assert!(select_manifest(&variant).is_err());
+    }
+
+    #[test]
+    fn human_size_scales_units_and_caps_at_gib() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(1024), "1.0 KiB");
+        assert_eq!(human_size(1536), "1.5 KiB");
+        assert_eq!(human_size(1024 * 1024), "1.0 MiB");
+        assert_eq!(human_size(1024 * 1024 * 1024), "1.0 GiB");
+        // beyond GiB stays in GiB (unit cap)
+        assert_eq!(human_size(2 * 1024 * 1024 * 1024), "2.0 GiB");
+    }
+
+    #[test]
+    fn remove_path_unlinks_symlink_without_following_target() {
+        let base = temp_dir("remove-symlink");
+        let outside = temp_dir("remove-outside");
+        fs::write(outside.join("victim"), b"keep").unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        // removing the link must unlink it, never recurse into the target
+        remove_path(&link).unwrap();
+        assert!(!link.exists());
+        assert!(outside.join("victim").exists());
+        // missing path is a no-op; a real directory is removed recursively
+        remove_path(&base.join("absent")).unwrap();
+        fs::create_dir_all(base.join("d/sub")).unwrap();
+        fs::write(base.join("d/sub/f"), b"x").unwrap();
+        remove_path(&base.join("d")).unwrap();
+        assert!(!base.join("d").exists());
+        fs::remove_dir_all(&base).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
     }
 }

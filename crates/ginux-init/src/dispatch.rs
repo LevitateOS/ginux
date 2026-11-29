@@ -62,12 +62,28 @@ pub fn decide_native(context: &CallContext) -> NativeDecision {
             action: Action::Deny(errno),
         });
     }
-    decide_lanes(context, decide_balanced)
+    if let Some(operation) = ginux_fs_policy::operation(context.syscall) {
+        if operation.owner == ginux_fs_policy::Owner::ExplicitDeny {
+            return NativeDecision::Contract(Decision {
+                syscall: context.syscall,
+                action: Action::Deny(operation.unsupported_errno),
+            });
+        }
+    }
+    decide_lanes(context, decide_balanced, true)
 }
 
 /// The lane hooks, then `contract` for anything no hook claims: the balanced
-/// decision natively, the configured one in configured launch.
-fn decide_lanes(context: &CallContext, contract: fn(u64) -> Decision) -> NativeDecision {
+/// decision natively, the configured one in configured launch. `native`
+/// selects the Gate 53 filesystem and descriptor-route guards, which need the
+/// complete native authority context; configured launch owns paths and
+/// descriptors through its own storage and keeps its own validation, so a
+/// filesystem-lane or contract-lane call it did not claim goes to `contract`.
+fn decide_lanes(
+    context: &CallContext,
+    contract: fn(u64) -> Decision,
+    native: bool,
+) -> NativeDecision {
     let syscall = context.syscall;
     // Neither caller traces children, so a host fork would leave the child
     // running unsupervised.
@@ -90,12 +106,15 @@ fn decide_lanes(context: &CallContext, contract: fn(u64) -> Decision) -> NativeD
             },
             None => NativeDecision::Contract(contract(syscall)),
         },
+        Lane::Filesystem if !native => NativeDecision::Contract(contract(syscall)),
         Lane::Filesystem => match crate::fs_hooks::claim(context, true) {
             crate::fs_hooks::Claim::Denied(result) => NativeDecision::Hooked {
                 lane: Lane::Filesystem,
                 result,
             },
-            crate::fs_hooks::Claim::Unclaimed => NativeDecision::Contract(contract(syscall)),
+            crate::fs_hooks::Claim::Continue | crate::fs_hooks::Claim::Unclaimed => {
+                NativeDecision::Contract(contract(syscall))
+            }
         },
         Lane::Channel => match crate::channel_hooks::claim(
             syscall,
@@ -109,7 +128,22 @@ fn decide_lanes(context: &CallContext, contract: fn(u64) -> Decision) -> NativeD
             },
             None => NativeDecision::Contract(contract(syscall)),
         },
-        Lane::Device | Lane::Contract => NativeDecision::Contract(contract(syscall)),
+        Lane::Device => NativeDecision::Contract(contract(syscall)),
+        Lane::Contract => {
+            if native
+                && ginux_fs_policy::operation(syscall).is_some_and(|operation| {
+                    operation.owner == ginux_fs_policy::Owner::DescriptorCore
+                })
+                && ginux_fs_policy::descriptor_kernel_route(context).is_err()
+            {
+                NativeDecision::Contract(Decision {
+                    syscall,
+                    action: Action::Deny(1),
+                })
+            } else {
+                NativeDecision::Contract(contract(syscall))
+            }
+        }
     }
 }
 
@@ -162,7 +196,11 @@ pub fn decide_objects(
     } else {
         // Only the configured descriptor owner reaches here: a descriptor
         // argument is already its registered native handle.
-        decide_lanes(&configured_call_context(pid, registers), decide_configured)
+        decide_lanes(
+            &configured_call_context(pid, registers),
+            decide_configured,
+            false,
+        )
     }
 }
 

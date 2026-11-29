@@ -1172,6 +1172,29 @@ mod tests {
     }
 
     #[test]
+    fn revoke_only_tears_down_its_own_instance() {
+        let mut registry: DeviceRegistry<8, 8> = DeviceRegistry::new();
+        registry
+            .assign(1, 10, DeviceName::new(b"null").unwrap(), DeviceKind::Null)
+            .unwrap();
+        registry
+            .assign(2, 11, DeviceName::new(b"zero").unwrap(), DeviceKind::Zero)
+            .unwrap();
+        let one = registry.open(1, b"null").unwrap();
+        let two = registry.open(2, b"zero").unwrap();
+        registry.revoke(1);
+        assert_eq!(
+            registry.write(1, one, b"x"),
+            Err(DeviceError::InvalidDescriptor)
+        );
+        assert_eq!(
+            registry.write(2, two, b"keep"),
+            Err(DeviceError::PermissionDenied)
+        );
+        assert!(registry.open(2, b"zero").is_ok());
+    }
+
+    #[test]
     fn registry_projects_only_assigned_devices_and_uses_virtual_handles() {
         let mut registry: DeviceRegistry<8, 8> = DeviceRegistry::new();
         registry
@@ -1354,6 +1377,18 @@ mod tests {
                 DeviceKind::Console,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn partition_offsets_map_to_absolute_backend_positions() {
+        let mut partition = Partition::new(block(), 16, 16, false).unwrap();
+        partition.write_at(2, b"abc").unwrap();
+        assert_eq!(&partition.backend.bytes[18..21], b"abc");
+        assert_eq!(&partition.backend.bytes[0..3], &[0, 0, 0]);
+        assert_eq!(&partition.backend.bytes[16..18], &[0, 0]);
+        let mut out = [0u8; 3];
+        partition.read_at(2, &mut out).unwrap();
+        assert_eq!(&out, b"abc");
     }
 
     #[test]
@@ -1725,5 +1760,309 @@ mod tests {
             Err(DeviceError::InvalidDescriptor)
         );
         assert_eq!(registry.open(1, b"null").unwrap(), fd);
+    }
+
+    #[test]
+    fn device_name_and_frame_size_boundaries_are_exact() {
+        let ok = [b'a'; MAX_DEVICE_NAME];
+        assert!(DeviceName::new(&ok).is_ok());
+        let over = [b'a'; MAX_DEVICE_NAME + 1];
+        assert_eq!(DeviceName::new(&over), Err(DeviceError::InvalidName));
+        let mut net: IsolatedNetwork<2> = IsolatedNetwork::new();
+        let frame = [b'x'; MAX_FRAME_SIZE];
+        assert!(net.send(&frame).is_ok());
+        let over = [b'x'; MAX_FRAME_SIZE + 1];
+        assert_eq!(net.send(&over), Err(DeviceError::FrameTooLarge));
+    }
+
+    #[test]
+    fn partition_range_accepts_exact_fit_and_rejects_past_end() {
+        let mut partition = Partition::new(block(), 16, 16, false).unwrap();
+        assert!(partition.write_at(14, b"xx").is_ok());
+        assert!(partition.read_at(14, &mut [0; 2]).is_ok());
+        assert!(partition.read_at(16, &mut []).is_ok());
+        assert_eq!(partition.write_at(15, b"xx"), Err(DeviceError::OutOfRange));
+        assert_eq!(
+            partition.read_at(16, &mut [0; 1]),
+            Err(DeviceError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn views_project_only_the_requesting_instance() {
+        let mut registry: DeviceRegistry<8, 8> = DeviceRegistry::new();
+        registry
+            .assign(1, 10, DeviceName::new(b"null").unwrap(), DeviceKind::Null)
+            .unwrap();
+        registry
+            .assign(2, 11, DeviceName::new(b"zero").unwrap(), DeviceKind::Zero)
+            .unwrap();
+        let pad = DeviceView {
+            name: DeviceName::new(b"unused").unwrap(),
+            kind: DeviceKind::Null,
+            major: 0,
+            minor: 0,
+        };
+        let mut out = [pad; 4];
+        assert_eq!(registry.views(1, &mut out), 1);
+        assert_eq!(out[0].name.as_bytes(), b"null");
+        assert_eq!(out[0].kind, DeviceKind::Null);
+        assert_eq!(registry.views(2, &mut out), 1);
+        assert_eq!(out[0].name.as_bytes(), b"zero");
+        assert_eq!(out[0].kind, DeviceKind::Zero);
+        assert_eq!(registry.views(99, &mut out), 0);
+    }
+
+    #[test]
+    fn receive_rejects_small_buffer_and_reports_closed_and_empty() {
+        let mut net: IsolatedNetwork<2> = IsolatedNetwork::new();
+        // empty queue
+        assert_eq!(net.receive(&mut [0; 8]), Err(DeviceError::QueueEmpty));
+        net.send(b"hello").unwrap();
+        // buffer too small for the queued frame
+        assert_eq!(net.receive(&mut [0; 4]), Err(DeviceError::InvalidPayload));
+        // exact-fit buffer succeeds
+        let mut buf = [0; 5];
+        assert_eq!(net.receive(&mut buf), Ok(5));
+        assert_eq!(&buf, b"hello");
+        // now empty again
+        assert_eq!(net.receive(&mut [0; 8]), Err(DeviceError::QueueEmpty));
+        // closed network rejects receive
+        net.close();
+        assert_eq!(net.receive(&mut [0; 8]), Err(DeviceError::Closed));
+    }
+
+    #[test]
+    fn views_truncate_to_output_capacity_without_overflow() {
+        let mut registry: DeviceRegistry<8, 8> = DeviceRegistry::new();
+        for i in 0..4u64 {
+            let name = [b'a' + i as u8; 4];
+            registry
+                .assign(1, 10 + i, DeviceName::new(&name).unwrap(), DeviceKind::Null)
+                .unwrap();
+        }
+        // capacity 2: only first two projected, count capped at capacity
+        let pad = DeviceView {
+            name: DeviceName::new(b"pad").unwrap(),
+            kind: DeviceKind::Null,
+            major: 0,
+            minor: 0,
+        };
+        let mut small = [pad; 2];
+        assert_eq!(registry.views(1, &mut small), 2);
+        assert_eq!(small[0].name.as_bytes(), b"aaaa");
+        assert_eq!(small[1].name.as_bytes(), b"bbbb");
+        // zero capacity projects nothing
+        let mut none: [DeviceView; 0] = [];
+        assert_eq!(registry.views(1, &mut none), 0);
+        // full capacity sees all four in assignment order
+        let mut full = [pad; 4];
+        assert_eq!(registry.views(1, &mut full), 4);
+        assert_eq!(full[3].name.as_bytes(), b"dddd");
+    }
+
+    #[test]
+    fn views_pin_major_minor_projection_and_output_cap() {
+        let mut registry: DeviceRegistry<8, 8> = DeviceRegistry::new();
+        registry
+            .assign(1, 10, DeviceName::new(b"zero").unwrap(), DeviceKind::Zero)
+            .unwrap();
+        registry
+            .assign(1, 11, DeviceName::new(b"rand").unwrap(), DeviceKind::Random)
+            .unwrap();
+        registry
+            .assign(2, 12, DeviceName::new(b"null").unwrap(), DeviceKind::Null)
+            .unwrap();
+        let pad = DeviceView {
+            name: DeviceName::new(b"pad").unwrap(),
+            kind: DeviceKind::Null,
+            major: 9,
+            minor: 9,
+        };
+        let mut out = [pad; 4];
+        assert_eq!(registry.views(1, &mut out), 2);
+        // fixed pseudo-device numbers
+        assert_eq!((out[0].major, out[0].minor), (1, 5));
+        assert_eq!((out[1].major, out[1].minor), (1, 8));
+        // untouched tail
+        assert_eq!((out[2].major, out[2].minor), (9, 9));
+        // output smaller than the instance's device count: capped
+        let mut small = [pad; 1];
+        assert_eq!(registry.views(1, &mut small), 1);
+        assert_eq!(small[0].name.as_bytes(), b"zero");
+        // empty output
+        assert_eq!(registry.views(1, &mut []), 0);
+    }
+
+    #[test]
+    fn random_reads_are_deterministic_per_state_and_zero_fills() {
+        let mut a: DeviceRegistry<4, 4> = DeviceRegistry::new();
+        a.assign(1, 10, DeviceName::new(b"rand").unwrap(), DeviceKind::Random)
+            .unwrap();
+        a.assign(1, 11, DeviceName::new(b"zero").unwrap(), DeviceKind::Zero)
+            .unwrap();
+        let ra = a.open(1, b"rand").unwrap();
+        let za = a.open(1, b"zero").unwrap();
+        let mut b: DeviceRegistry<4, 4> = DeviceRegistry::new();
+        b.assign(1, 10, DeviceName::new(b"rand").unwrap(), DeviceKind::Random)
+            .unwrap();
+        let rb = b.open(1, b"rand").unwrap();
+        let mut x = [0u8; 8];
+        let mut y = [0u8; 8];
+        assert_eq!(a.read(1, ra, &mut x), Ok(8));
+        assert_eq!(b.read(1, rb, &mut y), Ok(8));
+        assert_eq!(x, y);
+        let mut z = [0u8; 8];
+        assert_eq!(a.read(1, ra, &mut z), Ok(8));
+        assert_ne!(x, z);
+        let mut w = [0xAAu8; 5];
+        assert_eq!(a.read(1, za, &mut w), Ok(5));
+        assert_eq!(w, [0u8; 5]);
+    }
+
+    #[test]
+    fn device_write_policy_per_kind_is_exact() {
+        let mut registry: DeviceRegistry<8, 8> = DeviceRegistry::new();
+        for (backend, name, kind) in [
+            (10u64, &b"null"[..], DeviceKind::Null),
+            (11, &b"zero"[..], DeviceKind::Zero),
+            (12, &b"rand"[..], DeviceKind::Random),
+        ] {
+            registry
+                .assign(1, backend, DeviceName::new(name).unwrap(), kind)
+                .unwrap();
+        }
+        let null = registry.open(1, b"null").unwrap();
+        let zero = registry.open(1, b"zero").unwrap();
+        let rand = registry.open(1, b"rand").unwrap();
+        // null swallows writes and reports the full length
+        assert_eq!(registry.write(1, null, b"abc"), Ok(3));
+        assert_eq!(registry.write(1, null, b""), Ok(0));
+        // zero and random are read-only surfaces
+        assert_eq!(
+            registry.write(1, zero, b"abc"),
+            Err(DeviceError::PermissionDenied)
+        );
+        assert_eq!(
+            registry.write(1, rand, b"abc"),
+            Err(DeviceError::PermissionDenied)
+        );
+        // foreign instance cannot reach the descriptor
+        assert!(registry.write(2, null, b"abc").is_err());
+    }
+
+    #[test]
+    fn random_read_pins_xorshift_sequence() {
+        let mut registry: DeviceRegistry<8, 8> = DeviceRegistry::new();
+        registry
+            .assign(
+                1,
+                10,
+                DeviceName::new(b"random").unwrap(),
+                DeviceKind::Random,
+            )
+            .unwrap();
+        let fd = registry.open(1, b"random").unwrap();
+        let mut buf = [0u8; 4];
+        registry.read(1, fd, &mut buf).unwrap();
+        // pin first four bytes of xorshift64 from actual default seed 0x6a09_e667_f3bc_c909
+        assert_eq!(buf, [0xdb, 0xbe, 0xcd, 0xea]);
+        // second read continues the sequence (state persists)
+        let mut buf2 = [0u8; 4];
+        registry.read(1, fd, &mut buf2).unwrap();
+        assert_ne!(buf, buf2);
+    }
+
+    #[test]
+    fn partition_size_reports_len_and_flush_reaches_backend() {
+        // size is the partition length, not the backend length nor a constant
+        let p = Partition::new(block(), 16, 16, false).unwrap();
+        assert_eq!(p.size(), 16);
+        let q = Partition::new(block(), 0, 32, true).unwrap();
+        assert_eq!(q.size(), 32);
+        // an empty partition is rejected outright
+        assert!(matches!(
+            Partition::new(block(), 0, 0, false),
+            Err(DeviceError::OutOfRange)
+        ));
+        // flush propagates to the backend and fails once closed
+        let mut w = Partition::new(block(), 0, 32, false).unwrap();
+        w.write_at(0, b"data").unwrap();
+        w.flush().unwrap();
+        assert_eq!(w.backend.flushes, 1);
+        w.close().unwrap();
+        assert_eq!(w.backend.flushes, 2);
+        assert!(w.backend.closed);
+        assert!(matches!(w.flush(), Err(DeviceError::Closed)));
+        assert_eq!(w.backend.flushes, 2);
+    }
+
+    #[test]
+    fn block_backend_is_empty_tracks_length_exactly() {
+        let empty = MemoryBlock {
+            bytes: Vec::new(),
+            flushes: 0,
+            closed: false,
+        };
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        let one = MemoryBlock {
+            bytes: vec![0u8],
+            flushes: 0,
+            closed: false,
+        };
+        assert!(!one.is_empty());
+        assert_eq!(one.len(), 1);
+        let many = MemoryBlock {
+            bytes: vec![0u8; 8],
+            flushes: 0,
+            closed: false,
+        };
+        assert!(!many.is_empty());
+    }
+
+    #[test]
+    fn network_view_minor_is_one_based_and_receive_ring_wraps_in_order() {
+        let mut registry: DeviceRegistry<8, 8> = DeviceRegistry::new();
+        registry
+            .assign(
+                1,
+                30,
+                DeviceName::new(b"net0").unwrap(),
+                DeviceKind::Network,
+            )
+            .unwrap();
+        registry
+            .assign(
+                1,
+                31,
+                DeviceName::new(b"net1").unwrap(),
+                DeviceKind::Network,
+            )
+            .unwrap();
+        let pad = DeviceView {
+            name: DeviceName::new(b"pad").unwrap(),
+            kind: DeviceKind::Null,
+            major: 9,
+            minor: 9,
+        };
+        let mut out = [pad; 2];
+        assert_eq!(registry.views(1, &mut out), 2);
+        // network views: major 0, minor = slot index + 1 (one-based)
+        assert_eq!((out[0].major, out[0].minor), (0, 1));
+        assert_eq!((out[1].major, out[1].minor), (0, 2));
+        // ring wrap: fill 2, drain 1, refill 1 -> FIFO order preserved across wrap
+        let mut net: IsolatedNetwork<2> = IsolatedNetwork::new();
+        net.send(b"aa").unwrap();
+        net.send(b"bb").unwrap();
+        let mut buf = [0u8; 2];
+        assert_eq!(net.receive(&mut buf), Ok(2));
+        assert_eq!(&buf, b"aa");
+        net.send(b"cc").unwrap();
+        assert_eq!(net.receive(&mut buf), Ok(2));
+        assert_eq!(&buf, b"bb");
+        assert_eq!(net.receive(&mut buf), Ok(2));
+        assert_eq!(&buf, b"cc");
+        assert_eq!(net.receive(&mut buf), Err(DeviceError::QueueEmpty));
     }
 }

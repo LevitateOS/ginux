@@ -154,11 +154,31 @@ replace it.
     opt-in while profiling and optimizing it against a stable, matched workload
     matrix that requires every 1/2/4-thread row to remain within 5% of native
     without weakening accepted security properties.
+44. **Deny host-global filesystem synchronization**: keep `sync` and `syncfs`
+    outside instance authority even under permissive wildcard contracts.
+45. **Preserve netlink acknowledgement errors**: retain the host kernel's exact
+    loopback netlink success or failure result while retiring matched sequences.
+46. **Enforce network default deny**: make empty ingress and egress allow lists
+    deny corresponding operations without weakening explicit grants.
 47. **Shared-network socket alias authority**: move managed socket aliases into
     the authoritative native descriptor table, share one socket object across
     aliases and forked table copies, preserve policy and lifecycle semantics
     through every supported duplication path, and fail closed on unowned
     `SCM_RIGHTS` descriptor transfer.
+48. **Immutable pathname Unix sends**: snapshot all pathname Unix send inputs
+    before policy and host effect.
+49. **Immutable connect and bind addresses**: make policy, translation, and host
+    execution consume one supervisor-owned sockaddr snapshot.
+50. **Scoped freestanding Rust flags**: apply freestanding linker flags only to
+    explicit freestanding builds, never ordinary host units.
+51. **Gate-ledger reconciliation**: verify current `main`, reconcile every
+    technically delivered open gate, preserve locked history, and present one
+    consolidated human checkpoint before Gate 43 execution.
+53. **Complete filesystem mediation**: satisfy issue #290's complete FS-001
+    through FS-019 boundary across all x86-64 filesystem-capable entries,
+    enabling operation families in evidence-gated order and proving FS-T01
+    through FS-T09 with independent host-effect oracles before human security
+    review.
 
 Gates are stored in `hdae/gates-todo/` and remain there until they pass and are
 accepted at their checkpoint. Closed gate records move unchanged to
@@ -240,6 +260,8 @@ define their expected result.
   passing it does not by itself authorize changing the default allocator.
 - Shared-network socket policy remains attached to the underlying socket object
   across descriptor aliases and table sharing through Gate 47.
+- Complete filesystem authority is established by Gate 31's foundation and
+  Gate 53's FS-001 through FS-019 operation-family implementation and evidence.
 
 ## Deferred roadmap
 

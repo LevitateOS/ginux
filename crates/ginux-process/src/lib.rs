@@ -1771,6 +1771,20 @@ mod tests {
     }
 
     #[test]
+    fn set_gid_allows_root_or_same_gid_and_denies_otherwise() {
+        // root may adopt any gid
+        let mut root = Credentials::root();
+        assert!(root.set_gid(500).is_ok());
+        // an unprivileged caller may only reassert its current gid
+        let mut user = Credentials::unprivileged(1000, 0);
+        assert!(user.set_gid(0).is_ok());
+        assert!(matches!(
+            user.set_gid(7777),
+            Err(ProcessError::PermissionDenied)
+        ));
+    }
+
+    #[test]
     fn wait_by_group_reaps_only_children_in_that_group() {
         let mut table: ProcessTable<8> = ProcessTable::new();
         let init = table.create_init(Credentials::root()).unwrap();
@@ -1786,6 +1800,26 @@ mod tests {
         assert_eq!(
             table.wait(init, WaitTarget::Group(77), 0).unwrap().status,
             ChildStatus::Exited(9)
+        );
+    }
+
+    #[test]
+    fn has_waitable_child_reports_children_and_rejects_dead_parent() {
+        let mut table: ProcessTable<4> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let child = table.fork(init).unwrap();
+        assert_eq!(
+            table.has_waitable_child(init, WaitTarget::Specific(child.pid)),
+            Ok(true)
+        );
+        assert_eq!(
+            table.has_waitable_child(init, WaitTarget::Specific(999)),
+            Ok(false)
+        );
+        table.exit(init, 0).unwrap();
+        assert_eq!(
+            table.has_waitable_child(init, WaitTarget::Specific(child.pid)),
+            Err(ProcessError::InvalidState)
         );
     }
 
@@ -1917,6 +1951,19 @@ mod tests {
         table.exit(parent, 0).unwrap();
         assert_eq!(table.view(child).unwrap().parent, init.pid);
         assert_eq!(table.view(grandchild).unwrap().parent, child.pid);
+    }
+
+    #[test]
+    fn shell_code_pins_128_plus_signal_and_exit_passthrough() {
+        // exited children pass their code through unchanged
+        assert_eq!(ChildStatus::Exited(0).shell_code(), 0);
+        assert_eq!(ChildStatus::Exited(7).shell_code(), 7);
+        assert_eq!(ChildStatus::Exited(255).shell_code(), 255);
+        // signaled children report the shell convention 128 + signal
+        assert_eq!(ChildStatus::Signaled(1).shell_code(), 129);
+        assert_eq!(ChildStatus::Signaled(9).shell_code(), 137);
+        assert_eq!(ChildStatus::Signaled(15).shell_code(), 143);
+        assert_eq!(ChildStatus::Signaled(64).shell_code(), 192);
     }
 
     #[test]
@@ -2274,6 +2321,23 @@ mod tests {
     }
 
     #[test]
+    fn reap_thread_retires_only_exited_non_leader_threads() {
+        let mut table: ProcessTable<4> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let parent = table.fork(init).unwrap();
+        let thread = table.clone_thread(parent).unwrap();
+        // a running thread is not reapable yet
+        assert!(table.reap_thread(thread).is_err());
+        // once signaled dead, the non-leader thread retires and its slot empties
+        table.signaled(thread, 9).unwrap();
+        table.reap_thread(thread).unwrap();
+        assert!(table.view(thread).is_err());
+        // a process leader is never waitable through reap_thread, even when exited
+        table.exit(parent, 0).unwrap();
+        assert!(table.reap_thread(parent).is_err());
+    }
+
+    #[test]
     fn exec_keeps_pending_signals_and_mask() {
         let mut table: ProcessTable<2> = ProcessTable::new();
         let init = table.create_init(Credentials::root()).unwrap();
@@ -2319,6 +2383,54 @@ mod tests {
     }
 
     #[test]
+    fn exec_group_replaces_leader_and_clears_only_same_tgid_threads() {
+        let mut table: ProcessTable<8> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let leader = table.fork(init).unwrap();
+        let caller = table.clone_thread(leader).unwrap();
+        let sibling = table.clone_thread(leader).unwrap();
+        // a second independent task must survive the group exec
+        let bystander = table.fork(init).unwrap();
+        let before_b = table.view(bystander).unwrap();
+        let (id, epoch) = table.exec_group(caller).unwrap();
+        assert_eq!(id.pid, leader.pid);
+        assert!(epoch >= 1);
+        let after = table.view(id).unwrap();
+        assert_eq!(after.state, TaskState::Running);
+        assert_eq!(after.exec_epoch, epoch);
+        assert_eq!(after.tgid, leader.pid);
+        // exec from a non-leader assumes the leader identity and retires the
+        // caller's old tid plus every other thread in the same group.
+        assert_eq!(table.view(caller), Err(ProcessError::InvalidTask));
+        assert_eq!(table.view(sibling), Err(ProcessError::InvalidTask));
+        // bystander untouched: still present with same identity
+        let after_b = table.view(bystander).unwrap();
+        assert_eq!(after_b.id.pid, before_b.id.pid);
+        assert_eq!(after_b.tgid, before_b.tgid);
+        assert_eq!(table.active(), 3);
+    }
+
+    #[test]
+    fn futex_remove_task_clears_only_that_tasks_waiters() {
+        let mut table: ProcessTable<4> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let t1 = table.fork(init).unwrap();
+        let t2 = table.fork(init).unwrap();
+        let mut futex: FutexTable<4> = FutexTable::new();
+        futex.wait(t1, 0x2000, 4, 4).unwrap();
+        futex.wait(t2, 0x2004, 4, 4).unwrap();
+        // removing t2 must clear t2's waiter and nothing else
+        futex.remove_task(t2);
+        let mut woken = [init; 2];
+        assert_eq!(futex.wake(0x2004, 2, &mut woken), Ok(0));
+        assert_eq!(futex.wake(0x2000, 2, &mut woken), Ok(1));
+        assert_eq!(woken[0], t1);
+        // removing t1 clears the last waiter
+        futex.remove_task(t1);
+        assert_eq!(futex.wake(0x2000, 2, &mut woken), Ok(0));
+    }
+
+    #[test]
     fn eventfd_and_futex_have_bounded_linux_style_results() {
         let mut event = EventFd::new(0, false);
         assert_eq!(event.read(), Err(ProcessError::WouldBlock));
@@ -2353,6 +2465,34 @@ mod tests {
     }
 
     #[test]
+    fn views_fills_capacity_and_reports_exact_count() {
+        let mut table: ProcessTable<8> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let a = table.fork(init).unwrap();
+        let b = table.fork(init).unwrap();
+        let filler = TaskView {
+            id: init,
+            tgid: 0,
+            parent: 0,
+            process_group: 0,
+            session: 0,
+            state: TaskState::Running,
+            credentials: Credentials::root(),
+            exec_epoch: 0,
+        };
+        let mut out = [filler; 4];
+        assert_eq!(table.views(&mut out), 3);
+        assert_eq!(out[0].id, init);
+        assert_eq!(out[1].id, a);
+        assert_eq!(out[2].id, b);
+        assert_eq!(out[3].tgid, 0); // beyond count: filler untouched
+        let mut small = [filler; 2];
+        assert_eq!(table.views(&mut small), 2);
+        let mut none: [TaskView; 0] = [];
+        assert_eq!(table.views(&mut none), 0);
+    }
+
+    #[test]
     fn virtual_clocks_timers_and_epoll_are_deterministic() {
         let mut clock = VirtualClock::new();
         clock.set_realtime_ns(1_000_000).unwrap();
@@ -2372,6 +2512,16 @@ mod tests {
         assert_eq!(poll.ready(7, EVENT_READ), Ok(EVENT_READ));
         assert_eq!(poll.ready(8, EVENT_READ), Err(ProcessError::InvalidEvent));
         poll.remove(7).unwrap();
+    }
+
+    #[test]
+    fn drop_capabilities_keeps_exactly_the_keep_mask_bits() {
+        let mut c = Credentials::root();
+        assert_eq!(c.capabilities, u64::MAX);
+        c.drop_capabilities(0b0101);
+        assert_eq!(c.capabilities, 0b0101);
+        c.drop_capabilities(0);
+        assert_eq!(c.capabilities, 0);
     }
 
     #[test]
@@ -2397,5 +2547,198 @@ mod tests {
         pipes.create_pipe(1, 6, 7, false).unwrap();
         pipes.duplicate(1, 7, 0, false).unwrap();
         assert_eq!(origin(&pipes, 1, 0), Some((FdKind::PipeWrite, 0)));
+    }
+
+    #[test]
+    fn set_groups_pins_capacity_and_error_classification() {
+        let mut table: ProcessTable<4> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let cred = table.credentials_mut(init).unwrap();
+        let ok = [7u32; MAX_GROUPS];
+        assert!(cred.set_groups(&ok).is_ok());
+        assert_eq!(cred.groups().len(), MAX_GROUPS);
+        let over = [7u32; MAX_GROUPS + 1];
+        assert_eq!(cred.set_groups(&over), Err(ProcessError::GroupLimit));
+    }
+
+    #[test]
+    fn pipe_release_frees_only_after_last_end() {
+        let mut pipes: PipeSpace<2, 8, 2> = PipeSpace::new();
+        let id = pipes.create_pipe(1, 6, 7, false).unwrap();
+        assert_eq!(pipes.pipe_ends(id), 2);
+        assert_eq!(pipes.active_pipes(), 1);
+        pipes.duplicate(1, 7, 8, false).unwrap();
+        assert_eq!(pipes.pipe_ends(id), 3);
+        pipes.close(1, 6).unwrap();
+        assert_eq!(pipes.pipe_ends(id), 2);
+        assert_eq!(pipes.active_pipes(), 1);
+        pipes.close(1, 7).unwrap();
+        assert_eq!(pipes.pipe_ends(id), 1);
+        assert_eq!(pipes.active_pipes(), 1);
+        pipes.close(1, 8).unwrap();
+        assert_eq!(pipes.pipe_ends(id), 0);
+        assert_eq!(pipes.active_pipes(), 0);
+    }
+
+    #[test]
+    fn child_status_word_encodes_exit_and_signal() {
+        assert_eq!(ChildStatus::Exited(0).word(), 0);
+        assert_eq!(ChildStatus::Exited(1).word(), 1 << 8);
+        assert_eq!(ChildStatus::Exited(255).word(), 255 << 8);
+        // Masking boundaries: & 0xff must truncate out-of-range i32 values
+        assert_eq!(ChildStatus::Exited(256).word(), 0);
+        assert_eq!(ChildStatus::Exited(-1).word(), 255 << 8);
+        assert_eq!(ChildStatus::Signaled(9).word(), 9);
+        assert_eq!(ChildStatus::Signaled(127).word(), 127);
+        // Masking boundaries: & 0x7f must clear the high bit of u8
+        assert_eq!(ChildStatus::Signaled(128).word(), 0);
+        assert_eq!(ChildStatus::Signaled(255).word(), 127);
+    }
+
+    #[test]
+    fn create_pipe_rejects_fd_collisions_and_needs_two_slots() {
+        let mut pipes: PipeSpace<2, 4, 2> = PipeSpace::new();
+        let id = pipes.create_pipe(1, 0, 1, false).unwrap();
+        assert_eq!(pipes.pipe_ends(id), 2);
+        // colliding with an existing read or write end
+        assert_eq!(
+            pipes.create_pipe(1, 0, 2, false),
+            Err(ProcessError::InvalidState)
+        );
+        assert_eq!(
+            pipes.create_pipe(1, 2, 1, false),
+            Err(ProcessError::InvalidState)
+        );
+        // one free slot is not enough for a pair: must fail without consuming a pipe
+        let mut tight: PipeSpace<2, 3, 2> = PipeSpace::new();
+        let a = tight.create_pipe(1, 0, 1, false).unwrap();
+        assert_eq!(
+            tight.create_pipe(1, 2, 3, false),
+            Err(ProcessError::DescriptorFull)
+        );
+        assert_eq!(tight.pipe_ends(a), 2);
+        assert_eq!(tight.active_pipes(), 1);
+        // exactly two free slots fit one more pipe
+        let id2 = pipes.create_pipe(1, 2, 3, false).unwrap();
+        assert_ne!(id, id2);
+        assert_eq!(pipes.active_pipes(), 2);
+        assert_eq!(
+            pipes.create_pipe(1, 4, 5, false),
+            Err(ProcessError::DescriptorFull)
+        );
+    }
+
+    #[test]
+    fn exec_scrub_drops_only_cloexec_ends_and_releases_pipes() {
+        let mut pipes: PipeSpace<2, 8, 2> = PipeSpace::new();
+        let keep = pipes.create_pipe(1, 0, 1, false).unwrap();
+        let drop_me = pipes.create_pipe(1, 2, 3, true).unwrap();
+        assert_eq!(pipes.active_pipes(), 2);
+        // scrub closes both cloexec ends of the second pipe only
+        assert_eq!(pipes.exec_scrub(1), 2);
+        assert_eq!(pipes.pipe_ends(drop_me), 0);
+        assert_eq!(pipes.pipe_ends(keep), 2);
+        assert_eq!(pipes.active_pipes(), 1);
+        // surviving fds remain usable; scrubbed ones are gone
+        assert!(pipes.lookup(1, 0).is_some());
+        assert!(pipes.lookup(1, 2).is_none());
+        // idempotent: nothing left to scrub
+        assert_eq!(pipes.exec_scrub(1), 0);
+        // unknown task scrubs nothing
+        assert_eq!(pipes.exec_scrub(99), 0);
+    }
+
+    #[test]
+    fn pipe_ends_reports_zero_for_invalid_and_dead_pipes() {
+        let mut pipes: PipeSpace<2, 8, 2> = PipeSpace::new();
+        // pipe 0 is always invalid
+        assert_eq!(pipes.pipe_ends(0), 0);
+        // out-of-range pipe ids: far beyond and exactly one past the table
+        assert_eq!(pipes.pipe_ends(99), 0);
+        assert_eq!(pipes.pipe_ends(3), 0);
+        // create a pipe, verify ends=2
+        let id = pipes.create_pipe(1, 6, 7, false).unwrap();
+        assert_eq!(pipes.pipe_ends(id), 2);
+        // close both ends -> pipe freed, ends report 0
+        pipes.close(1, 6).unwrap();
+        pipes.close(1, 7).unwrap();
+        assert_eq!(pipes.pipe_ends(id), 0);
+        // re-create at same slot, verify fresh count
+        let id2 = pipes.create_pipe(1, 3, 4, false).unwrap();
+        assert_eq!(pipes.pipe_ends(id2), 2);
+    }
+
+    #[test]
+    fn unshare_copies_shared_table_and_solo_is_noop() {
+        let mut pipes: PipeSpace<4, 8, 4> = PipeSpace::new();
+        let id = pipes.create_pipe(1, 0, 1, false).unwrap();
+        assert_eq!(pipes.pipe_ends(id), 2);
+        // solo task: unshare must be a no-op (no extra retain, fds intact)
+        pipes.unshare(1).unwrap();
+        assert_eq!(pipes.pipe_ends(id), 2);
+        assert!(pipes.lookup(1, 0).is_some());
+        // share with task 2, then unshare task 1: private copy keeps both ends
+        pipes.share(2, 1).unwrap();
+        pipes.unshare(1).unwrap();
+        assert!(pipes.lookup(1, 0).is_some());
+        assert!(pipes.lookup(1, 1).is_some());
+        assert_eq!(pipes.pipe_ends(id), 4);
+        // task 2 still shares the original table; closing its ends frees only its refs
+        pipes.close(2, 0).unwrap();
+        pipes.close(2, 1).unwrap();
+        assert_eq!(pipes.pipe_ends(id), 2);
+        assert!(pipes.lookup(1, 0).is_some());
+        // unknown task: Ok, nothing allocated
+        pipes.unshare(99).unwrap();
+        assert_eq!(pipes.task_fds(99), 0);
+    }
+
+    #[test]
+    fn event_poll_add_rejects_zero_invalid_and_duplicate() {
+        let mut poll: EventPoll<4> = EventPoll::new();
+        // descriptor 0 rejected even with valid events
+        assert_eq!(poll.add(0, EVENT_READ), Err(ProcessError::InvalidEvent));
+        // zero events rejected even with valid descriptor
+        assert_eq!(poll.add(5, 0), Err(ProcessError::InvalidEvent));
+        // unsupported high bit rejected
+        assert_eq!(
+            poll.add(5, EVENT_READ | 0x80),
+            Err(ProcessError::InvalidEvent)
+        );
+        // valid single-bit and combined accepted
+        poll.add(5, EVENT_READ).unwrap();
+        poll.add(6, EVENT_READ | EVENT_WRITE).unwrap();
+        // duplicate active descriptor rejected
+        assert_eq!(poll.add(5, EVENT_WRITE), Err(ProcessError::InvalidEvent));
+        // removed slot can be re-added
+        poll.remove(5).unwrap();
+        poll.add(5, EVENT_WRITE).unwrap();
+    }
+
+    #[test]
+    fn timer_update_one_shot_stops_and_periodic_catches_up_exactly() {
+        let mut timers: TimerTable<4> = TimerTable::new();
+        // one-shot (interval 0): a single expiration, then permanently idle
+        let one = timers.create().unwrap();
+        timers.arm(one, 0, 10, 0).unwrap();
+        timers.update(10);
+        assert_eq!(timers.read(one), Ok(1));
+        timers.update(1_000);
+        assert_eq!(timers.read(one), Err(ProcessError::WouldBlock));
+        // periodic: elapsed 100 with deadline 10 / interval 25 => 1 + 3 = 4
+        let per = timers.create().unwrap();
+        timers.arm(per, 0, 10, 25).unwrap();
+        timers.update(100);
+        assert_eq!(timers.read(per), Ok(4));
+        // no further time passed: nothing new
+        timers.update(100);
+        assert_eq!(timers.read(per), Err(ProcessError::WouldBlock));
+        // before the deadline nothing fires
+        let early = timers.create().unwrap();
+        timers.arm(early, 100, 50, 0).unwrap();
+        timers.update(149);
+        assert_eq!(timers.read(early), Err(ProcessError::WouldBlock));
+        timers.update(150);
+        assert_eq!(timers.read(early), Ok(1));
     }
 }
