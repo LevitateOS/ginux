@@ -537,7 +537,7 @@ test-native-supervision:
 	python3 scripts/test-native-network-snapshot.py $(GINUX) .artifacts/launch/native-fixture
 	python3 scripts/test-native-unix-send-snapshot.py $(GINUX) .artifacts/launch/native-fixture
 
-.PHONY: test-native-result build-public-lifecycle test-public-lifecycle build-overlay-fixture test-overlay-root test-prepare-root-symlinks
+.PHONY: test-native-result build-public-lifecycle test-public-lifecycle build-overlay-fixture test-overlay-root test-inject-tree-overlay test-prepare-root-symlinks
 HOST_TOOLS_DIR := .artifacts/host
 
 test-native-result:
@@ -556,6 +556,11 @@ build-overlay-fixture:
 # Root only: overlay roots, capped work storage, the sweep and prune.
 test-overlay-root:
 	./scripts/test-overlay-root.sh $(GINUX) $(HOST_TOOLS_DIR)/release/ginux-cli $(HOST_TOOLS_DIR)/release/ginux-oci scripts/ginux-host-instance-helper.sh .artifacts/launch/overlay-fixture
+
+# A directory's non-persistent overlay inode number is never compared across lookups. As root it
+# pauses the injector and drops the inode caches; otherwise a memory-capped user scope evicts.
+test-inject-tree-overlay:
+	./scripts/test-inject-tree-overlay.sh $(HOST_TOOLS_DIR)/release/ginux-oci
 
 # Root only: root preparation never follows a link the image put in the root.
 test-prepare-root-symlinks:

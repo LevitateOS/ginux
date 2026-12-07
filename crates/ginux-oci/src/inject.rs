@@ -22,6 +22,12 @@
 //!   from the header before any body byte is read; the names kept for the whole run (for the
 //!   duplicate check and the deferred directory pass) are charged against a fixed memory
 //!   budget;
+//! - every directory this run creates keeps the descriptor it was opened with, so its final
+//!   mode and time are set through that descriptor and no path is reopened afterwards. This
+//!   matters on overlay roots, where an upper directory's `st_ino` is a non-persistent overlay
+//!   number that changes when the inode is evicted from the cache; the directory identity is
+//!   never compared across lookups. The soft descriptor limit is raised to the hard limit for
+//!   the run, and a tree with more directories than the process may hold open is refused;
 //! - after the end-of-archive block the rest of the input is read: it must be zero padding;
 //! - modes keep the permission bits only (setuid, setgid and sticky are cleared) and are set
 //!   with `fchmod`, so the umask has no effect; ownership in the stream is ignored.
@@ -47,7 +53,7 @@ use crate::export::{
 };
 use crate::{exit, ToolError};
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CString, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -66,19 +72,37 @@ const COPY_BUFFER: usize = 64 * 1024;
 /// so the contents of a created directory can always be written. Directories created without
 /// a member of their own (PATH and implicit parents) keep it.
 const PARENT_MODE: u32 = 0o755;
-/// Memory the names kept for the whole run may take: the duplicate-check set, the deferred
-/// directory list and the identities of created directories.
+/// Memory the names and descriptors kept for the whole run may take: the duplicate-check set,
+/// the deferred directory list and the descriptors of created directories.
 const RETAINED_BUDGET: usize = 256 * 1024 * 1024;
 /// Bookkeeping charged per retained entry beside its name bytes.
 const ENTRY_OVERHEAD: usize = 64;
 /// Bytes after the end-of-archive block that are read and checked to be zero padding.
 const TRAILING_LIMIT: u64 = 1 << 30;
 
-/// Device and inode of a directory, as returned by `fstat`.
-type Identity = (libc::dev_t, libc::ino_t);
-
-fn identity(status: &libc::stat) -> Identity {
-    (status.st_dev, status.st_ino)
+/// Raise the soft descriptor limit to the hard limit: a descriptor is kept for every directory
+/// this run creates. A failure leaves the old limit in place; hitting it then fails with a clear
+/// message from `fs_error`.
+fn raise_descriptor_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes both fields of the local struct.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    if limit.rlim_cur < limit.rlim_max {
+        let raised = libc::rlimit {
+            rlim_cur: limit.rlim_max,
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: setrlimit reads both fields of the local struct; raising the soft limit up to
+        // the hard limit needs no privilege.
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_NOFILE, &raised);
+        }
+    }
 }
 
 /// Runs `inject-tree` with the tar stream on descriptor 0 and returns the exit code.
@@ -132,6 +156,8 @@ fn inject_into<R: Read>(
     input: R,
     budget: usize,
 ) -> Result<BTreeSet<Vec<u8>>, ToolError> {
+    // Every created directory keeps its descriptor until the final pass.
+    raise_descriptor_limit();
     // Every lookup needs openat2; a kernel without it is refused before anything is written.
     openat2(root.as_raw_fd(), c".", libc::O_PATH | libc::O_DIRECTORY)
         .map_err(|error| fs_error(error, "/"))?;
@@ -141,7 +167,7 @@ fn inject_into<R: Read>(
         shown.push('/');
         shown.push_str(&escaped(component));
         let parent = opened.as_ref().unwrap_or(root);
-        let (directory, _, _) = descend(parent, component, &shown)?;
+        let (directory, _) = descend(parent, component, &shown)?;
         opened = Some(directory);
     }
     let target = opened.as_ref().unwrap_or(root);
@@ -155,7 +181,7 @@ fn inject_into<R: Read>(
         members: 0,
         seen: BTreeSet::new(),
         directories: Vec::new(),
-        created: HashSet::new(),
+        created: HashMap::new(),
         retained: 0,
         budget,
     };
@@ -235,6 +261,9 @@ fn fs_error(error: io::Error, shown: &str) -> ToolError {
         Some(libc::EXDEV) => invalid(format!("destination crosses a mount point: {shown}")),
         Some(libc::EACCES | libc::EPERM) => invalid(format!("permission denied: {shown}")),
         Some(libc::ENAMETOOLONG) => invalid(format!("name too long for the filesystem: {shown}")),
+        Some(libc::EMFILE | libc::ENFILE) => bound(format!(
+            "cannot keep a descriptor for every created directory at {shown}: the descriptor limit is reached; raise RLIMIT_NOFILE"
+        )),
         // Removed or renamed by someone else after it was created or checked.
         Some(libc::ENOENT | libc::EAGAIN) => ToolError::new(
             exit::CHANGED,
@@ -293,12 +322,8 @@ fn c_name(bytes: &[u8], shown: &str) -> Result<CString, ToolError> {
 }
 
 /// Opens directory `name` below `parent`, creating it (mode 0700, then `PARENT_MODE`) when
-/// missing. Returns the descriptor, its status and whether this call created it.
-fn descend(
-    parent: &OwnedFd,
-    name: &[u8],
-    shown: &str,
-) -> Result<(OwnedFd, libc::stat, bool), ToolError> {
+/// missing. Returns the descriptor and whether this call created it.
+fn descend(parent: &OwnedFd, name: &[u8], shown: &str) -> Result<(OwnedFd, bool), ToolError> {
     let name = c_name(name, shown)?;
     // SAFETY: valid descriptor and NUL-terminated single-component name.
     let created = if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
@@ -325,7 +350,7 @@ fn descend(
     if created {
         set_mode(&directory, PARENT_MODE, shown)?;
     }
-    Ok((directory, status, created))
+    Ok((directory, created))
 }
 
 fn set_mode(fd: &OwnedFd, mode: u32, shown: &str) -> Result<(), ToolError> {
@@ -452,10 +477,10 @@ fn trailing(input: impl Read, limit: u64) -> Result<(), ToolError> {
 }
 
 /// A directory created by this run and named by a member; its final mode and time are
-/// applied after the whole stream.
+/// applied after the whole stream through the descriptor it was created with.
 struct Directory {
-    /// Checked again before the final mode is applied.
-    identity: Identity,
+    /// The descriptor opened when this run created the directory; never reopened by path.
+    fd: OwnedFd,
     /// Name below PATH, components joined with `/`.
     path: Vec<u8>,
     mode: u32,
@@ -474,10 +499,11 @@ struct Injector<'a> {
     /// Normalized member names seen so far (charged against `budget`).
     seen: BTreeSet<Vec<u8>>,
     directories: Vec<Directory>,
-    /// Implicit parent directories this run created (charged against `budget`); a directory
-    /// member naming one later still gets its mode and time.
-    created: HashSet<Identity>,
-    /// Bytes charged so far for retained names and identities.
+    /// Implicit parent directories this run created, by name below PATH, with the descriptor
+    /// each was created with (charged against `budget`); a directory member naming one later
+    /// still gets its mode and time through that descriptor.
+    created: HashMap<Vec<u8>, OwnedFd>,
+    /// Bytes charged so far for retained names and directory descriptors.
     retained: usize,
     budget: usize,
 }
@@ -633,18 +659,17 @@ impl Injector<'_> {
         let directory = parent.as_ref().unwrap_or(target);
         match kind {
             b'5' => {
-                let (_, status, created) = descend(directory, last, &shown)?;
-                let identity = identity(&status);
+                let (opened, created) = descend(directory, last, &shown)?;
                 // Only a directory this run created takes the member's mode and time; it is
                 // at PARENT_MODE until then. An existing directory is left exactly as it is.
-                if created || self.created.contains(&identity) {
-                    self.charge(joined.len())?;
-                    self.directories.push(Directory {
-                        identity,
-                        path: joined,
-                        mode,
-                        mtime,
-                    });
+                if created {
+                    self.schedule(joined, opened, mode, mtime)?;
+                } else if let Some(created) = self.created.remove(&joined) {
+                    // Created earlier as an implicit parent: schedule the descriptor from its
+                    // creation, not the one just opened by path, which may be a new overlay
+                    // inode for the same directory.
+                    drop(opened);
+                    self.schedule(joined, created, mode, mtime)?;
                 }
                 Ok(())
             }
@@ -681,17 +706,44 @@ impl Injector<'_> {
         }
     }
 
+    /// Keeps the descriptor a directory was created with under its name below PATH, so a
+    /// directory member naming it later can apply its mode and time to that exact directory.
+    fn hold(&mut self, path: &[u8], fd: &OwnedFd, shown: &str) -> Result<(), ToolError> {
+        self.charge(path.len() + std::mem::size_of::<OwnedFd>())?;
+        let copy = fd.try_clone().map_err(|error| fs_error(error, shown))?;
+        self.created.insert(path.to_vec(), copy);
+        Ok(())
+    }
+
+    /// Queues a directory this run created for its final mode and time.
+    fn schedule(
+        &mut self,
+        path: Vec<u8>,
+        fd: OwnedFd,
+        mode: u32,
+        mtime: u64,
+    ) -> Result<(), ToolError> {
+        self.charge(path.len() + std::mem::size_of::<OwnedFd>())?;
+        self.directories.push(Directory {
+            fd,
+            path,
+            mode,
+            mtime,
+        });
+        Ok(())
+    }
+
     /// Opens (creating when missing) the parent directories of a member below PATH.
-    /// Created ones are remembered by identity.
+    /// Created ones keep the descriptor they were created with.
     fn parents(&mut self, components: &[Vec<u8>]) -> Result<Option<OwnedFd>, ToolError> {
         let mut opened: Option<OwnedFd> = None;
         for (index, component) in components.iter().enumerate() {
-            let shown = self.shown(&components[..=index].join(&b'/'));
+            let joined = components[..=index].join(&b'/');
+            let shown = self.shown(&joined);
             let parent = opened.as_ref().unwrap_or(self.target);
-            let (directory, status, created) = descend(parent, component, &shown)?;
+            let (directory, created) = descend(parent, component, &shown)?;
             if created {
-                self.charge(std::mem::size_of::<Identity>())?;
-                self.created.insert(identity(&status));
+                self.hold(&joined, &directory, &shown)?;
             }
             opened = Some(directory);
         }
@@ -751,30 +803,17 @@ impl Injector<'_> {
     }
 
     /// Applies the final mode and time of every directory member this run created, deepest
-    /// first, so a restrictive mode never blocks writing below it and child changes do not
-    /// disturb a parent's time.
+    /// first. Each change goes through the descriptor kept since creation, so no path is
+    /// reopened and the directory's non-persistent overlay inode number is never compared
+    /// across lookups.
     fn finish(mut self) -> Result<BTreeSet<Vec<u8>>, ToolError> {
         self.directories.sort_by_cached_key(|directory| {
             std::cmp::Reverse(directory.path.iter().filter(|byte| **byte == b'/').count())
         });
         for directory in &self.directories {
             let shown = self.shown(&directory.path);
-            let name = c_name(&directory.path, &shown)?;
-            let fd = openat2(
-                self.target.as_raw_fd(),
-                &name,
-                libc::O_DIRECTORY | libc::O_RDONLY,
-            )
-            .map_err(|error| fs_error(error, &shown))?;
-            let status = stat_fd(&fd).map_err(|error| fs_error(error, &shown))?;
-            if identity(&status) != directory.identity {
-                return Err(ToolError::new(
-                    exit::CHANGED,
-                    format!("destination changed during injection: {shown}"),
-                ));
-            }
-            set_mode(&fd, directory.mode, &shown)?;
-            set_mtime(&fd, directory.mtime, &shown)?;
+            set_mode(&directory.fd, directory.mode, &shown)?;
+            set_mtime(&directory.fd, directory.mtime, &shown)?;
         }
         Ok(self.seen)
     }
