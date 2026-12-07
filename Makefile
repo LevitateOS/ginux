@@ -537,7 +537,7 @@ test-native-supervision:
 	python3 scripts/test-native-network-snapshot.py $(GINUX) .artifacts/launch/native-fixture
 	python3 scripts/test-native-unix-send-snapshot.py $(GINUX) .artifacts/launch/native-fixture
 
-.PHONY: test-native-result build-public-lifecycle test-public-lifecycle
+.PHONY: test-native-result build-public-lifecycle test-public-lifecycle build-overlay-fixture test-overlay-root test-prepare-root-symlinks
 HOST_TOOLS_DIR := .artifacts/host
 
 test-native-result:
@@ -548,6 +548,18 @@ build-public-lifecycle:
 
 test-public-lifecycle:
 	python3 scripts/test-public-lifecycle.py $(GINUX) $(HOST_TOOLS_DIR)/release/ginux-cli $(HOST_TOOLS_DIR)/release/ginux-oci scripts/ginux-host-instance-helper.sh .artifacts/launch/native-fixture
+
+build-overlay-fixture:
+	mkdir -p .artifacts/launch
+	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/overlay-fixture.c -o .artifacts/launch/overlay-fixture
+
+# Root only: overlay roots, capped work storage, the sweep and prune.
+test-overlay-root:
+	./scripts/test-overlay-root.sh $(GINUX) $(HOST_TOOLS_DIR)/release/ginux-cli $(HOST_TOOLS_DIR)/release/ginux-oci scripts/ginux-host-instance-helper.sh .artifacts/launch/overlay-fixture
+
+# Root only: root preparation never follows a link the image put in the root.
+test-prepare-root-symlinks:
+	./scripts/test-prepare-root-symlinks.sh $(GINUX) $(HOST_TOOLS_DIR)/release/ginux-oci scripts/ginux-host-instance-helper.sh
 
 build-launch-storage-fixture:
 	mkdir -p .artifacts/launch

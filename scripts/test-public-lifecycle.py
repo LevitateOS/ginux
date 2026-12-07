@@ -311,7 +311,10 @@ def main():
 
         reference = f"local/public-lifecycle@sha256:{manifest}"
         recipe = work / "recipe.toml"
+        # A small work space each: the helper reserves every instance's work
+        # image against the free space, and this test holds several at once.
         recipe.write_text(template.replace('init = "/bin/bash"', 'init = "/usr/bin/bash"')
+                          .replace("[storage]\n", "[storage]\nwork_max_bytes = 268435456\n", 1)
                           .replace(template.split("root = ", 1)[1].split("\n", 1)[0], f'"{reference}"')
                           + '\n[contract.filesystem]\nread = ["/"]\nwrite = ["/"]\ncreate = ["/"]\n'
                           '[contract.kernel]\nproc_read = ["/"]\nsys_read = ["/"]\n')
@@ -325,9 +328,17 @@ def main():
         name = "lifecycle"
         code, out, err = ginux("import", name, str(recipe))
         check("import from an imported image (no network)", code == 0, code, out, err)
+        # An overlay root (the helper records its storage) mounts the prepared
+        # base; only the expanded fallback keeps a pristine root, and only
+        # where reflink copies work.
+        overlay = (state / "instances" / name / "storage").is_file()
         base = state / "cache/roots/sha256" / manifest
-        check(f"base root {'kept' if reflink else 'absent'} (reflink={reflink})",
-              base.is_dir() == reflink, base)
+        prepared = state / "cache/prepared/sha256" / manifest
+        if overlay:
+            check("overlay root over the prepared base", prepared.is_dir(), prepared)
+        else:
+            check(f"base root {'kept' if reflink else 'absent'} (reflink={reflink})",
+                  base.is_dir() == reflink, base)
         check("instance lives under the private root",
               (state / "instances" / name / "root/usr/bin/bash").is_file()
               and not Path("/var/lib/ginux/instances", name).exists())
@@ -508,10 +519,17 @@ def main():
         hooked = "lifecycle-hook"
         code, out, err = ginux("import", hooked, str(hook_recipe))
         check("second import of the same image", code == 0, code, out, err)
-        check(f"second import {'reuses' if reflink else 'does not keep'} the base root",
-              base.is_dir() == reflink
-              and os.stat(state / "instances" / hooked / "root/usr/bin/bash").st_ino
-              != os.stat(state / "instances" / name / "root/usr/bin/bash").st_ino, base)
+        first = os.stat(state / "instances" / name / "root/usr/bin/bash")
+        second = os.stat(state / "instances" / hooked / "root/usr/bin/bash")
+        if overlay:
+            # Both overlays share the prepared base; each is its own mount.
+            check("second import mounts its own overlay over the same base",
+                  prepared.is_dir() and (state / "instances" / hooked / "storage").read_text()
+                  == (state / "instances" / name / "storage").read_text()
+                  and first.st_dev != second.st_dev, prepared)
+        else:
+            check(f"second import {'reuses' if reflink else 'does not keep'} the base root",
+                  base.is_dir() == reflink and second.st_ino != first.st_ino, base)
         set_scenario(hooked, "9")
         code, out, err = ginux("start", hooked, "--wait", umask=0o022)
         check("failing stop hook exits 70", code == 70 and out == b""

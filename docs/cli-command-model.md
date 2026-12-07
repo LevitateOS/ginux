@@ -29,7 +29,7 @@ The following inventory records are machine-checked against generated public
 help and the private dispatch tables:
 
 <!-- cli-inventory:public attach create delete edit explain export extract help import import-image inject inspect list lock set start status stop unlock validate -->
-<!-- cli-inventory:helper attach authorize-attach create delete export extract import import-image inject list lock prepare-root resize resolve-network run-runtime set start status stop supervise unlock -->
+<!-- cli-inventory:helper attach authorize-attach create delete export extract import import-image inject list lock prepare-root prune resize resolve-network run-runtime set start status stop supervise unlock -->
 <!-- cli-inventory:runtime config config-merge device-bench devices hook-plan instance instance-diff instance-explain instance-inspect instance-plan instance-validate kernel-views launch lifecycle native native-hook process process-native runtime vfs -->
 
 ## Current public command inventory
@@ -79,7 +79,8 @@ documentation must not treat its verbs as supported syntax.
 | `authorize-attach` | public controller before attach | private privilege transition | retain; fixed arity and numeric identity validation |
 | `attach` | public controller after authorization | private unprivileged transport | retain until its terminal relay is moved into Rust |
 | `resize` | private attach transport | private privileged terminal operation | retain |
-| `prepare-root` | `stage-systemd-instance.sh`, Gate 17 setup | maintainer/test setup | retain private; not installed operator syntax |
+| `prepare-root` | `stage-systemd-instance.sh`, Gate 17 setup | maintainer/test setup | retain private; not installed operator syntax; the root walk itself is `ginux-image prepare-root ROOT [--resolv FILE] [--allocator FILE] [--base]` |
+| `prune` | Recipe's guard before each import | private cache maintenance | retain private; `--keep HEX...` names the digests that stay |
 | `resolve-network` | `test-gate975-network.sh` | component-test helper | retain test-only |
 | `supervise` | helper self-invocation from `start` | private lifecycle protocol | retain |
 | `run-runtime` | helper self-invocation from `supervise`; systemd/hook/benchmark probes | private lifecycle protocol | retain |
@@ -278,7 +279,7 @@ ginux extract NAME --output FILE [--max-bytes N] [--max-members N]
                   [--max-path N] PATH...
 ginux delete NAME
 ginux inject NAME --input FILE --into PATH [--max-bytes N] [--max-members N]
-                  [--max-path N]
+                  [--max-path N] [--seal]
 ginux import-image PATH
 ```
 
@@ -348,6 +349,15 @@ writes one `ginux: inject: ...` diagnostic to standard error on failure.
   long names exits 76.
 - Before the first write the image tool probes `openat2`; a kernel without it
   exits 69 and nothing is changed.
+- `--seal` makes what was injected read-only for the workload. The injection
+  itself still runs as the workload identity; afterwards the image tool, as
+  root, changes `PATH` itself (unless it is `/`), every injected member and every directory between `PATH` and
+  it to owner `0:0`, and its mode to the owner's read and execute bits for
+  owner, group and other (`0755` becomes `0555`, `0644` becomes `0444`). The
+  workload, which runs as uid 65534, can then not write, `chmod`, rename or
+  remove any of it, also not through `/proc/self/fd`. Symbolic links only
+  change owner. Directories that existed before and are not between `PATH` and
+  a member are left as they were.
 - Not atomic: the archive is applied member by member. After any failure
   other than a refusal before the first write (usage, 66, 69, 73), the
   instance may hold part of the archive; delete the instance and create it
@@ -359,7 +369,9 @@ writes one `ginux: inject: ...` diagnostic to standard error on failure.
 ginux-helper --protocol 1 [--state-root DIR --run-root DIR] VERB ARG...
   delete NAME
   extract NAME --max-bytes N --max-members N --max-path N PATH...   (tar on stdout)
-  inject NAME --max-bytes N --max-members N --max-path N PATH       (tar on stdin)
+  inject NAME --max-bytes N --max-members N --max-path N PATH [--seal]  (tar on stdin)
+  import NAME FILE [--owner PID START] [--work-overcommit]
+  prune --keep HEX...                                               (root only)
   import-image                                                      (tar on stdin, digest on stdout)
   start NAME [--audit] --wait CALLER_PID CALLER_START [--stream-console [--full-audit]]
   status NAME --format json
@@ -398,7 +410,7 @@ terminal. Instance names must not start with `.`.
 | 70 | internal failure; for `start --wait`, outcome `supervisor-error` | all |
 | 73 | instance running or already running | delete, extract, inject, start |
 | 74 | output I/O error, including an existing `--output` file; for `inject`, an input read or helper write error | extract, import-image, inject |
-| 75 | member changed during export (retryable); for `inject`, changed during injection | extract, inject |
+| 75 | member changed during export (retryable); for `inject`, changed during injection; for `import`, not enough free space for another work image (wait, free space, or set `work_overcommit`) | extract, inject, import |
 | 76 | extract or inject bound exceeded (bytes, members, path length, depth, link length) | extract, inject |
 | 0-255 | `start --wait` only: workload exit status, or 128+signal | start --wait |
 
@@ -431,13 +443,18 @@ The outcome of the last run is one line in exactly this form:
 
 ```text
 {"version":1,"name":"N","state":"running|stopped","contract":"locked|unlocked",
- "pid":123|null,"outcome":<record>|null,"paths":{"config":"...","deployment":"...",
- "console_log":"...","audit_log":"...","root":"..."}}
+ "pid":123|null,"outcome":<record>|null,"work":<work>|null,"paths":{"config":"...",
+ "deployment":"...","console_log":"...","audit_log":"...","root":"..."}}
 ```
 
 on one line. `outcome` is null before the first start, while running, after a
 start that failed its checks, and after a run whose record could not be
-written. The log paths name root-only files (see below); a caller that is not
+written. `work` is the instance's capped work layer, null when it has none
+mounted (an expanded root, or an overlay root after a restart):
+`{"max_bytes":N,"requested_bytes":R,"free_bytes":M,"free_inodes":I}`. `max_bytes`
+is the layer's size and `requested_bytes` the cap the config asked for; the
+first is smaller when the free space of the state filesystem clamped the cap
+at create. `free_bytes` and `free_inodes` are what the layer has left. The log paths name root-only files (see below); a caller that is not
 root receives console output through `start --wait --stream-console`.
 
 ### Console streaming
@@ -485,7 +502,35 @@ marker, so only the first one counts).
 | `/var/lib/ginux/instances/NAME` | Root-owned, mode 0700 whatever the helper's umask (set at create and import, and again at every `start`); holds the recipe, deployment state, root, `console.log` and `audit.log` (both 0600, recreated by every `start`) |
 | `/var/lib/ginux/work/instance.NAME.lock` | Per-instance lock taken by import, create, start, delete, extract and inject |
 | `/var/lib/ginux/instances/.delete:*` | Trash of an interrupted delete; swept after one hour |
-| `/var/lib/ginux/cache/roots/sha256/HEX` | Pristine expansion reused by reflink copy, only on reflink-capable filesystems |
+| `/var/lib/ginux/instances/NAME/root` | The instance root: an overlay mount (lower: the prepared base; upper and work directories on `scratch/`), or on a host without overlay support a private expanded root |
+| `/var/lib/ginux/instances/NAME/work.img` | Sparse ext4 image of `[storage] work_max_bytes` bytes (default 16 GiB), root 0600, loop-mounted `nosuid` on `scratch/` |
+| `/var/lib/ginux/instances/NAME/storage` | `overlay HEX CAP`: the base digest and the work image size; absent for an expanded root |
+| `/var/lib/ginux/instances/NAME/owner` | `PID START`: the process that created the instance (written when `import` gets `--owner`) |
+| `/var/lib/ginux/work/storage.lock` | Held while a work image is reserved and created, so two imports never count the same free space |
+| `/var/lib/ginux/work/root.HEX.lock` | Held while a prepared base is built and while an import mounts it; `prune` skips a base whose lock is taken |
+| `/var/lib/ginux/cache/prepared/sha256/HEX` | Prepared base of the image with manifest digest HEX, the read-only lower layer of its overlay roots |
+| `/var/lib/ginux/cache/roots/sha256/HEX` | Pristine expansion reused by reflink copy, only on reflink-capable filesystems and only for expanded roots |
+
+Invariants of the storage layout:
+
+- A workload writes only to its own upper layer. The prepared base is never
+  writable by a workload and is shared read-only by every instance of the image.
+- A run cannot write more than its work image holds; it gets `ENOSPC` inside
+  its own work space, never on the state filesystem. The sum of all work
+  images fits the state filesystem's free space less 1 GiB unless an import
+  passed `--work-overcommit`; without it `import` exits 75 with the free space
+  and the way forward.
+- Nothing is mounted after a reboot. `start`, `inject` and `extract` refuse an
+  instance whose `storage` record names an overlay that is not mounted (exit
+  65, "delete it and run again"); `delete` removes it.
+- An instance is deleted by the sweep only when it has an `owner` file, that
+  process is gone (PID and start time), its lock can be taken without waiting,
+  and neither its supervisor nor its runtime runs.
+- `prune` removes a cached tree only when no instance's `storage` record names
+  it and its `root.HEX.lock` is free.
+- Without overlay or loop support the helper prints one `storage is not capped
+  on this host: overlay mounts are not available (REASON)` line and expands a
+  full root; such a run is bounded only by the state filesystem.
 
 With `--state-root DIR --run-root RDIR` the same layout lives under `DIR` and
 `RDIR`. Each existing component of either root must be a root-owned directory

@@ -28,10 +28,22 @@
 //!
 //! The injection is not atomic: it stops at the first error, and members written before that
 //! stay in place. A caller must discard the instance when the command fails.
+//!
+//! With `--seal` (root only) the injection runs in a child process that becomes 65534 as
+//! above, and reports the member names it wrote. Afterwards the parent, still root, gives
+//! PATH itself (unless it is `/`), every member and every directory on a member's path below
+//! PATH to uid/gid 0, and takes away every write bit: each object keeps its owner's read and execute
+//! bits, for owner, group and others alike. The workload, uid 65534, can then not write,
+//! `chmod`, unlink or rename anything inside the injected tree, whatever path it uses. Every
+//! object is reached from the PATH descriptor through `openat2(2)` with the same resolution
+//! rules (no symbolic link in any component, no magic links, no mount crossing), regular
+//! files and directories are changed through their own descriptors after an inode check,
+//! symbolic links with `fchownat(AT_SYMLINK_NOFOLLOW)`. The caller guarantees that no
+//! workload runs while it injects, so nothing changes the tree between the two passes.
 
 use crate::export::{
-    drop_privileges, escaped, open_root, openat2, parse_bound, parse_path, stat_fd,
-    unsupported_kernel,
+    drop_privileges, escaped, open_root, openat2, parse_bound, parse_path, same_inode, stat_at,
+    stat_fd, unsupported_kernel,
 };
 use crate::{exit, ToolError};
 use std::cell::Cell;
@@ -43,7 +55,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::rc::Rc;
 
-const USAGE: &str = "usage: ginux-image inject-tree ROOT MAX_BYTES MAX_MEMBERS MAX_PATH PATH";
+const USAGE: &str =
+    "usage: ginux-image inject-tree ROOT MAX_BYTES MAX_MEMBERS MAX_PATH PATH [--seal]";
 /// Components of one member name below PATH.
 const MAX_DEPTH: usize = 256;
 /// Bound of a GNU LongLink body (target plus its NUL), as `export-tree` bounds link targets.
@@ -73,7 +86,10 @@ pub fn run(arguments: &[OsString]) -> u8 {
     match inject_tree(arguments, io::stdin().lock(), true) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("ginux-image: inject-tree: {}", error.message);
+            // An empty message: the sealed injection's child reported the failure itself.
+            if !error.message.is_empty() {
+                eprintln!("ginux-image: inject-tree: {}", error.message);
+            }
             error.code
         }
     }
@@ -99,9 +115,23 @@ fn inject_with_budget<R: Read>(
 ) -> Result<(), ToolError> {
     let request = parse(arguments)?;
     let root = open_root(&request.root)?;
+    if request.seal {
+        return inject_sealed(&request, &root, input, drop_identity, budget);
+    }
     if drop_identity {
         drop_privileges()?;
     }
+    inject_into(&request, &root, input, budget).map(drop)
+}
+
+/// The injection itself, as the identity the process has; returns the normalized names of
+/// every member written.
+fn inject_into<R: Read>(
+    request: &Request,
+    root: &OwnedFd,
+    input: R,
+    budget: usize,
+) -> Result<BTreeSet<Vec<u8>>, ToolError> {
     // Every lookup needs openat2; a kernel without it is refused before anything is written.
     openat2(root.as_raw_fd(), c".", libc::O_PATH | libc::O_DIRECTORY)
         .map_err(|error| fs_error(error, "/"))?;
@@ -110,13 +140,13 @@ fn inject_with_budget<R: Read>(
     for component in &request.path {
         shown.push('/');
         shown.push_str(&escaped(component));
-        let parent = opened.as_ref().unwrap_or(&root);
+        let parent = opened.as_ref().unwrap_or(root);
         let (directory, _, _) = descend(parent, component, &shown)?;
         opened = Some(directory);
     }
-    let target = opened.unwrap_or(root);
+    let target = opened.as_ref().unwrap_or(root);
     let mut injector = Injector {
-        target: &target,
+        target,
         target_shown: shown,
         max_bytes: request.max_bytes,
         max_members: request.max_members,
@@ -140,6 +170,8 @@ struct Request {
     max_path: usize,
     /// PATH as components; empty means the root itself.
     path: Vec<Vec<u8>>,
+    /// `--seal`: give the injected tree to root afterwards.
+    seal: bool,
 }
 
 fn usage(reason: impl std::fmt::Display) -> ToolError {
@@ -152,6 +184,10 @@ fn reword(error: ToolError) -> ToolError {
 }
 
 fn parse(arguments: &[OsString]) -> Result<Request, ToolError> {
+    let (arguments, seal) = match arguments {
+        [rest @ .., last] if last.as_bytes() == b"--seal" => (rest, true),
+        _ => (arguments, false),
+    };
     let [root, max_bytes, max_members, max_path, path] = arguments else {
         return Err(usage("wrong number of arguments"));
     };
@@ -173,6 +209,7 @@ fn parse(arguments: &[OsString]) -> Result<Request, ToolError> {
         max_members,
         max_path,
         path,
+        seal,
     })
 }
 
@@ -716,7 +753,7 @@ impl Injector<'_> {
     /// Applies the final mode and time of every directory member this run created, deepest
     /// first, so a restrictive mode never blocks writing below it and child changes do not
     /// disturb a parent's time.
-    fn finish(mut self) -> Result<(), ToolError> {
+    fn finish(mut self) -> Result<BTreeSet<Vec<u8>>, ToolError> {
         self.directories.sort_by_cached_key(|directory| {
             std::cmp::Reverse(directory.path.iter().filter(|byte| **byte == b'/').count())
         });
@@ -739,8 +776,230 @@ impl Injector<'_> {
             set_mode(&fd, directory.mode, &shown)?;
             set_mtime(&fd, directory.mtime, &shown)?;
         }
-        Ok(())
+        Ok(self.seen)
     }
+}
+
+/// `--seal`: the injection in a child that becomes 65534 and reports the member names it
+/// wrote on a pipe, then the seal pass as root (see the module docs).
+fn inject_sealed<R: Read>(
+    request: &Request,
+    root: &OwnedFd,
+    input: R,
+    drop_identity: bool,
+    budget: usize,
+) -> Result<(), ToolError> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(usage(
+            "--seal gives the injected tree to root, so it runs only as root",
+        ));
+    }
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: pipe2 writes two descriptors into the two-element array.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(ToolError::new(
+            exit::INTERNAL,
+            format!("cannot create a pipe: {}", io::Error::last_os_error()),
+        ));
+    }
+    use std::os::fd::FromRawFd;
+    // SAFETY: both descriptors are fresh and owned by nothing else.
+    let (reader, writer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // SAFETY: the image tool has one thread, so the child may run ordinary code until it
+    // leaves through `_exit`.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(ToolError::new(
+            exit::INTERNAL,
+            format!("cannot fork: {}", io::Error::last_os_error()),
+        ));
+    }
+    if pid == 0 {
+        drop(reader);
+        let result = (|| -> Result<(), ToolError> {
+            if drop_identity {
+                drop_privileges()?;
+            }
+            let seen = inject_into(request, root, input, budget)?;
+            let mut report = File::from(writer);
+            for name in &seen {
+                report
+                    .write_all(name)
+                    .and_then(|()| report.write_all(&[0]))
+                    .map_err(|error| {
+                        ToolError::new(
+                            exit::INTERNAL,
+                            format!("cannot report the injected names: {error}"),
+                        )
+                    })?;
+            }
+            Ok(())
+        })();
+        let code = match result {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("ginux-image: inject-tree: {}", error.message);
+                error.code
+            }
+        };
+        // SAFETY: ends the child without running the parent's exit path.
+        unsafe { libc::_exit(i32::from(code)) }
+    }
+    drop(writer);
+    let mut names = Vec::new();
+    let read = File::from(reader)
+        .take(RETAINED_BUDGET as u64 + 1)
+        .read_to_end(&mut names);
+    let mut status = 0;
+    loop {
+        // SAFETY: waits for the child forked above; `status` is a local.
+        if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(ToolError::new(
+                exit::INTERNAL,
+                format!("cannot wait for the injector: {error}"),
+            ));
+        }
+    }
+    if !libc::WIFEXITED(status) {
+        return Err(ToolError::new(exit::INTERNAL, "the injector was killed"));
+    }
+    match libc::WEXITSTATUS(status) {
+        0 => {}
+        code => {
+            return Err(ToolError::new(
+                u8::try_from(code).unwrap_or(exit::INTERNAL),
+                "",
+            ))
+        }
+    }
+    if read.is_err() || names.len() > RETAINED_BUDGET {
+        return Err(ToolError::new(
+            exit::INTERNAL,
+            "cannot read the names the injector reported",
+        ));
+    }
+    seal(request, root, &names)
+}
+
+/// The mode a sealed object gets: its owner's read and execute bits for everyone, no write
+/// bit and no set-id or sticky bit.
+fn sealed_mode(mode: libc::mode_t) -> libc::mode_t {
+    let owner = (mode >> 6) & 0o5;
+    (owner << 6) | (owner << 3) | owner
+}
+
+/// Gives every reported member and every directory on its path below PATH to 0:0 at its
+/// sealed mode.
+fn seal(request: &Request, root: &OwnedFd, names: &[u8]) -> Result<(), ToolError> {
+    let mut target: Option<OwnedFd> = None;
+    let mut shown = String::new();
+    for (index, component) in request.path.iter().enumerate() {
+        shown.push('/');
+        shown.push_str(&escaped(component));
+        let parent = target.as_ref().unwrap_or(root);
+        let name = c_name(component, &shown)?;
+        // PATH itself is sealed too: a workload that owned it could add a write bit and
+        // then rename or remove the sealed members inside it.
+        if index + 1 == request.path.len() {
+            seal_one(parent, &name, &shown)?;
+        }
+        target = Some(
+            openat2(
+                parent.as_raw_fd(),
+                &name,
+                libc::O_DIRECTORY | libc::O_RDONLY,
+            )
+            .map_err(|error| fs_error(error, &shown))?,
+        );
+    }
+    let target = target.as_ref().unwrap_or(root);
+    let mut objects: BTreeSet<&[u8]> = BTreeSet::new();
+    for name in names
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+    {
+        for (index, byte) in name.iter().enumerate() {
+            if *byte == b'/' {
+                objects.insert(&name[..index]);
+            }
+        }
+        objects.insert(name);
+    }
+    for object in objects {
+        let object_shown = format!("{shown}/{}", escaped(object));
+        let (parent, last) = match object.iter().rposition(|byte| *byte == b'/') {
+            Some(index) => {
+                let parent = c_name(&object[..index], &object_shown)?;
+                let opened = openat2(
+                    target.as_raw_fd(),
+                    &parent,
+                    libc::O_DIRECTORY | libc::O_RDONLY,
+                )
+                .map_err(|error| fs_error(error, &object_shown))?;
+                (Some(opened), &object[index + 1..])
+            }
+            None => (None, object),
+        };
+        let parent = parent.as_ref().unwrap_or(target);
+        seal_one(parent, &c_name(last, &object_shown)?, &object_shown)?;
+    }
+    Ok(())
+}
+
+fn seal_one(parent: &OwnedFd, name: &std::ffi::CStr, shown: &str) -> Result<(), ToolError> {
+    let status = stat_at(parent, name).map_err(|error| fs_error(error, shown))?;
+    let format = status.st_mode & libc::S_IFMT;
+    if format == libc::S_IFLNK {
+        // SAFETY: valid descriptor and single-component name; the link itself is changed.
+        if unsafe {
+            libc::fchownat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                0,
+                0,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(fs_error(io::Error::last_os_error(), shown));
+        }
+        return Ok(());
+    }
+    let flags = if format == libc::S_IFDIR {
+        libc::O_DIRECTORY | libc::O_RDONLY
+    } else if format == libc::S_IFREG {
+        // O_NONBLOCK|O_NOCTTY: a name swapped for a FIFO or terminal neither blocks nor
+        // attaches; the inode check refuses it.
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY
+    } else {
+        // inject-tree writes only files, directories and links; anything else was there.
+        return Err(invalid(format!(
+            "{shown} is {} and cannot be sealed",
+            crate::prepare::kind(status.st_mode)
+        )));
+    };
+    let fd = openat2(parent.as_raw_fd(), name, flags).map_err(|error| fs_error(error, shown))?;
+    let opened = stat_fd(&fd).map_err(|error| fs_error(error, shown))?;
+    if !same_inode(&status, &opened) {
+        return Err(ToolError::new(
+            exit::CHANGED,
+            format!("destination changed during injection: {shown}"),
+        ));
+    }
+    // SAFETY: valid descriptor of the object just opened; owner first, then the exact mode.
+    let failed = unsafe {
+        libc::fchown(fd.as_raw_fd(), 0, 0) != 0
+            || libc::fchmod(fd.as_raw_fd(), sealed_mode(status.st_mode)) != 0
+    };
+    if failed {
+        return Err(fs_error(io::Error::last_os_error(), shown));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -188,6 +188,10 @@ pub struct InjectArgs {
     /// Longest path, in bytes, of the target path or an archive member.
     #[arg(long, value_name = "N", value_parser = extract::parse_bound, default_value_t = extract::DEFAULT_MAX_PATH)]
     pub max_path: u64,
+    /// After unpacking, give every unpacked member, and every directory on its path below
+    /// the target, to root without write permission, so the workload cannot change them.
+    #[arg(long)]
+    pub seal: bool,
 }
 
 #[derive(Debug, Args)]
@@ -750,6 +754,9 @@ fn inject_instance(helper: &Helper, args: &InjectArgs) -> Result<i32, String> {
         .args(["--max-members", &args.max_members.to_string()])
         .args(["--max-path", &args.max_path.to_string()])
         .arg(&args.into);
+    if args.seal {
+        command.arg("--seal");
+    }
     match inject::run(&mut command, &file) {
         (code, Some(message), _) => {
             print_error(&message);

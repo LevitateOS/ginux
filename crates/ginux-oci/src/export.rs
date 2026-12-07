@@ -288,7 +288,7 @@ pub(crate) fn openat2(dir: RawFd, name: &CStr, flags: libc::c_int) -> io::Result
 }
 
 /// `fstatat` without following a final symlink.
-fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
+pub(crate) fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
     let mut status = MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: valid descriptor, NUL-terminated name and a writable stat buffer.
     let result = unsafe {
@@ -421,7 +421,7 @@ pub(crate) fn drop_privileges() -> Result<(), ToolError> {
 }
 
 /// Owns a `DIR` stream so it is closed on every path.
-struct DirStream(*mut libc::DIR);
+pub(crate) struct DirStream(pub(crate) *mut libc::DIR);
 
 impl Drop for DirStream {
     fn drop(&mut self) {

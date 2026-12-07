@@ -67,7 +67,36 @@ a redundant `rootfs.tar`. Instance configuration, deployment state, logs and
 expanded roots live with the named instance. PIDs, FIFOs and control endpoints
 are recreated under `/run/ginux/instances/NAME/`.
 
-Where the state filesystem supports reflink copies, the first `create` or
+An instance imported from an image named by digest gets an overlay root.
+The first import of an image builds one prepared base under
+`/var/lib/ginux/cache/prepared/sha256/HEX/` (expanded, then made ready by
+`ginux-image prepare-root --base`), and every instance of that image mounts
+it read-only as the lower layer. What the run writes goes to an upper layer on
+the instance's own sparse ext4 image, `instances/NAME/work.img`, loop-mounted
+`nosuid`. Its size is `[storage] work_max_bytes` (default 16 GiB; 256 MiB to
+1 TiB), so a run cannot fill the state filesystem: it gets "no space left on
+device" inside its own work space instead. Before it creates a work image the
+helper checks that it fits in the free space less 1 GiB and less the unused
+parts of the other work images; when it does not, `import` refuses with exit
+75, unless the config sets `work_overcommit = true` (Recipe's
+`--work-overcommit`). When less room is left than the cap but at least 256 MiB,
+the work image is made smaller and the helper says so in one line.
+
+Each instance created through Recipe's guard records its owner, the process
+that created it, in `instances/NAME/owner`. Before each verb the helper deletes
+instances whose owner process is gone and whose lock is free, and says so in
+one line. After a reboot nothing is mounted: `start`, `inject` and `extract`
+refuse such an instance with exit 65, and `delete` removes it.
+`prune --keep HEX...` (root, private verb) removes the prepared bases and
+pristine roots of other images when no instance uses them and no import holds
+them.
+
+On a host without overlay or loop-device support (no `overlay` filesystem, no
+`/dev/loop-control`, no `mkfs.ext4`) the helper prints `storage is not capped
+on this host: overlay mounts are not available (REASON)` and expands a full
+private root as below; such a run is limited only by the state filesystem.
+
+In that fallback, where the state filesystem supports reflink copies, the first `create` or
 `import` of an image keeps one pristine expansion under
 `/var/lib/ginux/cache/roots/sha256/HEX/`, keyed by the manifest digest, and
 later instances of the same image are reflink copies of it. The copies share

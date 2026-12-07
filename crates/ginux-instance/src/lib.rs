@@ -162,6 +162,8 @@ const PROCESS_RULE_ITEMS: usize = 16;
 const KERNEL_RULE_ITEMS: usize = 16;
 const HOOK_ITEMS: usize = 12;
 const HOOK_BYTES: usize = 512;
+/// Range of `[storage] work_max_bytes`: 256 MiB to 1 TiB.
+const WORK_MAX_BYTES: core::ops::RangeInclusive<u64> = (256 << 20)..=(1 << 40);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InstanceConfig {
@@ -222,6 +224,14 @@ pub struct InstanceConfig {
     /// Lets the workload create many owned-storage entries from one archive
     /// stream (see `docs/archive-import.md`). Off unless requested.
     pub storage_archive_import: bool,
+    /// Size in bytes of the instance's writable work layer when the host
+    /// helper builds the root as an overlay over a cached base (`0`: the
+    /// helper's default). It bounds what a run can write into its root; it is
+    /// read by the helper, not by the runtime.
+    pub storage_work_max_bytes: u64,
+    /// Lets the host helper create the work layer even when it does not fit
+    /// beside the work layers of the runs already going. Read by the helper.
+    pub storage_work_overcommit: bool,
     pub volumes: TextList<ASSIGNMENT_ITEMS, POLICY_BYTES>,
     pub devices: TextList<ASSIGNMENT_ITEMS, ASSIGNMENT_BYTES>,
     pub network_backend: NetworkBackend,
@@ -393,6 +403,8 @@ struct ConfigBuilder {
     storage_max_objects: u64,
     storage_max_bytes: u64,
     storage_archive_import: bool,
+    storage_work_max_bytes: u64,
+    storage_work_overcommit: bool,
     volumes: TextList<ASSIGNMENT_ITEMS, POLICY_BYTES>,
     devices: TextList<ASSIGNMENT_ITEMS, ASSIGNMENT_BYTES>,
     network_backend: NetworkBackend,
@@ -475,6 +487,8 @@ impl ConfigBuilder {
             storage_max_objects: 32,
             storage_max_bytes: 0,
             storage_archive_import: false,
+            storage_work_max_bytes: 0,
+            storage_work_overcommit: false,
             volumes: TextList::empty(),
             devices: TextList::empty(),
             network_backend: NetworkBackend::Shared,
@@ -592,6 +606,8 @@ impl ConfigBuilder {
             storage_max_objects: self.storage_max_objects,
             storage_max_bytes: self.storage_max_bytes,
             storage_archive_import: self.storage_archive_import,
+            storage_work_max_bytes: self.storage_work_max_bytes,
+            storage_work_overcommit: self.storage_work_overcommit,
             volumes: self.volumes,
             devices: self.devices,
             network_backend: self.network_backend,
@@ -814,6 +830,13 @@ impl InstanceConfig {
                 }
             }
             b"storage.archive_import" => self.storage_archive_import = parse_bool(value)?,
+            b"storage.work_overcommit" => self.storage_work_overcommit = parse_bool(value)?,
+            b"storage.work_max_bytes" => {
+                self.storage_work_max_bytes = parse_u64(value)?;
+                if !WORK_MAX_BYTES.contains(&self.storage_work_max_bytes) {
+                    return Err(ConfigError::InvalidValue);
+                }
+            }
             b"volumes.assignments" => self.volumes = parse_list(value)?,
             b"devices.assignments" => self.devices = parse_list(value)?,
             b"network.backend" => {
@@ -1262,6 +1285,13 @@ impl InstanceConfig {
         }
         if self.storage_archive_import {
             output.raw(b"\narchive_import = true")?;
+        }
+        if self.storage_work_max_bytes != 0 {
+            output.raw(b"\nwork_max_bytes = ")?;
+            output.number(self.storage_work_max_bytes)?;
+        }
+        if self.storage_work_overcommit {
+            output.raw(b"\nwork_overcommit = true")?;
         }
         output.raw(b"\n\n[volumes]\nassignments = ")?;
         output.list(self.volumes.as_slice())?;
@@ -1836,6 +1866,17 @@ fn parse_field(
         (Section::Storage, b"archive_import") => {
             builder.mark(1u128 << 87)?;
             builder.storage_archive_import = parse_bool(value)?;
+        }
+        (Section::Storage, b"work_max_bytes") => {
+            builder.mark(1u128 << 88)?;
+            builder.storage_work_max_bytes = parse_u64(value)?;
+            if !WORK_MAX_BYTES.contains(&builder.storage_work_max_bytes) {
+                return Err(ConfigError::InvalidValue);
+            }
+        }
+        (Section::Storage, b"work_overcommit") => {
+            builder.mark(1u128 << 89)?;
+            builder.storage_work_overcommit = parse_bool(value)?;
         }
         (Section::Volumes, b"assignments") => {
             builder.mark(1 << 22)?;

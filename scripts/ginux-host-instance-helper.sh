@@ -12,6 +12,13 @@ run_root=${GINUX_RUN_ROOT:-/run/ginux}
 runtime=${GINUX_RUNTIME:-/usr/libexec/ginux/ginux-runtime}
 image_tool=${GINUX_IMAGE_TOOL:-/usr/libexec/ginux/ginux-image}
 default_recipe=${GINUX_DEFAULT_RECIPE:-/etc/ginux/examples/rocky10-systemd.toml}
+# Overlay instance storage: the size of an instance's writable work layer
+# when its config names none ([storage] work_max_bytes), the smallest cap a
+# create accepts after clamping, and the free space a create leaves on the
+# state filesystem beside the reserved caps of all runs.
+default_work_max_bytes=17179869184
+minimum_work_bytes=268435456
+work_floor_bytes=1073741824
 
 # Preserve the development fixtures while production installs use only the
 # canonical packaged paths above.
@@ -20,6 +27,14 @@ if test ! -x "$runtime" && test -x /usr/local/libexec/ginux-runtime; then
 fi
 if test ! -x "$image_tool" && test -x /usr/local/libexec/ginux-image/ensure-oci-image.sh; then
     image_tool=/usr/local/libexec/ginux-image
+fi
+# prepare-root always comes from the compiled image tool. When image_tool is
+# a predecessor fixture directory (test-only, see materialize_image), the
+# compiled tool is looked for at its packaged path instead.
+if test -d "$image_tool"; then
+    prepare_tool=/usr/libexec/ginux/ginux-image
+else
+    prepare_tool=$image_tool
 fi
 if test ! -r "$default_recipe" && test -r /etc/ginux/examples/rocky-systemd.toml; then
     default_recipe=/etc/ginux/examples/rocky-systemd.toml
@@ -251,10 +266,11 @@ materialize_image() {
     rm -f "$materialize_result"
 }
 
-# materialize_root REFERENCE DESTINATION: where the filesystem supports
-# reflinks, keep one pristine expansion per image digest under cache/roots
-# and give each instance a reflink copy of it; elsewhere expand the image
-# into DESTINATION as before and persist nothing.
+# materialize_root REFERENCE DESTINATION: the full expansion, used only when
+# this host cannot mount an overlay root (overlay_root). Where the filesystem
+# supports reflinks, keep one pristine expansion per image digest under
+# cache/roots and give each instance a reflink copy of it; elsewhere expand
+# the image into DESTINATION and persist nothing.
 materialize_root() {
     root_reference=$1
     root_destination=$2
@@ -632,7 +648,41 @@ materialize_runtime_config() {
     resolve_network_config "$materialize_output"
 }
 
+# The compiled image tool, which inject and extract need.
+require_image_tool() {
+    if test ! -x "$image_tool" || test -d "$image_tool"; then
+        printf '%s requires the compiled Ginux image tool, and %s is not it. Install the ginux package (it ships /usr/libexec/ginux/ginux-image), or set GINUX_IMAGE_TOOL to a compiled ginux-image.\n' \
+            "$1" "$image_tool" >&2
+        exit 69
+    fi
+}
+
+# prepare_tool_ready: the compiled tool that prepare-root needs is there.
+prepare_tool_ready() {
+    test -x "$prepare_tool" && test ! -d "$prepare_tool"
+}
+
+# prepare_root ROOT: make a plain expanded tree an instance root. The image
+# tool resolves every path below ROOT by descriptor and never follows a link
+# the image carries (ginux-oci src/prepare.rs): first the shared preparation,
+# then the per-instance files. Without the compiled tool (upstream's test
+# hosts install none), the root is prepared by upstream's own shell walk,
+# with a notice: no weaker than upstream, but without the symlink-safe checks.
 prepare_root() {
+    if prepare_tool_ready; then
+        "$prepare_tool" prepare-root "$1" --base
+        prepare_instance_files "$1"
+        return
+    fi
+    printf 'the compiled ginux-image was not found at %s, so the root was prepared by the older shell walk without the symlink-safe checks; installing ginux-image (make install, or the Recipe package) restores them\n' \
+        "$prepare_tool" >&2
+    prepare_fixture_root "$1"
+}
+
+# prepare_fixture_root ROOT: upstream's shell preparation, unchanged. It
+# follows links the image carries; prepare_root runs it only when the
+# compiled tool is missing.
+prepare_fixture_root() {
     root=$1
     mkdir -p \
         "$root/etc" \
@@ -675,6 +725,373 @@ prepare_root() {
     fi
 }
 
+# prepare_instance_files ROOT: only the per-instance files (etc/resolv.conf
+# and the allocator library). On an overlay root they land in the
+# instance's own upper layer.
+prepare_instance_files() {
+    set -- "$1"
+    if test -e /etc/resolv.conf; then
+        set -- "$@" --resolv /etc/resolv.conf
+    fi
+    allocator_library=${GINUX_ALLOCATOR_LIBRARY:-/usr/lib64/ginux/libginux_allocator.so}
+    if test -r "$allocator_library"; then
+        set -- "$@" --allocator "$allocator_library"
+    fi
+    "$prepare_tool" prepare-root "$@"
+}
+
+# config_value FILE KEY: the bare value (a number or true/false) of KEY, a
+# key name that is unique in the rendered schema, or nothing.
+config_value() {
+    sed -n "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*\([0-9A-Za-z]*\).*/\1/p" "$1" | sed -n '1p'
+}
+
+# state_filesystem_free: bytes of the state root's filesystem available to
+# ordinary writers (its root reserve is not counted).
+state_filesystem_free() {
+    stat -f -c '%a %S' -- "$state_root" | awk '{ printf "%.0f\n", $1 * $2 }'
+}
+
+# allocated_bytes FILE: bytes a sparse file holds on disk.
+allocated_bytes() {
+    stat -c '%b %B' -- "$1" 2>/dev/null | awk '{ printf "%.0f\n", $1 * $2 }'
+}
+
+gib() {
+    awk -v bytes="$1" 'BEGIN { if (bytes < 0) bytes = 0; printf "%.1f GiB", bytes / 1073741824 }'
+}
+
+# The mounted work images of every instance, created or being created. An
+# image whose layer is not mounted (left behind by a restart) holds only the
+# blocks it already uses, which the free space already shows, so it reserves
+# nothing.
+work_images() {
+    for work_image in "$state_root"/instances/*/work.img \
+        "$state_root"/instances/.create:*/instance/work.img; do
+        test -f "$work_image" || continue
+        mountpoint -q -- "${work_image%/work.img}/scratch" 2>/dev/null || continue
+        printf '%s\n' "$work_image"
+    done
+    return 0
+}
+
+# reserve_work CAP OVERCOMMIT: hold the state lock on descriptor 4 and set
+# work_cap to the cap this create may use: CAP when it fits in the free
+# space of the state filesystem minus the floor and the unused part of every
+# other instance's cap, else what is left (at least the minimum), else
+# refuse. OVERCOMMIT=true skips the check for this one run. The caller
+# creates its work image before it releases descriptor 4.
+reserve_work() {
+    reserve_cap=$1
+    reserve_overcommit=$2
+    exec 4>>"$state_root/work/storage.lock"
+    flock -x 4
+    work_cap=$reserve_cap
+    test "$reserve_overcommit" = false || return 0
+    reserve_unused=0
+    reserve_runs=0
+    for reserve_image in $(work_images); do
+        reserve_size=$(stat -c %s -- "$reserve_image" 2>/dev/null || printf 0)
+        reserve_used=$(allocated_bytes "$reserve_image")
+        reserve_left=$((reserve_size - ${reserve_used:-0}))
+        test "$reserve_left" -gt 0 || reserve_left=0
+        reserve_unused=$((reserve_unused + reserve_left))
+        reserve_runs=$((reserve_runs + 1))
+    done
+    reserve_free=$(state_filesystem_free)
+    reserve_room=$((reserve_free - work_floor_bytes - reserve_unused))
+    if test "$reserve_room" -ge "$reserve_cap"; then
+        return 0
+    fi
+    if test "$reserve_room" -ge "$minimum_work_bytes"; then
+        printf 'the run'"'"'s work space is %s instead of %s: that is the free space left on %s\n' \
+            "$(gib "$reserve_room")" "$(gib "$reserve_cap")" "$(state_mount)" >&2
+        work_cap=$reserve_room
+        return 0
+    fi
+    case $reserve_runs in
+        0) reserve_after= ;;
+        1) reserve_after=' after the 1 run already going' ;;
+        *) reserve_after=" after the $reserve_runs runs already going" ;;
+    esac
+    printf 'there is not enough free space on %s for another run (%s left%s). Wait for them to finish, free some space, or run again with --work-overcommit.\n' \
+        "$(state_mount)" "$(gib "$reserve_room")" "$reserve_after" >&2
+    exec 4>&-
+    exit 75
+}
+
+state_mount() {
+    findmnt -n -o TARGET -T "$state_root" 2>/dev/null || printf '%s' "$state_root"
+}
+
+# prepared_base REFERENCE HEX: build or reuse cache/prepared/sha256/HEX, the
+# expanded image after prepare-root --base, under the per-digest lock on
+# descriptor 5, which stays held for the caller (it records its use of the
+# base before it lets go). The rename is the completeness marker.
+prepared_base() {
+    base_reference=$1
+    base_hex=$2
+    base_parent=$state_root/cache/prepared
+    install -d -m 700 "$state_root/cache" "$base_parent" "$base_parent/sha256"
+    base_tree=$base_parent/sha256/$base_hex
+    exec 5>>"$state_root/work/root.$base_hex.lock"
+    flock -x 5
+    test ! -d "$base_tree" || return 0
+    root_partial=$(mktemp -d "$base_parent/.partial:XXXXXX")
+    mkdir "$root_partial/root"
+    set +e
+    (
+        set -e
+        materialize_image "$base_reference" "$root_partial/root"
+        "$prepare_tool" prepare-root "$root_partial/root" --base
+    )
+    base_status=$?
+    set -e
+    if test "$base_status" -ne 0; then
+        rm -rf --one-file-system -- "$root_partial"
+        root_partial=
+        exec 5>&-
+        exit "$base_status"
+    fi
+    mv -T -- "$root_partial/root" "$base_tree"
+    rm -rf --one-file-system -- "$root_partial"
+    root_partial=
+}
+
+# overlay_root REFERENCE INSTANCE CONFIG OVERCOMMIT: build INSTANCE/root as
+# an overlay over the prepared base with its upper layer on INSTANCE/work.img,
+# a sparse ext4 image of the run's work cap mounted on INSTANCE/scratch. On
+# success INSTANCE/storage records "overlay HEX CAP REQUESTED" (CAP is below
+# REQUESTED when the free space clamped it). Returns 1 with
+# overlay_reason set when this host cannot mount it; the caller then expands
+# the image as before.
+overlay_root() {
+    overlay_reference=$1
+    overlay_instance=$2
+    overlay_config=$3
+    overlay_overcommit=$4
+    case $overlay_reference in
+        *@sha256:*) overlay_hex=${overlay_reference##*@sha256:} ;;
+        *) overlay_reason='the image is not named by digest'; return 1 ;;
+    esac
+    case $overlay_hex in
+        *[!0-9a-f]*) overlay_reason='the image is not named by digest'; return 1 ;;
+    esac
+    test "${#overlay_hex}" -eq 64 || { overlay_reason='the image is not named by digest'; return 1; }
+    # A predecessor fixture directory (test-only) keeps the predecessor's
+    # plain expanded root, which its tests check.
+    test ! -d "$image_tool" || {
+        overlay_reason="GINUX_IMAGE_TOOL is a test fixture directory ($image_tool), not the compiled image tool"
+        return 1
+    }
+    for overlay_tool in mkfs.ext4 mount umount losetup truncate mountpoint findmnt; do
+        command -v "$overlay_tool" >/dev/null 2>&1 || {
+            overlay_reason="$overlay_tool is not installed"
+            return 1
+        }
+    done
+    test -e /dev/loop-control || {
+        overlay_reason='this host has no loop devices (/dev/loop-control is missing)'
+        return 1
+    }
+    if ! grep -qw overlay /proc/filesystems 2>/dev/null; then
+        modprobe -q overlay 2>/dev/null || true
+        grep -qw overlay /proc/filesystems 2>/dev/null || {
+            overlay_reason='the kernel has no overlay filesystem'
+            return 1
+        }
+    fi
+    overlay_cap=$(config_value "$overlay_config" work_max_bytes)
+    test -n "$overlay_cap" || overlay_cap=$default_work_max_bytes
+    prepared_base "$overlay_reference" "$overlay_hex"
+    reserve_work "$overlay_cap" "$overlay_overcommit"
+    overlay_image=$overlay_instance/work.img
+    overlay_scratch=$overlay_instance/scratch
+    (umask 077 && truncate -s "$work_cap" -- "$overlay_image")
+    if ! overlay_error=$(mkfs.ext4 -q -E lazy_itable_init=1,lazy_journal_init=1 -m 0 \
+        "$overlay_image" 2>&1); then
+        exec 4>&-
+        exec 5>&-
+        rm -f -- "$overlay_image"
+        overlay_reason="mkfs.ext4 failed: $(printf '%s' "$overlay_error" | tr '\n' ' ')"
+        return 1
+    fi
+    mkdir -m 700 "$overlay_scratch"
+    if ! overlay_error=$(mount -o loop,nosuid -- "$overlay_image" "$overlay_scratch" 2>&1); then
+        exec 4>&-
+        exec 5>&-
+        rm -f -- "$overlay_image"
+        rmdir -- "$overlay_scratch"
+        overlay_reason="loop mount failed: $(printf '%s' "$overlay_error" | tr '\n' ' ')"
+        return 1
+    fi
+    # The image exists at its full size now; other creates count it.
+    exec 4>&-
+    mkdir -m 755 "$overlay_scratch/upper" "$overlay_scratch/work"
+    chown 65534:65534 "$overlay_scratch/upper"
+    printf 'overlay %s %s %s\n' "$overlay_hex" "$work_cap" "$overlay_cap" >"$overlay_instance/storage"
+    chmod 600 "$overlay_instance/storage"
+    # The base is in use from here on: prune leaves it alone.
+    exec 5>&-
+    if ! overlay_error=$(mount -t overlay overlay -o \
+        "lowerdir=$base_tree,upperdir=$overlay_scratch/upper,workdir=$overlay_scratch/work,redirect_dir=off,metacopy=off,index=off,xino=off,nosuid" \
+        "$overlay_instance/root" 2>&1); then
+        release_storage "$overlay_instance"
+        rm -f -- "$overlay_instance/storage" "$overlay_image"
+        rm -rf --one-file-system -- "$overlay_scratch"
+        overlay_reason="overlay mount failed: $(printf '%s' "$overlay_error" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+# release_storage INSTANCE_DIRECTORY: unmount the overlay root and the work
+# layer and detach the loop device. An unmount that fails is retried lazily,
+# so the directory can still be removed.
+release_storage() {
+    release_directory=$1
+    for release_mount in "$release_directory/root" "$release_directory/scratch"; do
+        if mountpoint -q -- "$release_mount" 2>/dev/null; then
+            umount -- "$release_mount" 2>/dev/null || umount -l -- "$release_mount" 2>/dev/null || true
+        fi
+    done
+    if test -f "$release_directory/work.img"; then
+        for release_loop in $(losetup -n -O NAME -j "$release_directory/work.img" 2>/dev/null); do
+            losetup -d "$release_loop" 2>/dev/null || true
+        done
+    fi
+    return 0
+}
+
+# require_storage NAME DIRECTORY: an overlay instance's root must be mounted.
+require_storage() {
+    if test -f "$2/storage" && ! mountpoint -q -- "$2/root" 2>/dev/null; then
+        printf '%s: the instance'"'"'s storage is not mounted (the computer restarted); delete it and run again\n' "$1" >&2
+        exit 65
+    fi
+}
+
+# owner_alive FILE: the process recorded in an instance's owner file (pid
+# and start time, field 22 of /proc/PID/stat) still exists.
+owner_alive() {
+    owner_pid=
+    owner_start=
+    owner_extra=
+    IFS=' ' read -r owner_pid owner_start owner_extra <"$1" 2>/dev/null || return 1
+    case $owner_pid:$owner_start in
+        *[!0-9:]*|:*|*:) return 1 ;;
+    esac
+    owner_state=$(stat_after_comm "$owner_pid" 1 || true)
+    test -n "$owner_state" && test "$owner_state" != Z || return 1
+    test "$(stat_after_comm "$owner_pid" 20 || true)" = "$owner_start"
+}
+
+# remove_instance NAME DIRECTORY: release the storage and remove the
+# instance directory through a root-only trash directory. The caller holds
+# the instance lock.
+remove_instance() {
+    release_storage "$2"
+    # One rename inside the instances directory removes the instance
+    # atomically; list ignores dot names, and the trash is root-only.
+    remove_trash=$(mktemp -d "$state_root/instances/.delete:XXXXXX")
+    # Same-filesystem rename onto the fresh, empty trash directory.
+    mv -T -- "$2" "$remove_trash/instance"
+    rm -rf -- "$(runtime_dir "$1")"
+}
+
+# sweep_instances: delete instances whose owner process is gone. An instance
+# is left alone while its lock is held (a verb runs on it), while its owner
+# lives, while it runs, and when it has no owner file (its creator deletes
+# it). Run first by every verb that changes state.
+sweep_instances() {
+    for sweep_directory in "$state_root"/instances/*; do
+        test -f "$sweep_directory/owner" || continue
+        sweep_name=${sweep_directory##*/}
+        owner_alive "$sweep_directory/owner" && continue
+        sweep_lock=$state_root/work/instance.$sweep_name.lock
+        exec 7>>"$sweep_lock"
+        if flock -n 7; then
+            sweep_path_identity=$(stat -L -c %d:%i -- "$sweep_lock" 2>/dev/null || true)
+            sweep_fd_identity=$(stat -L -c %d:%i "/proc/$$/fd/7" 2>/dev/null || true)
+            if test -n "$sweep_path_identity" &&
+                test "$sweep_path_identity" = "$sweep_fd_identity" &&
+                test -d "$sweep_directory" &&
+                ! owner_alive "$sweep_directory/owner" &&
+                ! supervisor_identity "$sweep_name" >/dev/null &&
+                ! runtime_identity "$sweep_name" >/dev/null; then
+                remove_instance "$sweep_name" "$sweep_directory"
+                rm -f -- "$sweep_lock"
+                rm -rf --one-file-system -- "$remove_trash" 2>/dev/null || true
+                printf 'Deleted the instance %s: its owner process is gone.\n' "$sweep_name" >&2
+            fi
+        fi
+        exec 7>&-
+    done
+    # The staging of an import whose helper was killed: its overlay and work
+    # image stay mounted and its work image still counts against the free
+    # space until it is released. A staging without its importer file is
+    # left for an hour, the time an import may take to write it.
+    for sweep_staging in "$state_root"/instances/.create:*; do
+        test -d "$sweep_staging" || continue
+        if test -f "$sweep_staging/importer"; then
+            owner_alive "$sweep_staging/importer" && continue
+        elif test -n "$(find "$sweep_staging" -maxdepth 0 -mmin -60 2>/dev/null)"; then
+            continue
+        fi
+        release_storage "$sweep_staging/instance"
+        rm -rf --one-file-system -- "$sweep_staging" 2>/dev/null || true
+    done
+    find "$state_root/instances" -mindepth 1 -maxdepth 1 -name '.delete:*' -mmin +60 \
+        -exec rm -rf --one-file-system -- {} + 2>/dev/null || true
+    return 0
+}
+
+# prune --keep HEX...: remove every cached image tree (cache/prepared and
+# cache/roots) whose digest is not kept and that no instance names as its
+# lower layer. A tree whose digest lock is held is being built or mounted
+# and is left alone.
+prune_cache() {
+    test "${1-}" = --keep || usage
+    shift
+    for prune_hex in "$@"; do
+        case $prune_hex in
+            *[!0-9a-f]*|'') usage ;;
+        esac
+        test "${#prune_hex}" -eq 64 || usage
+    done
+    for prune_tree in "$state_root"/cache/prepared/sha256/* "$state_root"/cache/roots/sha256/*; do
+        test -d "$prune_tree" || continue
+        prune_candidate=${prune_tree##*/}
+        prune_kept=false
+        for prune_hex in "$@"; do
+            test "$prune_hex" != "$prune_candidate" || prune_kept=true
+        done
+        test "$prune_kept" = false || continue
+        exec 5>>"$state_root/work/root.$prune_candidate.lock"
+        if flock -n 5; then
+            prune_used=false
+            for prune_marker in "$state_root"/instances/*/storage \
+                "$state_root"/instances/.create:*/instance/storage; do
+                test -f "$prune_marker" || continue
+                prune_marker_hex=
+                read -r _ prune_marker_hex _ <"$prune_marker" || true
+                test "$prune_marker_hex" != "$prune_candidate" || prune_used=true
+            done
+            if test "$prune_used" = false; then
+                prune_trash=$(mktemp -d "${prune_tree%/sha256/*}/.prune:XXXXXX")
+                mv -T -- "$prune_tree" "$prune_trash/tree"
+                rm -rf --one-file-system -- "$prune_trash"
+                printf 'Removed the cached image tree %s.\n' "$prune_tree"
+            fi
+        fi
+        exec 5>&-
+    done
+    for prune_parent in "$state_root/cache/prepared" "$state_root/cache/roots"; do
+        test -d "$prune_parent" || continue
+        find "$prune_parent" -mindepth 1 -maxdepth 1 \( -name '.partial:*' -o -name '.prune:*' \) \
+            -mmin +60 -exec rm -rf --one-file-system -- {} + 2>/dev/null || true
+    done
+}
+
 reject_duplicate_instance() {
     printf '%s: already exists\n' "$1" >&2
     exit 73
@@ -690,8 +1107,27 @@ import_instance() {
     create_network_seen=false
     create_forwards=
     create_forward_mode=
+    create_owner=
+    create_overcommit=false
     while test "$#" -gt 0; do
         case $1 in
+            --owner)
+                # The process the instance belongs to: its pid and start time
+                # (field 22 of /proc/PID/stat). The sweep deletes the instance
+                # once that process is gone.
+                test "$#" -ge 3 || usage
+                test -z "$create_owner" || usage
+                case $2:$3 in
+                    *[!0-9:]*|:*|*:) usage ;;
+                esac
+                create_owner="$2 $3"
+                shift 3
+                ;;
+            --work-overcommit)
+                test "$create_overcommit" = false || usage
+                create_overcommit=true
+                shift
+                ;;
             --set)
                 test "$#" -ge 2 || usage
                 case $2 in *=*) ;; *) usage ;; esac
@@ -730,7 +1166,8 @@ $2"
     test -r "$config" || { printf 'configuration is not readable: %s\n' "$config" >&2; exit 66; }
     test -x "$runtime" || { printf '%s\n' 'Ginux runtime is not installed' >&2; exit 69; }
     test -x "$image_tool" || test -x "$image_tool/ensure-oci-image.sh" || {
-        printf '%s\n' 'Ginux image acquisition support is not installed' >&2
+        printf 'Ginux image acquisition support is not installed: %s is missing. Install the ginux package (it ships /usr/libexec/ginux/ginux-image), or set GINUX_IMAGE_TOOL to a compiled ginux-image.\n' \
+            "$image_tool" >&2
         exit 69
     }
     lock_instance "$name"
@@ -807,10 +1244,14 @@ $2"
     fi
     printf '  Preparing instance filesystem\n'
     staging_parent=$(mktemp -d "$state_root/instances/.create:XXXXXX")
+    # This helper's pid and start time: the sweep of another helper releases
+    # the staging only once this process is gone.
+    printf '%s %s\n' "$$" "$(stat_after_comm "$$" 20)" >"$staging_parent/importer"
     staging=$staging_parent/instance
     cleanup_staging() {
-        rm -rf "$staging_parent"
-        test -z "${root_partial-}" || rm -rf -- "$root_partial"
+        release_storage "$staging"
+        rm -rf --one-file-system "$staging_parent"
+        test -z "${root_partial-}" || rm -rf --one-file-system -- "$root_partial"
         rm -f "$effective"
     }
     trap cleanup_staging 0 HUP INT TERM
@@ -824,10 +1265,22 @@ $2"
     materialize_runtime_config \
         "$staging/config.toml" "$staging/deployment.state" "$staging/runtime.toml"
     chmod 600 "$staging/runtime.toml"
-    materialize_root "$configured_root" "$staging/root"
+    if test -n "$create_owner"; then
+        printf '%s\n' "$create_owner" >"$staging/owner"
+        chmod 600 "$staging/owner"
+    fi
+    test "$(config_value "$staging/config.toml" work_overcommit)" != true ||
+        create_overcommit=true
     # The configured init is checked by start, not here: inject may provide
     # it after the instance exists.
-    prepare_root "$staging/root"
+    if overlay_root "$configured_root" "$staging" "$staging/config.toml" "$create_overcommit"; then
+        prepare_instance_files "$staging/root"
+    else
+        printf 'storage is not capped on this host: overlay mounts are not available (%s)\n' \
+            "$overlay_reason" >&2
+        materialize_root "$configured_root" "$staging/root"
+        prepare_root "$staging/root"
+    fi
     chmod 0700 "$staging"
     mv -T --no-copy --update=none "$staging" "$directory"
     # A skipped rename succeeds and leaves the source in place.
@@ -1014,9 +1467,41 @@ status_instance() {
     if test "$state" = running; then
         printf 'pid: %s\n' "$(supervisor_identity "$name")"
     fi
+    status_work=$(work_record "$directory")
+    if test "$status_work" != null; then
+        printf 'work: %s\n' "$status_work"
+    elif test -f "$directory/storage"; then
+        printf 'work: not mounted (the computer restarted); delete the instance\n'
+    fi
     printf 'config: %s\ndeployment: %s\nconsole-log: %s\naudit-log: %s\n' \
         "$directory/config.toml" "$directory/deployment.state" \
         "$directory/console.log" "$directory/audit.log"
+}
+
+# work_record DIRECTORY: the work layer of an overlay instance as JSON,
+# {"max_bytes":N,"requested_bytes":R,"free_bytes":M,"free_inodes":I}, or
+# null when it has none mounted. max_bytes is below requested_bytes when the
+# free space of the state filesystem clamped the cap at create.
+work_record() {
+    if test -f "$1/storage" && mountpoint -q -- "$1/scratch" 2>/dev/null; then
+        work_max=
+        work_requested=
+        read -r _ _ work_max work_requested _ <"$1/storage" || true
+        test -n "$work_requested" || work_requested=$work_max
+        work_space=$(stat -f -c '%a %S %d' -- "$1/scratch" 2>/dev/null |
+            awk '{ printf "%.0f %.0f\n", $1 * $2, $3 }')
+        work_free=${work_space%% *}
+        work_inodes=${work_space#* }
+        case $work_max:$work_requested:$work_free:$work_inodes in
+            *[!0-9:]*|:*|*:|*::*) ;;
+            *)
+                printf '{"max_bytes":%s,"requested_bytes":%s,"free_bytes":%s,"free_inodes":%s}' \
+                    "$work_max" "$work_requested" "$work_free" "$work_inodes"
+                return 0
+                ;;
+        esac
+    fi
+    printf null
 }
 
 status_json() {
@@ -1035,8 +1520,9 @@ status_json() {
         status_outcome=$outcome_line
     fi
     status_directory=$(json_text "$directory")
-    printf '{"version":1,"name":"%s","state":"%s","contract":"%s","pid":%s,"outcome":%s,' \
-        "$name" "$state" "$deployment_contract" "$status_pid" "$status_outcome"
+    status_work=$(work_record "$directory")
+    printf '{"version":1,"name":"%s","state":"%s","contract":"%s","pid":%s,"outcome":%s,"work":%s,' \
+        "$name" "$state" "$deployment_contract" "$status_pid" "$status_outcome" "$status_work"
     printf '"paths":{"config":"%s","deployment":"%s","console_log":"%s","audit_log":"%s","root":"%s"}}\n' \
         "$status_directory/config.toml" "$status_directory/deployment.state" \
         "$status_directory/console.log" "$status_directory/audit.log" \
@@ -1139,6 +1625,7 @@ start_instance() {
         printf '%s: already running\n' "$name" >&2
         exit 73
     fi
+    require_storage "$name" "$directory"
     read_deployment "$directory/deployment.state" || {
         printf '%s: invalid persisted instance deployment state\n' "$name" >&2
         exit 65
@@ -1814,12 +2301,8 @@ delete_instance() {
         printf '%s: stop the instance before deleting it\n' "$name" >&2
         exit 73
     fi
-    # One rename inside the instances directory removes the instance
-    # atomically; list ignores dot names, and the trash is root-only.
-    delete_trash=$(mktemp -d "$state_root/instances/.delete:XXXXXX")
-    # Same-filesystem rename onto the fresh, empty trash directory.
-    mv -T -- "$directory" "$delete_trash/instance"
-    rm -rf -- "$runtime_directory"
+    remove_instance "$name" "$directory"
+    delete_trash=$remove_trash
     drop_instance_lock
     printf 'Instance "%s" deleted.\n' "$name"
     # A trash directory that is gone afterwards was swept by a concurrent
@@ -1866,10 +2349,8 @@ extract_instance() {
         printf '%s: stop the instance before extracting from it\n' "$name" >&2
         exit 73
     fi
-    if test ! -x "$image_tool" || test -d "$image_tool"; then
-        printf '%s\n' 'extract requires the compiled Ginux image tool' >&2
-        exit 69
-    fi
+    require_storage "$name" "$directory"
+    require_image_tool extract
     # The lock stays held here (not in the exporter) for the whole export so
     # start, delete and import wait for it. It has no timeout: a stalled
     # exporter (any process that can signal uid 65534 can stop it) holds the
@@ -1884,6 +2365,12 @@ extract_instance() {
 }
 
 inject_instance() {
+    inject_seal=
+    if test "$#" -eq 9; then
+        test "$9" = --seal || usage
+        inject_seal=--seal
+        set -- "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8"
+    fi
     test "$#" -eq 8 || usage
     name=$1
     test "$2" = --max-bytes && test "$4" = --max-members && test "$6" = --max-path || usage
@@ -1912,10 +2399,8 @@ inject_instance() {
         printf '%s: stop the instance before injecting into it\n' "$name" >&2
         exit 73
     fi
-    if test ! -x "$image_tool" || test -d "$image_tool"; then
-        printf '%s\n' 'inject requires the compiled Ginux image tool' >&2
-        exit 69
-    fi
+    require_storage "$name" "$directory"
+    require_image_tool inject
     # The injector replaces this shell and inherits the lock (descriptor 6 is
     # not close-on-exec), so the lock lives exactly as long as the injector:
     # if this shell is killed first, the injector still holds it and start,
@@ -1927,8 +2412,11 @@ inject_instance() {
     # trap, so there is no cleanup to keep.
     # Injection is not atomic: a failure can leave part of the archive in the
     # instance root, so the caller discards the instance after a failure.
+    # With --seal the tool then gives what it wrote to root without write
+    # permission (ginux-oci src/inject.rs), so the workload cannot change it.
     exec "$image_tool" inject-tree "$directory/root" \
-        "$inject_max_bytes" "$inject_max_members" "$inject_max_path" "$inject_path"
+        "$inject_max_bytes" "$inject_max_members" "$inject_max_path" "$inject_path" \
+        ${inject_seal:+"$inject_seal"}
 }
 
 import_image() {
@@ -1967,7 +2455,7 @@ if test "$root_options" = true; then
     # Reject an unknown verb before creating anything.
     case $command in
         attach|authorize-attach|create|delete|export|extract|import|import-image|inject|list|lock|\
-        prepare-root|resolve-network|resize|set|start|status|stop|unlock|run-runtime|supervise) ;;
+        prepare-root|prune|resolve-network|resize|set|start|status|stop|unlock|run-runtime|supervise) ;;
         *) usage ;;
     esac
     # attach runs unprivileged: it checks the roots but never creates them.
@@ -1987,6 +2475,12 @@ if test "$root_options" = true; then
     export GINUX_STATE_ROOT="$state_root" GINUX_RUN_ROOT="$run_root"
 fi
 mkdir -p "$state_root/instances"
+# Instances whose owner died are deleted before anything else runs. The
+# unprivileged attach transport and the supervisor's own invocations skip it.
+case $command in
+    attach|authorize-attach|resize|supervise|run-runtime|prepare-root|resolve-network) ;;
+    *) mkdir -p "$state_root/work"; sweep_instances ;;
+esac
 case $command in
     attach) attach_instance "$@" ;;
     authorize-attach) authorize_attach "$@" ;;
@@ -2000,6 +2494,7 @@ case $command in
     list) test "$#" -eq 0 || usage; list_instances ;;
     lock) test "$#" -eq 1 || usage; set_contract_lock "$1" locked ;;
     prepare-root) test "$#" -eq 1 || usage; prepare_root "$1" ;;
+    prune) prune_cache "$@" ;;
     resolve-network) test "$#" -eq 1 || usage; resolve_network_config "$1" ;;
     resize) resize_instance "$@" ;;
     set) set_instance "$@" ;;

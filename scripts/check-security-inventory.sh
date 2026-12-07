@@ -43,6 +43,7 @@ crates/ginux-init/src/supervisor.rs
 crates/ginux-init/src/tracee_io.rs
 crates/ginux-oci/src/export.rs
 crates/ginux-oci/src/inject.rs
+crates/ginux-oci/src/prepare.rs
 crates/process-native-fixture/src/main.rs
 EOF
 
