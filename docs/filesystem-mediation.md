@@ -61,12 +61,13 @@ The accepted compatibility surface includes normal guest-root absolute,
 cwd-relative, and admitted dirfd-relative paths; root-level `..`; scoped
 ordinary symlinks; descriptor lifetime after unlink; writable instance state;
 and the loader/systemd/package workflows covered by the named tests. Path
-bytes are bounded at 4096 bytes per string, each task has one 16 KiB private
-snapshot mapping, the commit barrier has 128 concurrent task slots, and replay
-addresses are bounded to 4096 task lifetimes (64 MiB of reserved virtual-address
-range, with only active or exec-retained slots mapped). Exhaustion fails the
-instance closed. Existing descriptor, audit, virtual-object, and instance
-limits remain enforced.
+bytes are bounded at 4096 bytes per string, each live task has one 16 KiB
+private snapshot mapping, the commit barrier has 128 concurrent task slots, and
+replay addresses come from the task-table slot (64 MiB of reserved
+virtual-address range), so a reused slot reuses its address. A successful exec
+from a still-live shared address space retains its slot's mapping there; the
+next snapshot at that slot replaces it. Existing descriptor, audit,
+virtual-object, and instance limits remain enforced.
 
 ## Issue #290 traceability
 

@@ -1567,6 +1567,24 @@ long native_fixture_main(const word *stack)
         return 0;
     }
     case 'c': {
+        if (scenario[1] == 'h') {
+            /* child-lifetime-loop: 5000 sequential child processes, each
+             * exiting immediately. At most one child is live at a time, so
+             * the 128-slot task table is enough; the per-task pathname replay
+             * address must be reused with the freed task slot instead of
+             * consuming one slot per task lifetime (which fails at 4096 with
+             * "native path snapshot lifetime limit"). */
+            long completed = 0;
+            for (long at = 0; at < 5000; ++at) {
+                long pid = call5(56, 17 /* SIGCHLD */, 0, 0, 0, 0);
+                if (pid == 0) call3(231, 0, 0, 0);
+                int status = 0;
+                if (pid < 0 || call4(61, pid, (word)&status, 0, 0) != pid || status != 0) break;
+                ++completed;
+            }
+            print_result("GINUX_FIXTURE: child-lifetime-loop=", completed);
+            return completed == 5000 ? 0 : 1;
+        }
         /* clone3 CLONE_INTO_CGROUP, as glibc 2.41+ posix_spawn starts every
          * systemd 258+ service: the cgroup is a directory of the virtual tree. */
         struct {

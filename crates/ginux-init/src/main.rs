@@ -66,10 +66,10 @@ use crate::supervisor::{
     descriptor_object_id, exit_process, install_trace_filter, line, managed_host_identity, ptrace,
     read_tracee_word, standard_stream_refusal, stopped, syscall0, syscall1, syscall2, syscall3,
     syscall4, syscall5, syscall6, virtual_sysinfo, wait, write_all, write_i64, write_u64, UserRegs,
-    AT_FDCWD, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, EACCES, EBADF, ECHILD, EINVAL, EMFILE,
-    ENOSYS, EPERM, ESRCH, O_RDONLY, O_RDWR, PR_SET_NO_NEW_PRIVS, PTRACE_CONT, PTRACE_EVENT_EXEC,
-    PTRACE_EVENT_FORK, PTRACE_EVENT_SECCOMP, PTRACE_GETEVENTMSG, PTRACE_GETREGS, PTRACE_KILL,
-    PTRACE_O_EXITKILL, PTRACE_O_TRACEEXEC, PTRACE_O_TRACEFORK, PTRACE_O_TRACESECCOMP,
+    AT_FDCWD, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, EACCES, EBADF, ECHILD, EEXIST, EINVAL,
+    EMFILE, ENOSYS, EPERM, ESRCH, O_RDONLY, O_RDWR, PR_SET_NO_NEW_PRIVS, PTRACE_CONT,
+    PTRACE_EVENT_EXEC, PTRACE_EVENT_FORK, PTRACE_EVENT_SECCOMP, PTRACE_GETEVENTMSG, PTRACE_GETREGS,
+    PTRACE_KILL, PTRACE_O_EXITKILL, PTRACE_O_TRACEEXEC, PTRACE_O_TRACEFORK, PTRACE_O_TRACESECCOMP,
     PTRACE_O_TRACESYSGOOD, PTRACE_PEEKTEXT, PTRACE_POKETEXT, PTRACE_SETOPTIONS, PTRACE_SETREGS,
     PTRACE_SYSCALL, PTRACE_SYSEMU, PTRACE_TRACEME, SIGCHLD, SIGCONT, SIGINT, SIGKILL, SIGSTOP,
     SIGTERM, SIGTSTP, SIG_BLOCK, SYS_CHDIR, SYS_CHROOT, SYS_CLOCK_GETTIME, SYS_CLOSE_HOST,
@@ -3451,9 +3451,11 @@ fn native_tracee_setup_fail(code: usize) -> ! {
 #[derive(Clone, Copy)]
 struct NativeSupervisorTask {
     host_pid: usize,
-    // Unique for this task lifetime. A successful exec from CLONE_VM leaves
-    // its replay mapping in the siblings' old mm, so task-table slots cannot
-    // safely double as reusable mapping identities.
+    // The task-table slot is the replay identity: one live task per slot, so
+    // the private pathname mapping address can be reused when the slot is.
+    // A successful exec from a still-live shared address space retains the
+    // mapping there; the supervisor then replaces that slot's own mapping if
+    // it meets it again (see abandoned_path_slots).
     path_snapshot_slot: usize,
     clone_call: native_clone::Pending,
     network_call: native_network::Pending,
@@ -3464,7 +3466,7 @@ struct NativeSupervisorTask {
     lifetime_pidfd: isize,
     virtual_id: TaskId,
     start_ticks: u64,
-    // A CLONE event shares the caller's address space. Private replay
+    // A CLONE or VFORK event shares the caller's address space. Private replay
     // mappings can disappear with an ordinary forked task, but a shared-VM
     // task cannot leave one behind for a sibling.
     shared_vm: bool,
@@ -6190,7 +6192,13 @@ fn supervise_native(
         mutation_owner: 0,
     };
     let mut next_descriptor_generation = 2u64;
-    let mut next_path_snapshot_slot = 1usize;
+    // Slots whose private pathname mapping a successful exec retained in a
+    // still-live shared address space (a vfork parent or thread-group
+    // sibling). The mapping belongs to this supervisor and the reserved
+    // replay range, so the next snapshot at that slot replaces it instead of
+    // failing on the occupied address. Task slots are reused, so without this
+    // an exec per child would collide with the previous child's mapping.
+    let mut abandoned_path_slots = 0u128;
     let mut deferred_stops = [0i32; 128];
     let mut filesystem_barrier = ginux_fs_policy::namespace_commit::Barrier::new();
     tasks[0] = Some(NativeSupervisorTask {
@@ -6593,14 +6601,9 @@ fn supervise_native(
                 descriptor_tables[table].mutation_owner = 0;
                 table
             };
-            if next_path_snapshot_slot >= native_path::MAX_SLOTS {
-                native_fail(instance, pid, b"native path snapshot lifetime limit");
-            }
-            let child_path_snapshot_slot = next_path_snapshot_slot;
-            next_path_snapshot_slot += 1;
             tasks[child_slot] = Some(NativeSupervisorTask {
                 host_pid: child_host_pid,
-                path_snapshot_slot: child_path_snapshot_slot,
+                path_snapshot_slot: child_slot,
                 clone_call: if task.clone_call.phase == native_clone::Phase::Call {
                     task.clone_call.child()
                 } else {
@@ -6614,7 +6617,7 @@ fn supervise_native(
                 lifetime_pidfd,
                 virtual_id: child_virtual,
                 start_ticks: child_start_ticks,
-                shared_vm: event == PTRACE_EVENT_CLONE,
+                shared_vm: event == PTRACE_EVENT_CLONE || event == PTRACE_EVENT_VFORK,
                 awaiting_exit: false,
                 override_exit: false,
                 override_result: 0,
@@ -6689,10 +6692,17 @@ fn supervise_native(
             continue;
         }
         if event == PTRACE_EVENT_EXEC {
-            // The successful exec destroyed the old private pathname mapping.
-            // Release the read generation here because Linux reports the exec
-            // event instead of the ordinary syscall-exit cleanup path.
+            // The successful exec replaced this task's private pathname
+            // mapping with its new address space. Release the read generation
+            // here because Linux reports the exec event instead of the
+            // ordinary syscall-exit cleanup path.
             if task.path_call.phase != native_path::Phase::Idle {
+                if task.shared_vm {
+                    // A vfork parent or an unaffected thread-group sibling
+                    // keeps the old address space, including this task's
+                    // unmapped replay mapping.
+                    abandoned_path_slots |= 1u128 << task.path_snapshot_slot;
+                }
                 task.path_call = native_path::Pending::empty();
             }
             if task.filesystem_lease != ginux_fs_policy::namespace_commit::Lease::None {
@@ -7191,6 +7201,20 @@ fn supervise_native(
             continue;
         }
         if seccomp_entry
+            && task.path_call.phase == native_path::Phase::Map
+            && task.path_call.matches_entry(&registers)
+        {
+            // A replace replay runs as a fresh syscall, so it reaches this
+            // entry stop (the first map piggybacks on the caller's). Await its
+            // exit without policy: the range is supervisor-owned.
+            task.awaiting_exit = true;
+            tasks[task_index] = Some(task);
+            if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
+                native_fail(instance, pid, b"native path snapshot replace resume failed");
+            }
+            continue;
+        }
+        if seccomp_entry
             && matches!(
                 task.path_call.phase,
                 native_path::Phase::Call | native_path::Phase::Unmap
@@ -7311,11 +7335,28 @@ fn supervise_native(
             use native_path::Phase;
             match task.path_call.phase {
                 Phase::Map => {
-                    task.path_call
-                        .mapped(host_pid, &path_buffers[task_index], &mut registers)
-                        .unwrap_or_else(|_| {
-                            native_fail(instance, pid, b"native path snapshot write failed")
-                        });
+                    if let Err(error) =
+                        task.path_call
+                            .mapped(host_pid, &path_buffers[task_index], &mut registers)
+                    {
+                        if error != -EEXIST
+                            || abandoned_path_slots & (1u128 << task.path_snapshot_slot) == 0
+                        {
+                            native_fail(instance, pid, b"native path snapshot write failed");
+                        }
+                        // An earlier exec from this address space retained
+                        // the slot's mapping. The replay range is
+                        // supervisor-owned, so replace that mapping with this
+                        // task's own.
+                        task.path_call.map_replace(&mut registers);
+                        tasks[task_index] = Some(task);
+                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                            || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
+                        {
+                            native_fail(instance, pid, b"native path snapshot replace failed");
+                        }
+                        continue;
+                    }
                     task.awaiting_exit = false;
                     tasks[task_index] = Some(task);
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0

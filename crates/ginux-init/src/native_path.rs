@@ -146,6 +146,19 @@ impl Pending {
         );
     }
 
+    /// Reinstall this slot's private mapping over one an earlier exec
+    /// retained in a still-live address space. The replay range is
+    /// supervisor-owned (workload mapping changes there are denied), so the
+    /// only occupant this replaces is another snapshot of this same slot.
+    pub fn map_replace(&self, regs: &mut UserRegs) {
+        set_replay(
+            regs,
+            self.rip,
+            9,
+            [self.address, SNAPSHOT_SIZE as u64, 1, 0x32, u64::MAX, 0],
+        );
+    }
+
     pub fn mapped(&mut self, pid: usize, buffer: &Buffer, regs: &mut UserRegs) -> Result<(), i64> {
         if regs.rax != self.address {
             return Err(regs.rax as i64);
@@ -159,6 +172,11 @@ impl Pending {
     pub fn matches_entry(&self, regs: &UserRegs) -> bool {
         regs.rip == self.rip
             && match self.phase {
+                Phase::Map => {
+                    regs.orig_rax == 9
+                        && regs.rdi == self.address
+                        && regs.rsi == SNAPSHOT_SIZE as u64
+                }
                 Phase::Call => regs.orig_rax == self.syscall && arguments(regs) == self.replay,
                 Phase::Unmap => {
                     regs.orig_rax == 11

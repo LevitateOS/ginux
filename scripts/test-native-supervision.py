@@ -340,6 +340,13 @@ sys_read = ["/"]
         check("posix_spawn children are processes, not threads", code == 0
               and "GINUX_FIXTURE: posix-spawn-loop=PASS\n" in out
               and "process table full" not in out, code, out)
+        # The pathname replay address is per live task, not per task lifetime:
+        # 5000 sequential children reuse the freed task slot instead of
+        # exhausting the 4096-lifetime snapshot range.
+        code, out = run("child-lifetime-loop", configured, timeout=120)
+        check("child lifetimes reuse path snapshot slots", code == 0
+              and "GINUX_FIXTURE: child-lifetime-loop=5000\n" in out
+              and "path snapshot lifetime limit" not in out, code, out)
         # systemd reaps with waitid; each reaped child must free its slot.
         code, out = run("many-reap", configured)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
