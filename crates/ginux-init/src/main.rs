@@ -6366,13 +6366,19 @@ fn supervise_native(
             } else {
                 128 + (status & 0x7f)
             };
+            let virtual_view = processes.view(task.virtual_id).ok();
+            let parent_virtual_pid = virtual_view.map(|view| view.parent).unwrap_or(0);
+            let is_thread = virtual_view.is_some_and(|view| view.tgid != view.id.pid);
             if processes.exit(task.virtual_id, exit_status).is_err() {
                 native_fail(instance, pid, b"native virtual exit failed");
             }
-            let parent_virtual_pid = processes
-                .view(task.virtual_id)
-                .map(|view| view.parent)
-                .unwrap_or(0);
+            // Only process leaders are waitable and freed by the parent's
+            // wait4. A thread-group member (pid != tgid) is joined over a
+            // futex and is never reaped, so drop its managed slot here or it
+            // occupies the table until the instance dies.
+            if is_thread && processes.reap_thread(task.virtual_id).is_err() {
+                native_fail(instance, pid, b"native thread reap failed");
+            }
             pid_map.remove(task.host_pid);
             native_virtual_kernel_clear_owner(&mut virtual_kernel_fds, task.host_pid);
             task.tracing = false;
@@ -6388,7 +6394,13 @@ fn supervise_native(
                 }
                 task.descriptor_barrier = usize::MAX;
             }
-            tasks[task_index] = Some(task);
+            if is_thread {
+                // A dead thread has no wait4 to retire its host-side slot;
+                // the managed entry removed above is already gone.
+                tasks[task_index] = None;
+            } else {
+                tasks[task_index] = Some(task);
+            }
             if !tasks.iter().flatten().any(|candidate| {
                 candidate.tracing && candidate.descriptor_table == task.descriptor_table
             }) {
@@ -6470,12 +6482,61 @@ fn supervise_native(
             {
                 native_fail(instance, pid, b"native child event read failed");
             }
-            let child_virtual = if event == PTRACE_EVENT_CLONE {
+            // Only an entry that carried `CLONE_THREAD` creates a
+            // thread-group member; the rest are ordinary processes. A
+            // replayed clone3 carries its flags in the private snapshot;
+            // every other creation is read once from the parent's registers
+            // at the reporting stop (fork(2) reads 0). The same flags also
+            // decide CLONE_FILES, for fork and vfork events too.
+            let clone_flags = if task.clone_call.phase == native_clone::Phase::Call {
+                task.clone_call.flags()
+            } else {
+                let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
+                if ptrace(PTRACE_GETREGS, host_pid, 0, registers.as_mut_ptr() as usize) < 0 {
+                    native_fail(instance, pid, b"native child creation read failed");
+                }
+                let registers = unsafe { registers.assume_init() };
+                if registers.orig_rax == 56 {
+                    registers.rdi
+                } else {
+                    0
+                }
+            };
+            let is_thread = event == PTRACE_EVENT_CLONE
+                && clone_flags & crate::process_hooks::CLONE_THREAD != 0;
+            let child_result = if is_thread {
                 processes.clone_thread(task.virtual_id)
             } else {
                 processes.fork(task.virtual_id)
-            }
-            .unwrap_or_else(|_| native_fail(instance, pid, b"native virtual child failed"));
+            };
+            let child_virtual = match child_result {
+                Ok(child) => child,
+                Err(ProcessError::InvalidParent) => native_fail(
+                    instance,
+                    pid,
+                    b"native virtual child failed: invalid parent (parent not running)",
+                ),
+                Err(ProcessError::TableFull) => native_fail(
+                    instance,
+                    pid,
+                    b"native virtual child failed: process table full",
+                ),
+                Err(ProcessError::InvalidTask) => native_fail(
+                    instance,
+                    pid,
+                    b"native virtual child failed: parent task missing",
+                ),
+                Err(ProcessError::StaleTask) => native_fail(
+                    instance,
+                    pid,
+                    b"native virtual child failed: parent task stale",
+                ),
+                Err(_) => native_fail(
+                    instance,
+                    pid,
+                    b"native virtual child failed: other process error",
+                ),
+            };
             let child_view = processes.view(child_virtual).unwrap_or_else(|_| {
                 native_fail(instance, pid, b"native virtual child view failed")
             });
@@ -6502,24 +6563,15 @@ fn supervise_native(
             // A non-leader thread is not waitid-reapable and older pidfd
             // ABIs cannot open it: EINVAL, or ENOENT on newer kernels such as
             // 7.0. Preserve that existing thread lane.
-            if event == PTRACE_EVENT_CLONE && matches!(lifetime_pidfd, -22 | -3 | -2) {
+            if is_thread && matches!(lifetime_pidfd, -22 | -3 | -2) {
                 lifetime_pidfd = -1;
             } else if lifetime_pidfd < 0 {
                 native_fail(instance, pid, b"native child lifetime pin failed");
             }
             // Mirror the actual CLONE_FILES choice, including non-thread
-            // processes that share files and threads that do not. A replayed
-            // clone3 takes its flags from the private snapshot.
-            let shares_files = if task.clone_call.phase == native_clone::Phase::Call {
-                task.clone_call.flags() & crate::process_hooks::CLONE_FILES != 0
-            } else {
-                let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
-                if ptrace(PTRACE_GETREGS, host_pid, 0, registers.as_mut_ptr() as usize) < 0 {
-                    native_fail(instance, pid, b"native child creation read failed");
-                }
-                let registers = unsafe { registers.assume_init() };
-                registers.orig_rax == 56 && registers.rdi & crate::process_hooks::CLONE_FILES != 0
-            };
+            // processes that share files and threads that do not. The same
+            // flags decide it for fork and vfork events too.
+            let shares_files = clone_flags & crate::process_hooks::CLONE_FILES != 0;
             let descriptor_table = if shares_files {
                 task.descriptor_table
             } else {

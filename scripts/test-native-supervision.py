@@ -324,6 +324,22 @@ sys_read = ["/"]
             "GINUX_FIXTURE: pidfd-open-ok=1", "GINUX_FIXTURE: pidfd-info=-25",
             "GINUX_FIXTURE: pidfd-info-high=-25", "GINUX_FIXTURE: pidfd-info-invalid=-25",
             "GINUX_FIXTURE: unrelated-ioctl=-9", "GINUX_FIXTURE: wait-ok=1"], code, out)
+        # A thread-group member is joined over a futex, never reaped by wait4.
+        # Each exiting thread must still release its managed and host slots,
+        # or 200 sequential threads exhaust the 128-slot tables and the loop
+        # fails with "native virtual child failed: process table full".
+        code, out = run("thread-exit-loop", configured, timeout=120)
+        check("thread exits release their slots", code == 0
+              and "GINUX_FIXTURE: thread-exit-loop=200\n" in out
+              and "table full" not in out, code, out)
+        # posix_spawn, as Rust's Command uses, creates its child with
+        # clone(CLONE_VM|CLONE_VFORK|SIGCHLD), no CLONE_THREAD, then execs.
+        # Those children are processes, not threads: each must be waitable
+        # and released, so 200 of them cannot exhaust the process table.
+        code, out = run("posix-spawn-loop", configured, timeout=120)
+        check("posix_spawn children are processes, not threads", code == 0
+              and "GINUX_FIXTURE: posix-spawn-loop=PASS\n" in out
+              and "process table full" not in out, code, out)
         # systemd reaps with waitid; each reaped child must free its slot.
         code, out = run("many-reap", configured)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]

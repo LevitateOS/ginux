@@ -609,6 +609,15 @@ __asm__(".global fixture_signal_return\n"
 
 long native_fixture_main(const word *stack)
 {
+    /* A posix-spawn-loop child execs this fixture as /usr/bin/bash with this
+     * marker: it stands in for /usr/bin/true and exits successfully without
+     * reading the scenario. */
+    if ((long)stack[0] > 1) {
+        const char *argument = (const char *)stack[2];
+        const char *marker = "posix-spawn-true";
+        while (*marker && *argument == *marker) ++argument, ++marker;
+        if (*marker == 0 && *argument == 0) return 0;
+    }
     char scenario[16] = {0};
     long fd = call3(2, (word)"/scenario", 0, 0);
     if (fd < 0 || call3(0, fd, (word)scenario, sizeof scenario - 1) <= 0) return 80;
@@ -787,6 +796,31 @@ long native_fixture_main(const word *stack)
         return 0;
     }
     case 't': {
+        if (scenario[1] == 'h') {
+            /* thread-exit-loop: 200 short-lived thread-group members, each
+             * allowed to exit before the next starts. Every exit must retire
+             * both its managed process entry and its host task slot; leaked
+             * entries fill the 128-slot tables and the next creation fails
+             * with "native virtual child failed: process table full" (or
+             * "native task table full" once only the managed slot is freed).
+             */
+            static char stacks[2][1 << 16] __attribute__((aligned(16)));
+            static volatile long finished;
+            const word thread = 0x50f00; /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM */
+            long created = 0;
+            for (long at = 0; at < 200; ++at) {
+                long tid = call5(56, thread, (word)(stacks[at & 1] + sizeof stacks[0]), 0, 0, 0);
+                if (tid == 0) {
+                    ++finished;
+                    call3(60, 0, 0, 0);
+                }
+                if (tid < 0) break;
+                ++created;
+                while (finished < created) __asm__ volatile("pause");
+            }
+            print_result("GINUX_FIXTURE: thread-exit-loop=", created);
+            return created == 200 ? 0 : 1;
+        }
         /* A plain SIGTRAP stop between syscalls; uname stays denied before and
          * after it unless supervision has lost track of entry and exit stops. */
         char buffer[6 * 65];
@@ -1473,6 +1507,37 @@ long native_fixture_main(const word *stack)
         return 0;
     }
     case 'p': {
+        if (scenario[1] == 'o') {
+            /* posix-spawn-loop: 200 sequential spawns shaped like glibc
+             * posix_spawn, which is what Rust's Command uses: one
+             * clone(CLONE_VM|CLONE_VFORK|SIGCHLD) per child (no
+             * CLONE_THREAD) then execve in the child, and a wait4 in the
+             * parent. The exec target is a marker copy of this fixture that
+             * stands in for /usr/bin/true and exits 0 without a scenario.
+             * A run that allocates these children as threads exhausts the
+             * 128-slot process table. */
+            static char child_stack[1 << 16] __attribute__((aligned(16)));
+            char *const argv[] = {(char *)"/usr/bin/bash", (char *)"posix-spawn-true", 0};
+            char *const envp[] = {0};
+            long failed = 0;
+            for (long at = 0; at < 200; ++at) {
+                long pid = call5(56, 0x4111 /* CLONE_VM|CLONE_VFORK|SIGCHLD */,
+                                 (word)(child_stack + sizeof child_stack), 0, 0, 0);
+                if (pid == 0) {
+                    call3(59, (word)"/usr/bin/bash", (word)argv, (word)envp);
+                    call3(231, 127, 0, 0);
+                }
+                int status = 0;
+                if (pid < 0 || call4(61, pid, (word)&status, 0, 0) != pid || status != 0)
+                    ++failed;
+            }
+            if (failed) {
+                print_result("GINUX_FIXTURE: posix-spawn-loop-failed=", failed);
+                return 1;
+            }
+            print("GINUX_FIXTURE: posix-spawn-loop=PASS\n");
+            return 0;
+        }
         /* waitid(P_PIDFD), as systemd 258+ waits for its children: the result
          * names the child by its virtual pid. A pidfd of a non-child is
          * ECHILD and a descriptor that is not a pidfd is EBADF. */
