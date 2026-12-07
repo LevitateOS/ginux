@@ -204,6 +204,7 @@ pub const fn decide_systemd(syscall: u64, shared_network: bool) -> Decision {
         | 435
         | SYS_CLOSE_RANGE
         | 441
+        | 268
         | 452 => Action::Mediate,
         _ => decide_balanced(syscall).action,
     };
@@ -242,6 +243,7 @@ pub const fn systemd_surface(syscall: u64, shared_network: bool) -> BalancedSurf
             | 258
             | 259
             | 260
+            | 268
             | 280
             | 285
             | 306

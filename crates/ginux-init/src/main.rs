@@ -9237,6 +9237,10 @@ fn supervise_native(
         // alias against the instance's own root and cwd.
         let contract_syscall = if syscall == 86 && contract.syscall_rule(86).is_none() {
             ginux_core::SYS_LINKAT
+        } else if syscall == 268 && contract.syscall_rule(268).is_none() {
+            // fchmodat is chmod's directory-fd spelling; catalog 2 has no
+            // separate operation for it.
+            90
         } else {
             syscall
         };
@@ -12635,6 +12639,12 @@ impl NativeCloseRangeSplit {
     }
 }
 
+/// Whether a pathname call's `dirfd` names the caller's cwd or an instance
+/// descriptor, the two authorities a filesystem continuation may use.
+fn instance_dirfd(dirfd: u64) -> bool {
+    dirfd as u32 == (-100i32) as u32 || dirfd < INSTANCE_NULL_FD as u64
+}
+
 fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> bool {
     if ginux_core::signal_driven_io(syscall, registers.rsi, registers.rdx) {
         return false;
@@ -12645,11 +12655,17 @@ fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> 
             299 => registers.rdx <= 16,
             293 => registers.rdi != 0 && registers.rsi & !(0x8_0000 | 0x800) == 0,
             ginux_core::SYS_CLOSE_RANGE => true,
-            452 => {
-                registers.rdi < INSTANCE_NULL_FD as u64
+            268 => {
+                instance_dirfd(registers.rdi)
                     && registers.rsi != 0
                     && registers.rdx & !0o7777 == 0
-                    && registers.r10 & !0x1000 == 0
+                    && registers.r10 & !(0x100 | 0x400 | 0x800 | 0x1000) == 0
+            }
+            452 => {
+                instance_dirfd(registers.rdi)
+                    && registers.rsi != 0
+                    && registers.rdx & !0o7777 == 0
+                    && registers.r10 & !(0x100 | 0x400 | 0x800 | 0x1000) == 0
             }
             128 => registers.rdi != 0 && registers.r10 == 8,
             133 => {
