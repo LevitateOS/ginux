@@ -437,6 +437,30 @@ backend = "shared"'''))
               and content == b"original" and not created and allowed_linked, code,
               f"{out}locked file: {content!r} created links: {created} "
               f"allowed alias linked: {allowed_linked}")
+        # link(2) (86) is the plain two-path call cpio uses for RPM
+        # hardlinks. It must be mediated like linkat: both relative names are
+        # snapshotted and judged, the alias shares one inode, chmod through
+        # either name changes both, and only an owned source links. Before the
+        # fix the contract decision answered it with ENOSYS before any path
+        # policy ran, so cpio reported "Function not implemented".
+        (root / "work").mkdir(exist_ok=True)
+        (root / "work").chmod(0o1777)
+        code, out = run("9-link-owned", configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        work_left = sorted(name.name for name in (root / "work").iterdir())
+        shutil.rmtree(root / "work")
+        check("link(2) mediates both owned names", code == 0 and fixture == [
+            "GINUX_FIXTURE: link-owned=0",
+            "GINUX_FIXTURE: link-owned-chmod-source=0",
+            "GINUX_FIXTURE: link-owned-chmod-alias=0",
+            "GINUX_FIXTURE: link-owned-shared-inode=1",
+            "GINUX_FIXTURE: link-owned-alias-content=1",
+            "GINUX_FIXTURE: link-owned-foreign=-1",
+            "GINUX_FIXTURE: link-owned-foreign-absent=1",
+            "GINUX_FIXTURE: link-owned-removed=1",
+            "GINUX_FIXTURE: link-owned-names-gone=1",
+            "GINUX_FIXTURE: link-owned=PASS"] and not work_left, code,
+            f"{out}work left: {work_left}")
         alias_config = work / "network-alias.toml"
         alias_config.write_text(network_config.read_text().replace(
             'backend = "shared"', '''backend = "shared"

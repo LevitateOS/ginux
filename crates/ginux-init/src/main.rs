@@ -9228,7 +9228,19 @@ fn supervise_native(
         } else {
             ginux_contract::syscall_semantic_operation(syscall, registers.rsi)
         };
-        let contract_rule = contract.runtime_rule(syscall, semantic_operation);
+        // link(2) is linkat(AT_FDCWD, old, AT_FDCWD, new, 0). Catalog 2,
+        // which the recipe-derived contract pins, has no separate link
+        // operation (link is only a configured-catalog addition there), so
+        // the legacy spelling takes linkat's rule and audit identity. The
+        // call still runs and is judged as link(2): both pathname operands
+        // were snapshotted and checked above, and the kernel creates the
+        // alias against the instance's own root and cwd.
+        let contract_syscall = if syscall == 86 && contract.syscall_rule(86).is_none() {
+            ginux_core::SYS_LINKAT
+        } else {
+            syscall
+        };
+        let contract_rule = contract.runtime_rule(contract_syscall, semantic_operation);
         task.entry_call = contract_rule.map(|rule| NativeRestartBlock {
             syscall,
             rule: *rule,
@@ -9472,6 +9484,13 @@ fn supervise_native(
             write_u64(registers.rdx);
             write_all(b" flags=");
             write_u64(registers.r10);
+        } else if mode == 3 && syscall == 86 {
+            // link(2) is linkat(AT_FDCWD, old, AT_FDCWD, new, 0) for policy:
+            // both paths are judged on each end and both are snapshotted.
+            write_all(b" old-path=");
+            write_tracee_string(host_pid, registers.rdi as usize);
+            write_all(b" new-path=");
+            write_tracee_string(host_pid, registers.rsi as usize);
         } else if mode == 3 && syscall == ginux_core::SYS_LINKAT {
             write_all(b" old-dirfd=");
             write_i64(registers.rdi as i32 as i64);
@@ -12709,6 +12728,7 @@ fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> 
             | 82
             | 83
             | 84
+            | 86
             | 87
             | 88
             | 90

@@ -134,6 +134,14 @@ static long reads_exactly(long fd, const char *expected)
     return at == count && expected[at] == 0;
 }
 
+/* Whether COUNT bytes at LEFT and RIGHT are equal. */
+static int bytes_equal(const char *left, const char *right, word count)
+{
+    for (word at = 0; at < count; ++at)
+        if (left[at] != right[at]) return 0;
+    return 1;
+}
+
 static volatile long thread_open_result = -1000;
 
 /* A CLONE_THREAD child that opens PATH read-only, stores the result in
@@ -2838,6 +2846,64 @@ long native_fixture_main(const word *stack)
                      call3(49, unix_pair[1], (word)&pair_allowed, sizeof pair_allowed));
         print_result("GINUX_FIXTURE: unix-pair-bind-abstract=",
                      call3(49, abstract_pair[0], (word)&unix_abstract, 18));
+        return 0;
+    }
+    case '9': {
+        /* link(2), the plain two-path call cpio uses for RPM hardlinks, with
+         * the same relative shape: both names are relative to the instance
+         * cwd, both are judged and replayed by the supervisor, the alias
+         * shares one inode, chmod through either name changes both, and the
+         * workload removes both. A link from a file the workload does not own
+         * (/scenario is the test harness's) must be refused. */
+        static const char source[] = "work/link-owned-source";
+        static const char alias[] = "work/link-owned-alias";
+        static const char foreign[] = "work/link-owned-foreign";
+        static const char payload[] = "shared inode bytes";
+        const word at_fdcwd = (word)(long)-100;
+        char source_stat[144], alias_stat[144];
+        long made = call4(257, at_fdcwd, (word)source, 0x241 /* O_WRONLY|O_CREAT|O_TRUNC */,
+                          0644);
+        if (made < 0 || call3(1, made, (word)payload, sizeof payload - 1) != sizeof payload - 1)
+            return 90;
+        call3(3, made, 0, 0);
+        long linked = call3(86, (word)source, (word)alias, 0);
+        long mode_source = call3(90, (word)source, 0600, 0);
+        long mode_alias = call3(90, (word)alias, 0640, 0);
+        long probed_source = call4(262, at_fdcwd, (word)source, (word)source_stat, 0);
+        long probed_alias = call4(262, at_fdcwd, (word)alias, (word)alias_stat, 0);
+        /* x86-64 struct stat: st_ino at 8, st_mode at 24. */
+        int same_inode = probed_source == 0 && probed_alias == 0
+                         && bytes_equal(source_stat + 8, alias_stat + 8, 8)
+                         && bytes_equal(source_stat + 24, alias_stat + 24, 4);
+        long reopened = call4(257, at_fdcwd, (word)alias, 0, 0);
+        long content = reopened < 0 ? reopened : reads_exactly(reopened, payload);
+        if (reopened >= 0) call3(3, reopened, 0, 0);
+        long foreign_link = call3(86, (word)"/scenario", (word)foreign, 0);
+        long foreign_probe = call4(257, at_fdcwd, (word)foreign, 0, 0);
+        if (foreign_probe >= 0) call3(3, foreign_probe, 0, 0);
+        long removed_source = call3(87, (word)source, 0, 0);
+        long removed_alias = call3(87, (word)alias, 0, 0);
+        long gone_source = call4(257, at_fdcwd, (word)source, 0, 0);
+        long gone_alias = call4(257, at_fdcwd, (word)alias, 0, 0);
+        if (gone_source >= 0) call3(3, gone_source, 0, 0);
+        if (gone_alias >= 0) call3(3, gone_alias, 0, 0);
+        int passed = linked == 0 && mode_source == 0 && mode_alias == 0 && same_inode
+                     && content == 1 && foreign_link < 0 && foreign_probe == -2
+                     && removed_source == 0 && removed_alias == 0
+                     && gone_source == -2 && gone_alias == -2;
+        print_result("GINUX_FIXTURE: link-owned=", linked);
+        print_result("GINUX_FIXTURE: link-owned-chmod-source=", mode_source);
+        print_result("GINUX_FIXTURE: link-owned-chmod-alias=", mode_alias);
+        print_result("GINUX_FIXTURE: link-owned-shared-inode=", same_inode);
+        print_result("GINUX_FIXTURE: link-owned-alias-content=", content);
+        print_result("GINUX_FIXTURE: link-owned-foreign=", foreign_link);
+        print_result("GINUX_FIXTURE: link-owned-foreign-absent=", foreign_probe == -2);
+        print_result("GINUX_FIXTURE: link-owned-removed=",
+                     removed_source == 0 && removed_alias == 0);
+        print_result("GINUX_FIXTURE: link-owned-names-gone=",
+                     gone_source == -2 && gone_alias == -2);
+        if (!passed) return 91;
+        print("GINUX_FIXTURE: link-owned=PASS\n");
         return 0;
     }
     case '0': {

@@ -149,6 +149,7 @@ pub const fn decide_systemd(syscall: u64, shared_network: bool) -> Decision {
         | 82
         | 83
         | 84
+        | 86
         | 87
         | 88
         | 90
@@ -226,6 +227,7 @@ pub const fn systemd_surface(syscall: u64, shared_network: bool) -> BalancedSurf
             | 82
             | 83
             | 84
+            | 86
             | 87
             | 88
             | 90
@@ -2054,6 +2056,11 @@ mod tests {
         assert_eq!(decide_systemd(88, true).action, Action::Mediate);
         assert_eq!(decide_systemd(SYS_UNLINKAT, true).action, Action::Mediate);
         assert_eq!(decide_systemd(SYS_RENAMEAT, true).action, Action::Mediate);
+        // link(2) is the same two-path mutation as linkat(AT_FDCWD, ..., 0):
+        // its absence from this table answered the call with ENOSYS before
+        // any pathname policy ran.
+        assert_eq!(decide_systemd(86, true).action, Action::Mediate);
+        assert_eq!(systemd_surface(86, true), BalancedSurface::InstanceWrite);
         assert_eq!(decide_systemd(SYS_LINKAT, true).action, Action::Mediate);
         assert_eq!(decide_systemd(SYS_SYMLINKAT, true).action, Action::Mediate);
         assert_eq!(
@@ -2074,6 +2081,7 @@ mod tests {
             systemd_surface(SYS_RENAMEAT, true),
             BalancedSurface::InstanceWrite
         );
+        assert_eq!(decide_balanced(86).action, Action::Deny(38));
         assert_eq!(
             systemd_surface(SYS_LINKAT, true),
             BalancedSurface::InstanceWrite
