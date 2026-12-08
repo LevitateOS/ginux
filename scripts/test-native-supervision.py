@@ -251,14 +251,16 @@ sys_read = ["/"]
                   "GINUX_FIXTURE: winsize-alias=0"], code, out)
 
         # rustc reads its own /proc/self/statm, /proc/self/maps and
-        # /proc/self/cgroup while starting a build script. Recipe's build base
+        # /proc/self/cgroup while starting a build script, and its linker
+        # wrapper reads /proc/self/exe to find itself. Recipe's build base
         # grants `syscall.*` and `filesystem.path.read`, not the refined
         # `proc.process.read`, whose default deny broke the first rustc spawn
         # in the `tool-crate` build. The caller's own entry is a plain read.
         # Another task's entry and the canonical `..` spelling that lands on
         # it name no task the virtual kernel exposes, so it answers ENOENT
-        # (-2) and the run records no `proc.process.read` grant at all: the
-        # fix cannot read across processes.
+        # (-2) for a read and EINVAL (-22) for a link and the run records no
+        # `proc.process.read` grant at all: the fix cannot read across
+        # processes.
         code, out = run("proc-self", recipe_contract, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         refusals = [line for line in out.splitlines()
@@ -270,6 +272,10 @@ sys_read = ["/"]
                   "GINUX_FIXTURE: proc-self-cgroup=1",
                   "GINUX_FIXTURE: proc-other=-2",
                   "GINUX_FIXTURE: proc-other-indirect=-2",
+                  "GINUX_FIXTURE: proc-self-exe=13",
+                  "GINUX_FIXTURE: proc-self-exe-path=1",
+                  "GINUX_FIXTURE: proc-other-exe=-22",
+                  "GINUX_FIXTURE: proc-other-exe-indirect=-22",
                   "GINUX_FIXTURE: proc-self-statx=0",
                   "GINUX_FIXTURE: proc-self-statx-mode=32768",
                   "GINUX_FIXTURE: proc-self-fstatat=0",

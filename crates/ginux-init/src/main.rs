@@ -4159,6 +4159,20 @@ fn native_proc_self_path(path: &[u8]) -> bool {
     path == b"/proc/self" || path.starts_with(b"/proc/self/")
 }
 
+/// Whether a canonical path names the caller's own executable link. The
+/// virtual kernel answers `/proc/self/exe`, `/proc/thread-self/exe` and the
+/// caller's own `/proc/<pid>/exe` from the caller's image, the path the
+/// instance launched it with. Every other `/proc/<pid>/exe` stays unexposed.
+fn native_proc_self_exe_path(path: &[u8], current: TaskId) -> bool {
+    let Some(rest) = path.strip_prefix(b"/proc/") else {
+        return false;
+    };
+    let Some(id) = rest.strip_suffix(b"/exe") else {
+        return false;
+    };
+    id == b"self" || id == b"thread-self" || native_parse_u64(id) == Some(u64::from(current.pid))
+}
+
 /// Whether a canonical path names the instance's own synthetic cgroup view.
 /// The virtual tree exposes only the instance hierarchy; no host cgroup is
 /// reachable through it. Reading a file that exists there is a plain read,
@@ -5535,10 +5549,22 @@ fn native_virtual_kernel_getdents(
     Some((length, index))
 }
 
-fn native_virtual_kernel_link(path: &[u8], current: TaskId, output: &mut [u8]) -> Option<usize> {
+fn native_virtual_kernel_link(
+    path: &[u8],
+    current: TaskId,
+    host_pid: usize,
+    output: &mut [u8],
+) -> Option<usize> {
     let mut length = 0usize;
     if path == b"/proc/self" {
         native_buffer_append_u32(output, &mut length, current.pid)?;
+    } else if native_proc_self_exe_path(path, current) {
+        // Rust's std::env::current_exe reads /proc/self/exe; rustc's linker
+        // wrapper refuses to run when that read fails. The image link is the
+        // caller's own executable as seen from the instance root, not a host
+        // path, and another task's link is not answered here.
+        let image = crate::tracee_io::image_link(host_pid, b"/exe").ok()?;
+        native_buffer_append(output, &mut length, image.as_bytes())?;
     } else if path.ends_with(b"/root") {
         native_buffer_append(output, &mut length, b"/")?;
     } else if path.contains(&b'/') && path.windows(4).any(|part| part == b"/ns/") {
@@ -10417,7 +10443,8 @@ fn supervise_native(
                         // Another task's descriptor: not one this task can see.
                         Err(-2)
                     } else {
-                        native_virtual_kernel_link(path, task.virtual_id, &mut target).ok_or(-22)
+                        native_virtual_kernel_link(path, task.virtual_id, host_pid, &mut target)
+                            .ok_or(-22)
                     };
                 let (address, capacity) = if syscall == 89 {
                     (registers.rsi as usize, registers.rdx as usize)

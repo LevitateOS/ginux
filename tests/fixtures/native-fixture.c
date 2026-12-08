@@ -1591,6 +1591,20 @@ long native_fixture_main(const word *stack)
                          call4(257, (word)-100, (word)"/proc/2/statm", 0, 0));
             print_result("GINUX_FIXTURE: proc-other-indirect=",
                          call4(257, (word)-100, (word)"/proc/self/../2/statm", 0, 0));
+            /* Rust's std::env::current_exe reads /proc/self/exe, and rustc's
+             * linker wrapper refuses to run when that read fails. The caller
+             * gets the image path it was launched with; another process's
+             * link stays unexposed. */
+            char link[64];
+            for (int at = 0; at < (int)sizeof link; ++at) link[at] = 0;
+            long exe = call3(89, (word)"/proc/self/exe", (word)link, sizeof link);
+            print_result("GINUX_FIXTURE: proc-self-exe=", exe);
+            print_result("GINUX_FIXTURE: proc-self-exe-path=",
+                         exe == 13 && bytes_equal(link, "/usr/bin/bash", 13));
+            print_result("GINUX_FIXTURE: proc-other-exe=",
+                         call3(89, (word)"/proc/2/exe", (word)link, sizeof link));
+            print_result("GINUX_FIXTURE: proc-other-exe-indirect=",
+                         call3(89, (word)"/proc/self/../2/exe", (word)link, sizeof link));
             /* The stat-family calls on a virtual descriptor act on the
              * descriptor's file, as a real procfs does: statx and newfstatat
              * with AT_EMPTY_PATH must report the same regular read-only file
