@@ -2256,6 +2256,36 @@ fn tracee_killed(host_pid: usize) -> bool {
     ) == -ESRCH as isize
 }
 
+/// Ends a native supervisor's handling of a stop the host retired instead of
+/// letting the tracee continue ([`tracee_killed`]). A sibling thread's
+/// `exit_group`, or an exec in another thread of the group, SIGKILLs a task
+/// even while it sits in a reported ptrace stop; the register read that opens
+/// the stop's handling then fails with `ESRCH`. Such a task can no longer run
+/// workload code or the call it stopped in, and its death report retires the
+/// task (releasing the namespace lease and descriptor barrier it held at the
+/// stop's entry). Record the drop and go back to waiting for that report. A
+/// task still in its stop answers the probe, so a genuine request failure
+/// stays fatal.
+fn native_stop_retired(host_pid: usize, virtual_pid: u32) -> bool {
+    if !tracee_killed(host_pid) {
+        return false;
+    }
+    let mut record = [0u8; 96];
+    let mut length = 0usize;
+    if native_buffer_append(
+        &mut record,
+        &mut length,
+        b"GINUX_NATIVE_TASK: stop-retired virtual-pid=",
+    )
+    .is_some()
+        && native_buffer_append_u64(&mut record, &mut length, u64::from(virtual_pid)).is_some()
+        && native_buffer_append(&mut record, &mut length, b"\n").is_some()
+    {
+        write_all_to(2, &record[..length]);
+    }
+    true
+}
+
 /// Record a [`tracee_killed`] task so the loop awaits its death report.
 fn mark_killed(tasks: &mut [Option<NativeProcessTask>; 8], index: usize) -> bool {
     let Some(task) = tasks[index].as_mut() else {
@@ -6518,7 +6548,11 @@ fn supervise_native(
             }
             if is_thread {
                 // A dead thread has no wait4 to retire its host-side slot;
-                // the managed entry removed above is already gone.
+                // the managed entry removed above is already gone. A stop
+                // still deferred for it died with it too: replaying that
+                // status onto whichever task reuses the slot would apply it
+                // to a task that never stopped (see native_stop_retired).
+                deferred_stops[task_index] = 0;
                 tasks[task_index] = None;
             } else {
                 tasks[task_index] = Some(task);
@@ -7014,18 +7048,26 @@ fn supervise_native(
         let mut entry_registers = None;
         let entry_syscall = if seccomp_entry {
             let mut number = 0usize;
-            if ptrace(
+            let message = ptrace(
                 PTRACE_GETEVENTMSG,
                 host_pid,
                 0,
                 &mut number as *mut _ as usize,
-            ) < 0
-                || number == 0xffff
-            {
+            );
+            if message < 0 {
+                if native_stop_retired(host_pid, task.virtual_id.pid) {
+                    continue;
+                }
+                native_fail(instance, pid, b"native seccomp event read failed");
+            }
+            if number == 0xffff {
                 native_fail(instance, pid, b"native requires the x86-64 syscall ABI");
             }
             let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
             if ptrace(PTRACE_GETREGS, host_pid, 0, registers.as_mut_ptr() as usize) < 0 {
+                if native_stop_retired(host_pid, task.virtual_id.pid) {
+                    continue;
+                }
                 native_fail(instance, pid, b"native register read failed");
             }
             let registers = unsafe { registers.assume_init() };
@@ -7194,6 +7236,9 @@ fn supervise_native(
         } else {
             let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
             if ptrace(PTRACE_GETREGS, host_pid, 0, registers.as_mut_ptr() as usize) < 0 {
+                if native_stop_retired(host_pid, task.virtual_id.pid) {
+                    continue;
+                }
                 native_fail(instance, pid, b"native register read failed");
             }
             unsafe { registers.assume_init() }
@@ -7705,6 +7750,7 @@ fn supervise_native(
                     {
                         native_fail(instance, pid, b"native virtual waitid result invalid");
                     }
+                    deferred_stops[slot] = 0;
                     tasks[slot] = None;
                 }
             }
@@ -7751,10 +7797,11 @@ fn supervise_native(
                 registers.rax = waited_task.virtual_id.pid as u64;
                 task.override_exit = true;
                 if !child_state_only {
-                    if let Some(waited_slot) = tasks.iter_mut().find(|candidate| {
+                    if let Some(waited_slot_index) = tasks.iter().position(|candidate| {
                         candidate.is_some_and(|candidate| candidate.host_pid == waited_host)
                     }) {
-                        *waited_slot = None;
+                        deferred_stops[waited_slot_index] = 0;
+                        tasks[waited_slot_index] = None;
                     }
                 }
             }

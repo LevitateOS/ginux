@@ -367,6 +367,26 @@ __asm__(".global native_clone_spawn\n"
         "ud2\n"
         "1: ret\n");
 
+/* A CLONE_THREAD child that loops in getpid until its thread group is killed.
+ * The group exit (exit_group in another thread, or a SIGKILL) ends this
+ * thread even while its ptrace stop is reported and unhandled. */
+long native_thread_spin(word flags, word stack);
+__asm__(".global native_thread_spin\n"
+        "native_thread_spin:\n"
+        "push %r12\n"
+        "xor %edx, %edx\n"
+        "xor %r10d, %r10d\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 2f\n"
+        "1: mov $39, %eax\n"
+        "syscall\n"
+        "jmp 1b\n"
+        "2: pop %r12\n"
+        "ret\n");
+
 /* A CLONE_THREAD child that stores the result of syscall `number` with
  * arguments a and b in *result and exits. */
 long native_thread_call(word flags, word stack, word number, word a, word b,
@@ -3352,6 +3372,41 @@ long native_fixture_main(const word *stack)
         long reused = call3(2, (word)"/scenario", 0, 0);
         print_result("GINUX_FIXTURE: reused-same-number=", reused == console);
         print_result("GINUX_FIXTURE: write-reused=", call3(1, reused, (word)"K\n", 2));
+        return 0;
+    }
+    case '!': {
+        /* Thread stops retired by their own group's exit: exit_group SIGKILLs
+         * every thread of the group, including one whose ptrace stop the
+         * supervisor has reported and not yet resumed. The register read that
+         * opens such a stop then fails with ESRCH; the stop is retired and its
+         * death report retires the task. Treating it as fatal ended the
+         * instance during a Rust build's tool processes. Repeated at volume,
+         * with more spinning threads than the instance's vcpus, because the
+         * window is between the wait that reports the stop and the read. */
+        static char stacks[4][1 << 16] __attribute__((aligned(16)));
+        long completed = 0;
+        for (long round = 0; round < 4; ++round) {
+            for (long child = 0; child < 2; ++child) {
+                long pid = call3(57, 0, 0, 0);
+                if (pid == 0) {
+                    for (long at = 0; at < 3; ++at)
+                        native_thread_spin(0x50f00, (word)(stacks[at] + sizeof stacks[at]));
+                    for (volatile long spin = 0; spin < 100000; ++spin) {}
+                    call3(231, 1, 0, 0);
+                }
+                if (pid < 0) { print_result("GINUX_FIXTURE: fork=", pid); return 90; }
+                int status = 0;
+                long waited = call4(61, pid, (word)&status, 0, 0);
+                if (waited != pid) {
+                    print_result("GINUX_FIXTURE: waited=", waited);
+                    print_result("GINUX_FIXTURE: status=", status);
+                    return 91;
+                }
+                ++completed;
+            }
+        }
+        print_result("GINUX_FIXTURE: exit-group-children=", completed);
+        print("GINUX_FIXTURE: exit-group-threads=PASS\n");
         return 0;
     }
     default:

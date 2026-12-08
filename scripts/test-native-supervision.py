@@ -297,6 +297,20 @@ sys_read = ["/"]
                   "GINUX_FIXTURE: thread-spawn-wait=1",
                   "GINUX_FIXTURE: thread-spawn-status=0"], code, out)
 
+        # A thread killed out of a reported ptrace stop by its own group's
+        # exit: exit_group SIGKILLs every thread of the group, including one
+        # whose stop the supervisor has already been told about and not yet
+        # resumed. The register read that opens the stop then fails with ESRCH.
+        # The stop is retired and its death report retires the task; treating
+        # it as fatal ended the instance in rustc's `tool-crate` build, where a
+        # tool process's worker threads are stopped when its main thread exits.
+        code, out = run("!exit-group-threads", recipe_contract, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("native stops retired by their thread group's exit",
+              code == 0 and fixture == [
+                  "GINUX_FIXTURE: exit-group-children=8",
+                  "GINUX_FIXTURE: exit-group-threads=PASS"], code, out)
+
         # rustc also reads /sys/fs/cgroup/cpu.max to size its parallelism.
         # That is a read of the instance's own virtual cgroup view, not a
         # hierarchy mutation, so the refined `cgroup.virtual.manage` default

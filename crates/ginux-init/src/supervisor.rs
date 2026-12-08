@@ -50,6 +50,7 @@ pub const PTRACE_SEIZE: usize = 0x4206;
 pub const PTRACE_INTERRUPT: usize = 0x4207;
 pub const PTRACE_PEEKTEXT: usize = 1;
 pub const PTRACE_POKETEXT: usize = 4;
+pub const PTRACE_POKEDATA: usize = 5;
 pub const PTRACE_CONT: usize = 7;
 pub const PTRACE_PEEKDATA: usize = 2;
 pub const PTRACE_KILL: usize = 8;
@@ -321,8 +322,34 @@ pub fn stopped(status: i32) -> bool {
     status & 0xff == 0x7f
 }
 
+/// Issue a ptrace request, tolerating the one failure that is not a
+/// supervision loss. A task can leave its reported stop before the request
+/// runs: a sibling thread's `exit_group`, or an exec in another thread of the
+/// group, sends SIGKILL to it even while the tracer holds that stop, and every
+/// request on it then answers `ESRCH` (it is no longer stopped, see
+/// [`crate::tracee_killed`]). A request that only changes or runs a stopped
+/// task has nothing left to do for such a task: its death report follows and
+/// retires it, so the request is reported as accepted and the caller finishes
+/// the stop's bookkeeping and returns to its wait. A request that must return
+/// data (registers, words, event messages, masks) keeps the kernel's failure:
+/// its caller answers that, and the native supervisor retires the stop there.
 pub fn ptrace(request: usize, pid: usize, addr: usize, data: usize) -> isize {
-    unsafe { syscall4(SYS_PTRACE, request, pid, addr, data) }
+    let result = unsafe { syscall4(SYS_PTRACE, request, pid, addr, data) };
+    if result == -ESRCH as isize
+        && matches!(
+            request,
+            PTRACE_CONT | PTRACE_SYSCALL | PTRACE_SETREGS | PTRACE_POKEDATA | PTRACE_POKETEXT
+        )
+    {
+        // One write to the supervisor's diagnostics stream (stderr, like the
+        // other native supervisor records), so it cannot interleave with the
+        // workload's own console output. The host pid is all this level knows;
+        // the stop the caller handled names the virtual task.
+        let record = b"GINUX_NATIVE: request-retired\n";
+        let _ = unsafe { syscall3(SYS_WRITE_HOST, 2, record.as_ptr() as usize, record.len()) };
+        return 0;
+    }
+    result
 }
 
 pub fn read_tracee_word(pid: usize, address: usize) -> bool {
