@@ -895,6 +895,62 @@ long native_fixture_main(const word *stack)
             print_result("GINUX_FIXTURE: thread-spawn-status=", thread_spawn_status);
             return thread_spawn_wait > 0 && thread_spawn_status == 0 ? 0 : 1;
         }
+        if (scenario[1] == 'm') {
+            /* The clone flag word a musl `pthread_create` emits for a detached
+             * thread: VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|
+             * PARENT_SETTID|CHILD_CLEARTID|DETACHED. CLONE_DETACHED is
+             * ignored by the kernel, but the supervision lane must not deny
+             * the whole shape with ENOSYS. The Recipe worker realizes its
+             * first command-reader thread with exactly this word. */
+            static char detached_stack[1 << 16] __attribute__((aligned(16)));
+            static char pidfd_stack[1 << 16] __attribute__((aligned(16)));
+            static volatile long detached_finished;
+            static volatile long pidfd_finished;
+            static volatile int detached_parent_tid;
+            static volatile int detached_ctid;
+            static volatile int pidfd_ctid;
+            int pidfd = -1;
+            long detached = call5(56, 0x7d0f00, (word)(detached_stack + sizeof detached_stack),
+                                  (word)&detached_parent_tid, (word)&detached_ctid, 0);
+            if (detached == 0) {
+                ++detached_finished;
+                call3(60, 0, 0, 0);
+            }
+            if (detached > 0) {
+                while (detached_finished == 0) __asm__ volatile("pause");
+                while (detached_ctid != 0)
+                    call6(202, (word)&detached_ctid, 0, (word)detached_ctid, 0, 0, 0);
+            }
+            print_result("GINUX_FIXTURE: clone-detached=", detached > 0 ? 1 : detached);
+            print_result("GINUX_FIXTURE: clone-detached-finished=", detached_finished == 1);
+            print_result("GINUX_FIXTURE: clone-detached-parent-tid=", detached_parent_tid > 0);
+            print_result("GINUX_FIXTURE: clone-detached-ctid-clear=", detached_ctid == 0);
+            /* CLONE_PIDFD with CLONE_THREAD and no CLONE_PARENT_SETTID, the
+             * only combination the kernel accepts: the pidfd descriptor is
+             * written to the parent-tid argument and must reach the caller
+             * unmodified and be closable. */
+            long threaded = call5(56, 0x2d1f00, (word)(pidfd_stack + sizeof pidfd_stack),
+                                  (word)&pidfd, (word)&pidfd_ctid, 0);
+            if (threaded == 0) {
+                ++pidfd_finished;
+                call3(60, 0, 0, 0);
+            }
+            if (threaded > 0) {
+                while (pidfd_finished == 0) __asm__ volatile("pause");
+                while (pidfd_ctid != 0)
+                    call6(202, (word)&pidfd_ctid, 0, (word)pidfd_ctid, 0, 0, 0);
+            }
+            long pidfd_flags = pidfd < 0 ? pidfd : call3(72, pidfd, 1 /* F_GETFD */, 0);
+            long pidfd_closed = pidfd < 0 ? pidfd : call3(3, pidfd, 0, 0);
+            print_result("GINUX_FIXTURE: clone-pidfd=", threaded > 0 ? 1 : threaded);
+            print_result("GINUX_FIXTURE: clone-pidfd-fd=", pidfd_flags >= 0);
+            print_result("GINUX_FIXTURE: clone-pidfd-close=", pidfd_closed == 0);
+            return detached > 0 && detached_finished == 1 && detached_parent_tid > 0
+                           && detached_ctid == 0 && threaded > 0 && pidfd_flags >= 0
+                           && pidfd_closed == 0
+                       ? 0
+                       : 1;
+        }
         /* A plain SIGTRAP stop between syscalls; uname stays denied before and
          * after it unless supervision has lost track of entry and exit stops. */
         char buffer[6 * 65];

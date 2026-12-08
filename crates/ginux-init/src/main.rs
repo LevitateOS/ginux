@@ -1868,7 +1868,13 @@ fn supervise_process_native(root_host_pid: usize, instance: &mut Instance) -> ! 
                         && registers.rdi & crate::process_hooks::CLONE_FILES != 0;
                     current.clone_ptid = if registers.orig_rax == 56
                         && registers.rdi & crate::process_hooks::CLONE_PARENT_SETTID != 0
+                        && registers.rdi & crate::process_hooks::CLONE_PIDFD == 0
                     {
+                        // With CLONE_PIDFD the same argument is the pidfd
+                        // destination: the kernel writes the descriptor there
+                        // and the virtual-tid rewrite must not replace it.
+                        // (The kernel also refuses that combination with
+                        // CLONE_PARENT_SETTID, so no successful call has it.)
                         registers.rdx as usize
                     } else {
                         0

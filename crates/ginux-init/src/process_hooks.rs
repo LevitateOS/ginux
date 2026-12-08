@@ -30,8 +30,25 @@ pub const AT_FDCWD: u64 = (-100i64) as u64;
 
 /// Share the descriptor table when cloning.
 pub const CLONE_FILES: u64 = 0x0000_0400;
+/// Share the filesystem context (root and cwd) when cloning.
+pub const CLONE_FS: u64 = 0x0000_0200;
+/// Share System V semaphore undo state within a thread group.
+pub const CLONE_SYSVSEM: u64 = 0x0004_0000;
+/// Install the TLS base passed in the clone TLS argument.
+pub const CLONE_SETTLS: u64 = 0x0008_0000;
 pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+/// Clear the child tid cell and futex-wake it when the child exits.
+pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+/// `CLONE_PIDFD` flag (bit 12): allocate a pidfd and store it in the caller's
+/// parent-tid argument instead of the child tid. The pidfd names the
+/// caller's own child, so exposing it reveals no host identity.
+pub const CLONE_PIDFD: u64 = 0x0000_1000;
+/// `CLONE_DETACHED` flag (bit 22): a legacy spelling the kernel has ignored
+/// since 2.6.2. The musl `pthread_create` shape carries it; it changes no
+/// behavior and is passed through so the caller's clone succeeds as on the
+/// host.
+pub const CLONE_DETACHED: u64 = 0x0040_0000;
 /// `CLONE_THREAD` flag (bit 16): create a thread-group member.
 pub const CLONE_THREAD: u64 = 0x0001_0000;
 /// `CLONE_VM` flag (bit 8): child shares the parent's address space.
@@ -177,8 +194,12 @@ pub const fn claims(syscall: u64) -> bool {
 /// The remaining sharing flags (`CLONE_FS`, `CLONE_FILES`), `CLONE_SYSVSEM`,
 /// and the `CLONE_SETTLS` / `CLONE_PARENT_SETTID` / `CLONE_CHILD_CLEARTID`
 /// tid plumbing are accepted in any combination: they stay inside the thread
-/// group's own memory. Anything else with `CLONE_THREAD` fails explicitly
-/// with `-ENOSYS` and never executes on the host.
+/// group's own memory. The ignored `CLONE_DETACHED` spelling and
+/// `CLONE_PIDFD` are accepted too: the pidfd names the caller's own child
+/// thread, and the kernel itself refuses it together with
+/// `CLONE_PARENT_SETTID` or `CLONE_DETACHED`. Anything else with
+/// `CLONE_THREAD` fails explicitly with `-ENOSYS` and never executes on the
+/// host.
 pub fn thread_supported(flags: u64) -> bool {
     flags & CLONE_THREAD != 0
         && flags & (CLONE_VM | CLONE_SIGHAND) == (CLONE_VM | CLONE_SIGHAND)
@@ -196,18 +217,22 @@ pub fn claim(syscall: u64, rdi: u64, _rsi: u64, _rdx: u64) -> Option<i64> {
         }
         // Accept only the flags represented by managed process ownership.
         // CLONE_UNTRACED and CLONE_PARENT must be rejected for processes too.
+        // CLONE_PIDFD belongs to the caller's own child and CLONE_DETACHED is
+        // ignored by the kernel; both are passed through to the host.
         const ALLOWED: u64 = CLONE_VM
-            | 0x200
+            | CLONE_FS
             | CLONE_FILES
             | CLONE_SIGHAND
+            | CLONE_PIDFD
             | CLONE_VFORK
             | CLONE_THREAD
-            | 0x40000
-            | 0x80000
+            | CLONE_SYSVSEM
+            | CLONE_SETTLS
             | CLONE_PARENT_SETTID
-            | 0x200000
+            | CLONE_CHILD_CLEARTID
+            | CLONE_DETACHED
             | CLONE_CHILD_SETTID
-            | 0xff;
+            | CLONE_EXIT_SIGNAL_MASK;
         if rdi & !ALLOWED != 0 || rdi & CLONE_UNTRACED != 0 {
             return Some(-ENOSYS);
         }

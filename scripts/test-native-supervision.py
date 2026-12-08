@@ -531,6 +531,18 @@ sys_read = ["/"]
         check("thread exits release their slots", code == 0
               and "GINUX_FIXTURE: thread-exit-loop=200\n" in out
               and "table full" not in out, code, out)
+        # The Recipe worker's first command-reader thread is a musl detached
+        # pthread: clone(0x7d0f00), which carries the ignored CLONE_DETACHED
+        # bit. The lane must accept the shape, and a CLONE_PIDFD thread (the
+        # only pidfd combination the kernel allows: no CLONE_PARENT_SETTID)
+        # must hand the caller a valid, closable descriptor.
+        code, out = run("tmask-clone", configured)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("detached and pidfd thread clone flags are accepted", code == 0 and fixture == [
+            "GINUX_FIXTURE: clone-detached=1", "GINUX_FIXTURE: clone-detached-finished=1",
+            "GINUX_FIXTURE: clone-detached-parent-tid=1",
+            "GINUX_FIXTURE: clone-detached-ctid-clear=1", "GINUX_FIXTURE: clone-pidfd=1",
+            "GINUX_FIXTURE: clone-pidfd-fd=1", "GINUX_FIXTURE: clone-pidfd-close=1"], code, out)
         # posix_spawn, as Rust's Command uses, creates its child with
         # clone(CLONE_VM|CLONE_VFORK|SIGCHLD), no CLONE_THREAD, then execs.
         # Those children are processes, not threads: each must be waitable
