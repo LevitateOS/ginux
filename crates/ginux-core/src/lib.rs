@@ -561,8 +561,10 @@ pub const fn balanced_arguments_allowed(syscall: u64, arg0: u64, arg1: u64, arg2
     }
 }
 
-/// The finite request bound of one configured image read, in bytes.
-pub const CONFIGURED_READ_BOUND: u64 = 64 * 1024 * 1024;
+/// The finite request bound of one image read, in bytes: large enough to cover
+/// the largest toolchain executable a configured build may read in one pread.
+/// Configured launch and the native systemd-contract lane share this bound.
+pub const CONFIGURED_READ_BOUND: u64 = 256 * 1024 * 1024;
 
 /// Configured image reads have a separate finite request bound. Native callers
 /// retain the balanced policy and its existing transfer errors.
@@ -1546,13 +1548,13 @@ mod tests {
                 syscall,
                 3,
                 0x1000,
-                64 * 1024 * 1024
+                256 * 1024 * 1024
             ));
             assert!(!configured_arguments_allowed(
                 syscall,
                 3,
                 0x1000,
-                64 * 1024 * 1024 + 1
+                256 * 1024 * 1024 + 1
             ));
             assert!(!configured_arguments_allowed(syscall, 3, 0x1000, u64::MAX));
             assert!(balanced_arguments_allowed(syscall, 3, 0x1000, 1024 * 1024));

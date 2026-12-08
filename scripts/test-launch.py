@@ -227,7 +227,7 @@ def main():
         invoke(["ysinfo"], 0, "exited",
                stdout=b"sysinfo=0\nsysinfo-private=1\ntotalram=268435456\n"
                b"mem-unit=1\nsysinfo-null=-14\n")
-        # Configured image reads keep their 64 MiB request bound, so the whole
+        # Configured image reads keep their 256 MiB request bound, so the whole
         # 1 MiB + 1 file is read; console writes still return 4096.
         invoke(["oversized"], 0, "exited",
                stdout=b"read=1048577\npread=1048577\n" + b"x" * 4096 + b"write=4096\n")

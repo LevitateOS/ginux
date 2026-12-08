@@ -50,7 +50,7 @@ registered native image or inherited console descriptor reaches the kernel;
 unwritable. An image path is first resolved to its canonical form, so hidden
 subtrees, `/proc`, `/sys`, `/dev` and owned storage keep the answers of the
 plain forms; `readlinkat` on `/dev` returns EINVAL as `readlink` does. A
-`readv` shares the 64 MiB request bound of one image read, summed over a
+`readv` shares the 256 MiB request bound of one image read, summed over a
 snapshot of the caller's vectors; an array Linux itself rejects (more than
 1024 entries, a negative length or an unreadable array) keeps the kernel's
 EINVAL or EFAULT. Native policy and catalog membership are unchanged.
@@ -67,7 +67,7 @@ same errno for the same refusal. Every catalog 1002 digest changed with them.
   plain form then takes its ordinary descriptor path: owned files read at the
   offset with `readv`'s 4096-byte and 16-vector bounds, devices read as
   `pread64`, channels and the console answer ESPIPE as `pread64` does, and an
-  image descriptor reads in the kernel under `readv`'s 64 MiB vector bound.
+  image descriptor reads in the kernel under `readv`'s 256 MiB vector bound.
   They are `filesystem.path.read`, as `pread64` is.
 - `readahead` (187) and `fadvise64` (221) answer for the descriptor as Linux
   does and have no host effect: no read, no page-cache change. `readahead` is

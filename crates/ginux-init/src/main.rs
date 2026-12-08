@@ -13119,7 +13119,10 @@ fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> 
                     && registers.rdx & !(S_IFMT | 0o7777) == 0
                     && registers.r10 == 0
             }
-            0 => registers.rdi < VIRTUAL_KERNEL_FD_BASE as u64 && registers.rdx <= 64 * 1024 * 1024,
+            0 | 17 => {
+                registers.rdi < VIRTUAL_KERNEL_FD_BASE as u64
+                    && registers.rdx <= ginux_core::CONFIGURED_READ_BOUND
+            }
             18 => registers.rdi < VIRTUAL_KERNEL_FD_BASE as u64 && registers.rdx <= 1024 * 1024,
             25 => {
                 registers.rsi <= 1024 * 1024 * 1024

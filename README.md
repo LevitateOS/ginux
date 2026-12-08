@@ -602,7 +602,7 @@ the same deterministic structure as native supervision (Gate 22): every field
 zero except `mem_unit = 1`, with no host counters. A `getrandom` request above
 the balanced 256-byte bound returns a 256-byte short read (Gate 20); the
 caller's length register is restored at the syscall exit. Configured image
-reads keep their own 64 MiB request bound described below rather than the
+reads keep their own 256 MiB request bound described below rather than the
 balanced 1 MiB short read, and console writes over 4096 bytes return a
 partial count.
 
@@ -675,7 +675,7 @@ Readv/writev remain bounded to 4096 bytes per call.
 Owned files and pipes accept at most 16 iovecs, including empty entries, with a
 combined length no greater than the signed transfer-result range. Pipe writes
 use the combined vector length for atomicity and retain their existing bounds.
-Image descriptors read natively: read, pread64, readv and preadv share a 64 MiB
+Image descriptors read natively: read, pread64, readv and preadv share a 256 MiB
 request bound, readv and preadv summing their vectors. `preadv` and `preadv2`
 are the `preadv` or `readv` they name (offset -1 is the current position) on
 every descriptor, with that form's bounds and errors; any `preadv2` flag is
