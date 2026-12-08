@@ -1,13 +1,14 @@
 //! `inject-tree`: write the members of one tar stream below a directory of an instance root.
 //!
-//! The root is a host directory that an untrusted identity (uid 65534) controlled earlier and
-//! may have prepared with symbolic links, special files or odd modes; other processes running
-//! as 65534 may still change it while the injection runs. The stream is caller-controlled.
-//! Therefore:
+//! The root is a host directory that an untrusted identity (the workload's host identity)
+//! controlled earlier and may have prepared with symbolic links, special files or odd modes;
+//! other processes running as that identity may still change it while the injection runs. The
+//! stream is caller-controlled. Therefore:
 //!
-//! - when started as root the process first becomes uid/gid 65534 (as `export-tree` does), so
-//!   every created object belongs to the workload identity and a resolver mistake can only
-//!   write where that identity could write itself;
+//! - when started as root the process first becomes the root's owner (as `export-tree` does),
+//!   which is the workload's host identity: uid/gid 65534 for a root caller, the caller's own
+//!   ids for any other caller. Every created object then belongs to the workload identity and a
+//!   resolver mistake can only write where that identity could write itself;
 //! - every lookup is descriptor-relative through `openat2(2)`, pinned below the parent
 //!   descriptor, with no symbolic links in any component, no magic links and no mount
 //!   crossings; every descended directory is checked to be a real directory;
@@ -35,11 +36,11 @@
 //! The injection is not atomic: it stops at the first error, and members written before that
 //! stay in place. A caller must discard the instance when the command fails.
 //!
-//! With `--seal` (root only) the injection runs in a child process that becomes 65534 as
-//! above, and reports the member names it wrote. Afterwards the parent, still root, gives
+//! With `--seal` (root only) the injection runs in a child process that becomes the tree owner
+//! as above, and reports the member names it wrote. Afterwards the parent, still root, gives
 //! PATH itself (unless it is `/`), every member and every directory on a member's path below
 //! PATH to uid/gid 0, and takes away every write bit: each object keeps its owner's read and execute
-//! bits, for owner, group and others alike. The workload, uid 65534, can then not write,
+//! bits, for owner, group and others alike. The workload can then not write,
 //! `chmod`, unlink or rename anything inside the injected tree, whatever path it uses. Every
 //! object is reached from the PATH descriptor through `openat2(2)` with the same resolution
 //! rules (no symbolic link in any component, no magic links, no mount crossing), regular
@@ -49,7 +50,7 @@
 
 use crate::export::{
     drop_privileges, escaped, open_root, openat2, parse_bound, parse_path, same_inode, stat_at,
-    stat_fd, unsupported_kernel,
+    stat_fd, tree_owner, unsupported_kernel,
 };
 use crate::{exit, ToolError};
 use std::cell::Cell;
@@ -121,8 +122,8 @@ pub fn run(arguments: &[OsString]) -> u8 {
 
 /// Writes the members of the tar stream `input` below PATH inside ROOT.
 ///
-/// `drop_identity` permits the switch to uid/gid 65534 when the effective uid is 0; tests pass
-/// `false` so a test process running as root keeps its identity.
+/// `drop_identity` permits the switch to the root owner's uid/gid when the effective uid is 0;
+/// tests pass `false` so a test process running as root keeps its identity.
 pub fn inject_tree<R: Read>(
     arguments: &[OsString],
     input: R,
@@ -143,7 +144,8 @@ fn inject_with_budget<R: Read>(
         return inject_sealed(&request, &root, input, drop_identity, budget);
     }
     if drop_identity {
-        drop_privileges()?;
+        let owner = tree_owner(&root)?;
+        drop_privileges(owner.uid, owner.gid)?;
     }
     inject_into(&request, &root, input, budget).map(drop)
 }
@@ -819,8 +821,8 @@ impl Injector<'_> {
     }
 }
 
-/// `--seal`: the injection in a child that becomes 65534 and reports the member names it
-/// wrote on a pipe, then the seal pass as root (see the module docs).
+/// `--seal`: the injection in a child that becomes the tree owner and reports the member names
+/// it wrote on a pipe, then the seal pass as root (see the module docs).
 fn inject_sealed<R: Read>(
     request: &Request,
     root: &OwnedFd,
@@ -858,7 +860,8 @@ fn inject_sealed<R: Read>(
         drop(reader);
         let result = (|| -> Result<(), ToolError> {
             if drop_identity {
-                drop_privileges()?;
+                let owner = tree_owner(root)?;
+                drop_privileges(owner.uid, owner.gid)?;
             }
             let seen = inject_into(request, root, input, budget)?;
             let mut report = File::from(writer);

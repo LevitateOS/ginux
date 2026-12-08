@@ -1,13 +1,17 @@
 //! `export-tree`: one tar stream of named directories below an instance root.
 //!
-//! The root is writable by an untrusted identity (uid 65534) that may change it while the
-//! export runs. Therefore every lookup is descriptor-relative through `openat2(2)` with
-//! resolution pinned below the parent descriptor, no symbolic links in any component, no
+//! The root is writable by an untrusted identity (the workload's host identity) that may change
+//! it while the export runs. Therefore every lookup is descriptor-relative through `openat2(2)`
+//! with resolution pinned below the parent descriptor, no symbolic links in any component, no
 //! magic links and no mount crossings; every opened object is checked against the inode that
 //! `fstatat(2)` reported for its name; only directories, regular files and symbolic links are
 //! exported (anything else fails without being opened); and when started as root the process
-//! first becomes uid/gid 65534, so a resolver mistake cannot disclose anything the workload
-//! could not read itself.
+//! first becomes the root directory's owner, which is the workload's host identity. A root
+//! caller's tracee runs as uid/gid 65534; any other caller's tracee runs as the caller's own
+//! ids inside a private user namespace, so that owner is not always 65534. Reading with the
+//! tree owner's ids lets the exporter read the 0600 and 0640 files the workload created; the
+//! resolution rules below still bound every lookup to the tree, so the identity change does not
+//! widen which paths can be read.
 
 use crate::{exit, ToolError};
 use std::ffi::{CStr, CString, OsString};
@@ -19,8 +23,6 @@ use std::os::unix::ffi::OsStrExt;
 use tar::{EntryType, Header};
 
 const USAGE: &str = "usage: ginux-image export-tree ROOT MAX_BYTES MAX_MEMBERS MAX_PATH PATH...";
-/// Host identity of the workload; the exporter reads with exactly its rights.
-const WORKLOAD_ID: u32 = 65534;
 /// Directories below a requested path (one open descriptor per level, at most 257).
 const MAX_DEPTH: usize = 256;
 /// A symbolic link target that fills this buffer may have been truncated: refused as a bound.
@@ -63,8 +65,8 @@ pub(crate) fn standard_output() -> Result<ManuallyDrop<File>, ToolError> {
 
 /// Writes the tar stream of the requested directories to `output`.
 ///
-/// `drop_identity` permits the switch to uid/gid 65534 when the effective uid is 0; tests pass
-/// `false` so a test process running as root keeps its identity.
+/// `drop_identity` permits the switch to the root owner's uid/gid when the effective uid is 0;
+/// tests pass `false` so a test process running as root keeps its identity.
 pub fn export_tree<W: Write>(
     arguments: &[OsString],
     output: W,
@@ -73,7 +75,8 @@ pub fn export_tree<W: Write>(
     let request = parse(arguments)?;
     let root = open_root(&request.root)?;
     if drop_identity {
-        drop_privileges()?;
+        let owner = tree_owner(&root)?;
+        drop_privileges(owner.uid, owner.gid)?;
     }
     let mut walker = Walker {
         out: tar::Builder::new(BufWriter::with_capacity(COPY_BUFFER, output)),
@@ -320,6 +323,27 @@ pub(crate) fn same_inode(left: &libc::stat, right: &libc::stat) -> bool {
     left.st_dev == right.st_dev && left.st_ino == right.st_ino
 }
 
+/// Host identity of the workload that owns the exported tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TreeOwner {
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+}
+
+/// Reads the exported root's owner from its own descriptor.
+///
+/// The launch model makes that owner the workload's host identity: a root caller's tracee runs
+/// as uid/gid 65534, while any other caller's tracee runs as the caller's own ids inside a
+/// private user namespace. Reading with the owner's identity is what lets the exporter read the
+/// 0600 and 0640 files the workload created.
+pub(crate) fn tree_owner(root: &OwnedFd) -> Result<TreeOwner, ToolError> {
+    let status = stat_fd(root).map_err(|error| internal("unable to stat root", error))?;
+    Ok(TreeOwner {
+        uid: status.st_uid,
+        gid: status.st_gid,
+    })
+}
+
 #[repr(C)]
 struct CapabilityHeader {
     version: u32,
@@ -334,9 +358,11 @@ struct CapabilityData {
     inheritable: u32,
 }
 
-/// When root: become uid/gid 65534 with no supplementary groups and no capabilities, then
-/// set non-dumpable and no-new-privileges. Every step is verified; any failure stops.
-pub(crate) fn drop_privileges() -> Result<(), ToolError> {
+/// When root: become the tree owner's uid/gid with no supplementary groups and, for a non-root
+/// owner, no capabilities, then set non-dumpable and no-new-privileges. Every step is verified;
+/// any failure stops. A root-owned tree keeps uid/gid 0, so that identity change is a no-op, but
+/// non-dumpable and no-new-privileges still apply.
+pub(crate) fn drop_privileges(uid: u32, gid: u32) -> Result<(), ToolError> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         return Ok(());
@@ -358,23 +384,23 @@ pub(crate) fn drop_privileges() -> Result<(), ToolError> {
     // Group before user for the same reason. Real, effective and saved ids all change, so the
     // process cannot switch back.
     // SAFETY: plain id arguments.
-    if unsafe { libc::setresgid(WORKLOAD_ID, WORKLOAD_ID, WORKLOAD_ID) } != 0 {
+    if unsafe { libc::setresgid(gid, gid, gid) } != 0 {
         return Err(failed("setresgid"));
     }
     // SAFETY: plain id arguments.
-    if unsafe { libc::setresuid(WORKLOAD_ID, WORKLOAD_ID, WORKLOAD_ID) } != 0 {
+    if unsafe { libc::setresuid(uid, uid, uid) } != 0 {
         return Err(failed("setresuid"));
     }
     let (mut real, mut effective, mut saved) = (0, 0, 0);
     // SAFETY: three writable id slots.
     if unsafe { libc::getresuid(&mut real, &mut effective, &mut saved) } != 0
-        || [real, effective, saved] != [WORKLOAD_ID; 3]
+        || [real, effective, saved] != [uid; 3]
     {
         return Err(failed("verify uid"));
     }
     // SAFETY: three writable id slots.
     if unsafe { libc::getresgid(&mut real, &mut effective, &mut saved) } != 0
-        || [real, effective, saved] != [WORKLOAD_ID; 3]
+        || [real, effective, saved] != [gid; 3]
     {
         return Err(failed("verify gid"));
     }
@@ -383,31 +409,35 @@ pub(crate) fn drop_privileges() -> Result<(), ToolError> {
         return Err(failed("verify groups"));
     }
     // A parent could have set securebits that keep capabilities across the uid change;
-    // verify none survived instead of assuming it.
-    let mut header = CapabilityHeader {
-        version: CAPABILITY_VERSION_3,
-        pid: 0,
-    };
-    let mut data = [CapabilityData::default(); 2];
-    // SAFETY: version-3 header and the two data slots that version requires.
-    if unsafe {
-        libc::syscall(
-            libc::SYS_capget,
-            &mut header as *mut CapabilityHeader,
-            data.as_mut_ptr(),
-        )
-    } != 0
-        || data
-            .iter()
-            .any(|set| set.effective != 0 || set.permitted != 0)
-    {
-        return Err(failed("verify capabilities"));
+    // verify none survived instead of assuming it. A root-owned tree keeps uid 0, where the
+    // workload is root too, so retaining root's capabilities keeps the reader at exactly the
+    // workload's authority instead of failing the export.
+    if uid != 0 {
+        let mut header = CapabilityHeader {
+            version: CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let mut data = [CapabilityData::default(); 2];
+        // SAFETY: version-3 header and the two data slots that version requires.
+        if unsafe {
+            libc::syscall(
+                libc::SYS_capget,
+                &mut header as *mut CapabilityHeader,
+                data.as_mut_ptr(),
+            )
+        } != 0
+            || data
+                .iter()
+                .any(|set| set.effective != 0 || set.permitted != 0)
+        {
+            return Err(failed("verify capabilities"));
+        }
     }
     const OFF: libc::c_ulong = 0;
     const ON: libc::c_ulong = 1;
     const UNUSED: libc::c_ulong = 0;
-    // Not dumpable: other uid-65534 processes (the workload among them) cannot ptrace this
-    // process or open its /proc files to steal its descriptors.
+    // Not dumpable: other processes of the tree owner (the workload among them) cannot ptrace
+    // this process or open its /proc files to steal its descriptors.
     // SAFETY: prctl with integer arguments.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, OFF, UNUSED, UNUSED, UNUSED) } != 0 {
         return Err(failed("PR_SET_DUMPABLE"));
@@ -860,7 +890,7 @@ fn walk_error(error: io::Error, shown: &str) -> ToolError {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -965,6 +995,37 @@ mod tests {
 
     fn code(result: Result<Vec<u8>, ToolError>) -> u8 {
         result.expect_err("export should fail").code
+    }
+
+    #[test]
+    fn export_identity_is_the_root_owner() {
+        let tree = TempTree::new("owner");
+        let root = tree.root();
+        fs::create_dir_all(root.join("out")).unwrap();
+        fs::write(root.join("out/secret"), b"owner only").unwrap();
+        fs::set_permissions(root.join("out/secret"), fs::Permissions::from_mode(0o600)).unwrap();
+        // The selected identity is the root descriptor's own owner, not a fixed 65534. The
+        // actual uid change is not exercised here: it would replace the test process's
+        // identity and cannot be undone.
+        let metadata = fs::metadata(&root).unwrap();
+        let name = CString::new(root.as_os_str().as_bytes()).unwrap();
+        let descriptor = open_root(&name).unwrap();
+        assert_eq!(
+            tree_owner(&descriptor).unwrap(),
+            TreeOwner {
+                uid: metadata.uid(),
+                gid: metadata.gid(),
+            }
+        );
+        // A 0600 file owned by the root owner is part of the export. The process reads it with
+        // the owner's rights, exactly what `export-tree` keeps after the identity switch.
+        let listed = members(&export(&root, WIDE, &["/out"]).unwrap());
+        let secret = listed
+            .iter()
+            .find(|member| member.path == b"out/secret")
+            .unwrap();
+        assert_eq!(secret.data, b"owner only");
+        assert_eq!(secret.mode, 0o600);
     }
 
     #[test]
