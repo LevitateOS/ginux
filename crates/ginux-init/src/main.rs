@@ -4113,6 +4113,14 @@ fn native_virtual_kernel_path(
     }
 }
 
+/// Whether a canonical path names the caller's own process entry. `/proc/self`
+/// is the tracee's own task, not another task in the instance: reading it is a
+/// plain read of the caller's own process data. Every other `/proc/<pid>`
+/// spelling stays a cross-task `proc.process.read`.
+fn native_proc_self_path(path: &[u8]) -> bool {
+    path == b"/proc/self" || path.starts_with(b"/proc/self/")
+}
+
 fn native_virtual_task<'p, 'a>(
     path: &'p [u8],
     current: TaskId,
@@ -4251,6 +4259,11 @@ fn native_virtual_kernel_exists(
         );
     }
     native_virtual_task(path, current, processes, tasks).is_some_and(|(_, supervisor, leaf)| {
+        // The maps view exists only for the caller's own task: it is the
+        // caller's stack boundary, not another task's mapping summary.
+        if leaf == b"maps" {
+            return supervisor.virtual_id.pid == current.pid;
+        }
         if let Some(digits) = leaf
             .strip_prefix(b"fd/")
             .or_else(|| leaf.strip_prefix(b"fdinfo/"))
@@ -4270,6 +4283,7 @@ fn native_virtual_kernel_exists(
             leaf,
             b"stat"
                 | b"statm"
+                | b"maps"
                 | b"comm"
                 | b"cgroup"
                 | b"status"
@@ -5029,6 +5043,18 @@ fn native_virtual_kernel_read(
         _ => {
             let (view, supervisor, leaf) =
                 native_virtual_task(path, current, processes, tasks)?;
+            // The stack view is the one map range the instance exposes: it
+            // is the caller's own stack boundary and names no host file,
+            // matching the configured lane's stack snapshot. Any other
+            // task's maps stays absent.
+            if leaf == b"maps" {
+                if supervisor.virtual_id.pid != current.pid {
+                    return None;
+                }
+                let snapshot = crate::stack_view::snapshot(supervisor.host_pid).ok()?;
+                native_buffer_append(output, &mut length, snapshot.as_bytes())?;
+                return Some(length);
+            }
             let mut sample = native_proc_sample(supervisor.host_pid)?;
             sample.starttime = supervisor.start_ticks;
             match leaf {
@@ -5442,6 +5468,11 @@ fn native_virtual_kernel_getdents(
                 (b"root", 10),
             ] {
                 add(name, directory)?;
+            }
+            // The maps view is the caller's own stack boundary, so only the
+            // caller's own task directory names it, matching its existence.
+            if supervisor.virtual_id.pid == current.pid {
+                add(b"maps", 8)?;
             }
         }
     }
@@ -9219,8 +9250,54 @@ fn supervise_native(
             && contract
                 .operation_rule("ioctl.tty.get_winsize")
                 .is_some_and(|rule| rule.provenance == ginux_contract::Provenance::DefaultDeny);
+        // The canonical `/proc`/`/sys` path, used both to classify the call
+        // and to serve it below. It resolves `.`/`..` and relative names
+        // against the caller's dirfd exactly as the virtual kernel does, so a
+        // path that only looks like the caller's own is judged by where it
+        // actually lands.
+        let mut virtual_path = [0u8; 192];
+        let virtual_path_len = if mode != 3 {
+            None
+        } else {
+            match syscall {
+                2 | 21 | 83 | 84 | 89 => native_virtual_kernel_path(
+                    host_pid,
+                    AT_FDCWD as i64,
+                    registers.rdi as usize,
+                    &virtual_kernel_fds,
+                    &mut virtual_path,
+                ),
+                257 | 258 | 262 | 263 | 267 | 269 | 332 | 439 => native_virtual_kernel_path(
+                    host_pid,
+                    registers.rdi as i32 as i64,
+                    registers.rsi as usize,
+                    &virtual_kernel_fds,
+                    &mut virtual_path,
+                ),
+                _ => None,
+            }
+        };
+        // Reading the caller's own `/proc/self` entry is a read of the
+        // instance's own process data, not a cross-task `proc.process.read`.
+        // Recipe's build base grants `filesystem.path.read`, not the refined
+        // operation, so the refined default deny would otherwise answer
+        // ENOSYS for rustc's own `/proc/self/statm`, `/proc/self/maps` and
+        // `/proc/self/cgroup` reads. Judge the canonical path: `/proc/self`
+        // is the caller; `/proc/<pid>` and `/proc/self/../<pid>` are not. An
+        // explicit grant or denial of `proc.process.read` keeps that rule.
+        let proc_self_read = mode == 3
+            && syscall == 257
+            && virtual_path_len
+                .is_some_and(|length| native_proc_self_path(&virtual_path[..length]))
+            && registers.rdx & 3 == 0
+            && registers.rdx & (O_CREATE_HOST | O_TRUNC_HOST) as u64 == 0
+            && contract
+                .operation_rule("proc.process.read")
+                .is_some_and(|rule| rule.provenance == ginux_contract::Provenance::DefaultDeny);
         let semantic_operation = if mode == 3 && syscall == 257 {
-            if tracee_string_starts_with(host_pid, registers.rsi as usize, b"/proc") {
+            if proc_self_read {
+                Some("filesystem.path.read")
+            } else if tracee_string_starts_with(host_pid, registers.rsi as usize, b"/proc") {
                 Some("proc.process.read")
             } else if tracee_string_starts_with(host_pid, registers.rsi as usize, b"/sys/fs/cgroup")
             {
@@ -9583,28 +9660,6 @@ fn supervise_native(
             tracee_proc_self_fd_number(host_pid, registers.rsi as usize)
         } else {
             None
-        };
-        let mut virtual_path = [0u8; 192];
-        let virtual_path_len = if mode != 3 {
-            None
-        } else {
-            match syscall {
-                2 | 21 | 83 | 84 | 89 => native_virtual_kernel_path(
-                    host_pid,
-                    AT_FDCWD as i64,
-                    registers.rdi as usize,
-                    &virtual_kernel_fds,
-                    &mut virtual_path,
-                ),
-                257 | 258 | 262 | 263 | 267 | 269 | 332 | 439 => native_virtual_kernel_path(
-                    host_pid,
-                    registers.rdi as i32 as i64,
-                    registers.rsi as usize,
-                    &virtual_kernel_fds,
-                    &mut virtual_path,
-                ),
-                _ => None,
-            }
         };
         let mut inotify_host_path = [0u8; NATIVE_PATH_MAX];
         let inotify_host_path_len = if mode == 3

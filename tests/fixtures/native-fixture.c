@@ -1540,6 +1540,31 @@ long native_fixture_main(const word *stack)
         return 0;
     }
     case 'p': {
+        if (scenario[1] == 'r') {
+            /* rustc reads its own /proc/self/statm, /proc/self/maps and
+             * /proc/self/cgroup while starting a build script. The caller's
+             * own entry is a plain read; another task's entry and a `..`
+             * spelling that lands on it stay under the refined
+             * proc.process.read operation, which Recipe's build base denies. */
+            static const char *const own[] = {
+                "/proc/self/statm", "/proc/self/maps", "/proc/self/cgroup"};
+            static const char *const labels[] = {
+                "GINUX_FIXTURE: proc-self-statm=",
+                "GINUX_FIXTURE: proc-self-maps=",
+                "GINUX_FIXTURE: proc-self-cgroup="};
+            for (int at = 0; at < 3; ++at) {
+                char buffer[256];
+                long fd = call4(257, (word)-100, (word)own[at], 0, 0);
+                long count = fd < 0 ? fd : call3(0, fd, (word)buffer, sizeof buffer);
+                if (fd >= 0) call3(3, fd, 0, 0);
+                print_result(labels[at], fd < 0 ? fd : count > 0);
+            }
+            print_result("GINUX_FIXTURE: proc-other=",
+                         call4(257, (word)-100, (word)"/proc/2/statm", 0, 0));
+            print_result("GINUX_FIXTURE: proc-other-indirect=",
+                         call4(257, (word)-100, (word)"/proc/self/../2/statm", 0, 0));
+            return 0;
+        }
         if (scenario[1] == 'o') {
             /* posix-spawn-loop: 200 sequential spawns shaped like glibc
              * posix_spawn, which is what Rust's Command uses: one
