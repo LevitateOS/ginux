@@ -4121,6 +4121,24 @@ fn native_proc_self_path(path: &[u8]) -> bool {
     path == b"/proc/self" || path.starts_with(b"/proc/self/")
 }
 
+/// Whether a canonical path names the instance's own synthetic cgroup view.
+/// The virtual tree exposes only the instance hierarchy; no host cgroup is
+/// reachable through it. Reading a file that exists there is a plain read,
+/// not a hierarchy mutation, so it does not need `cgroup.virtual.manage`.
+fn native_virtual_cgroup_path(path: &[u8]) -> bool {
+    path == b"/sys/fs/cgroup" || path.starts_with(b"/sys/fs/cgroup/")
+}
+
+/// Whether a virtual kernel file accepts writes. Every other entry is a
+/// read-only view: the virtual kernel must not hand out a writable descriptor
+/// for it, whatever the contract says about the call.
+fn native_virtual_kernel_writable(path: &[u8]) -> bool {
+    path.ends_with(b"/cgroup.procs")
+        || path.ends_with(b"/cgroup.subtree_control")
+        || path.ends_with(b"/cgroup.kill")
+        || path.ends_with(b"/oom_score_adj")
+}
+
 fn native_virtual_task<'p, 'a>(
     path: &'p [u8],
     current: TaskId,
@@ -9294,12 +9312,42 @@ fn supervise_native(
             && contract
                 .operation_rule("proc.process.read")
                 .is_some_and(|rule| rule.provenance == ginux_contract::Provenance::DefaultDeny);
+        // Reading a file of the instance's own virtual cgroup tree is a plain
+        // read of instance state, not a hierarchy mutation, so the refined
+        // `cgroup.virtual.manage` operation (which Recipe's build base does
+        // not grant) must not override the granted `filesystem.path.read`.
+        // rustc reads `/sys/fs/cgroup/cpu.max` to size its parallelism. Judge
+        // the canonical path against the virtual tree: only an existing entry
+        // of the instance's own view qualifies, while missing entries and any
+        // write keep the refined rule. An explicit grant or denial of
+        // `cgroup.virtual.manage` also keeps that rule.
+        let cgroup_virtual = mode == 3
+            && syscall == 257
+            && virtual_path_len.is_some_and(|length| {
+                let path = &virtual_path[..length];
+                native_virtual_cgroup_path(path)
+                    && native_virtual_kernel_exists(
+                        path,
+                        task.virtual_id,
+                        &processes,
+                        &tasks,
+                        &virtual_kernel_state,
+                        &virtual_kernel_fds,
+                    )
+            });
+        let cgroup_self_read = cgroup_virtual
+            && registers.rdx & 3 == 0
+            && registers.rdx & (O_CREATE_HOST | O_TRUNC_HOST) as u64 == 0
+            && contract
+                .operation_rule("cgroup.virtual.manage")
+                .is_some_and(|rule| rule.provenance == ginux_contract::Provenance::DefaultDeny);
         let semantic_operation = if mode == 3 && syscall == 257 {
-            if proc_self_read {
+            if proc_self_read || cgroup_self_read {
                 Some("filesystem.path.read")
             } else if tracee_string_starts_with(host_pid, registers.rsi as usize, b"/proc") {
                 Some("proc.process.read")
-            } else if tracee_string_starts_with(host_pid, registers.rsi as usize, b"/sys/fs/cgroup")
+            } else if cgroup_virtual
+                || tracee_string_starts_with(host_pid, registers.rsi as usize, b"/sys/fs/cgroup")
             {
                 Some("cgroup.virtual.manage")
             } else if tracee_string_starts_with(host_pid, registers.rsi as usize, b"/sys") {
@@ -9851,8 +9899,20 @@ fn supervise_native(
                     &virtual_kernel_state,
                     &virtual_kernel_fds,
                 );
+                // The virtual tree exposes read-only views. A writable open is
+                // served only for the control files that accept writes: never
+                // for an ordinary entry such as `cpu.max`, which has no write
+                // path and no hierarchy mutation to perform. Answering ENOSYS,
+                // the refined `cgroup.virtual.manage` default-deny errno, also
+                // covers a path whose classifier did not select that rule.
+                let write_intent =
+                    flags & 3 != 0 || flags & (O_CREATE_HOST | O_TRUNC_HOST) as u64 != 0;
                 let result = if !exists {
                     -2
+                } else if write_intent && directory {
+                    -21
+                } else if write_intent && !native_virtual_kernel_writable(path) {
+                    -ENOSYS
                 } else if flags & O_DIRECTORY_HOST as u64 != 0 && !directory {
                     -20
                 } else {
@@ -10030,14 +10090,14 @@ fn supervise_native(
                     *native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
                         .unwrap();
                 let path = &descriptor.path[..descriptor.path_len];
-                let writable = path.ends_with(b"/cgroup.procs")
-                    || path.ends_with(b"/cgroup.subtree_control")
-                    || path.ends_with(b"/cgroup.kill")
-                    || path.ends_with(b"/oom_score_adj");
-                let result = if writable {
-                    registers.rdx as i64
-                } else {
+                // A read-only view never accepts a write, and a descriptor
+                // opened read-only never reaches a writable control file.
+                let result = if !native_virtual_kernel_writable(path) {
                     -EPERM
+                } else if descriptor.flags & 3 == 0 {
+                    -EBADF
+                } else {
+                    registers.rdx as i64
                 };
                 write_all(b"emulate surface=virtual-kernel-write result=");
                 write_i64(result);

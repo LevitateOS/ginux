@@ -1642,6 +1642,32 @@ long native_fixture_main(const word *stack)
             print_result("GINUX_FIXTURE: catalog-sigaltstack=", sigalt == 0);
             return 0;
         }
+        if (scenario[1] == 'g') {
+            /* Reading the instance's own cgroup view is a plain read.
+             * Recipe's build base grants filesystem.path.read but not the
+             * refined cgroup.virtual.manage; rustc reads cpu.max to size its
+             * parallelism. Missing entries and writes keep the refined rule
+             * and stay denied. */
+            long fd = call4(257, (word)-100, (word)"/sys/fs/cgroup/cpu.max", 0, 0);
+            long served = fd < 0 ? fd : reads_exactly(fd, "max 100000\n");
+            /* The same read-only descriptor carries no write path: a write
+             * to the virtual view must fail, and closing it must not be
+             * confused with the emulated write. */
+            long readonly_write = fd < 0
+                ? fd : call3(1, fd, (word)"max 100000\n", 11);
+            if (fd >= 0) call3(3, fd, 0, 0);
+            print_result("GINUX_FIXTURE: cgroup-self-cpu-max-open=", fd < 0 ? fd : 0);
+            print_result("GINUX_FIXTURE: cgroup-self-cpu-max-value=", served);
+            print_result("GINUX_FIXTURE: cgroup-self-readonly-write=",
+                         readonly_write < 0 ? readonly_write : 0);
+            print_result("GINUX_FIXTURE: cgroup-other=",
+                         call4(257, (word)-100,
+                               (word)"/sys/fs/cgroup/host.slice/cpu.max", 0, 0));
+            print_result("GINUX_FIXTURE: cgroup-self-write=",
+                         call4(257, (word)-100, (word)"/sys/fs/cgroup/cpu.max",
+                               1 /* O_WRONLY */, 0));
+            return 0;
+        }
         if (scenario[1] == 'h') {
             /* child-lifetime-loop: 5000 sequential child processes, each
              * exiting immediately. At most one child is live at a time, so

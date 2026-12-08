@@ -275,6 +275,28 @@ sys_read = ["/"]
               and all("path=/proc" in line for line in refusals)
               and any("path=/proc/2/statm " in line for line in refusals), code, out)
 
+        # rustc also reads /sys/fs/cgroup/cpu.max to size its parallelism.
+        # That is a read of the instance's own virtual cgroup view, not a
+        # hierarchy mutation, so the refined `cgroup.virtual.manage` default
+        # deny must not override the granted `filesystem.path.read`. Missing
+        # entries and writes stay under the refined rule and are denied.
+        code, out = run("cgroup-self", recipe_contract, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        denials = [line for line in out.splitlines()
+                   if "operation=cgroup.virtual.manage" in line]
+        check("native cgroup reads serve only the instance's own view",
+              code == 0 and fixture == [
+                  "GINUX_FIXTURE: cgroup-self-cpu-max-open=0",
+                  "GINUX_FIXTURE: cgroup-self-cpu-max-value=1",
+                  "GINUX_FIXTURE: cgroup-self-readonly-write=-1",
+                  "GINUX_FIXTURE: cgroup-other=-38",
+                  "GINUX_FIXTURE: cgroup-self-write=-38"]
+              and len(denials) == 2
+              and any("path=/sys/fs/cgroup/host.slice/cpu.max " in line
+                      and " action=deny " in line for line in denials)
+              and any("path=/sys/fs/cgroup/cpu.max " in line
+                      and " action=deny " in line for line in denials), code, out)
+
         # The thread identity matches the virtual pid: set_tid_address returns
         # it instead of the host tid, and PI futexes, which would store the
         # host tid in the futex word, are denied.
@@ -393,8 +415,10 @@ sys_read = ["/"]
               and out.count("deny result=-1 reason=unsupported-wait-id-type\n") == 1,
               code, out)
         # glibc 2.41+ posix_spawn starts children with clone3 CLONE_INTO_CGROUP.
+        # The scenario name must not be `cgroup-*`: the fixture's cgroup
+        # virtual-view scenario owns that spelling (`scenario[1] == 'g'`).
         (root / "sys/fs/cgroup").mkdir(parents=True, exist_ok=True)
-        code, out = run("cgroup-clone3", configured)
+        code, out = run("clone3-cgroup", configured)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("clone3 CLONE_INTO_CGROUP starts a child", code == 0 and fixture == [
             "GINUX_FIXTURE: clone3-invalid=-9", "GINUX_FIXTURE: clone3-ordinary=-9",
