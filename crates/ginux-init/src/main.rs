@@ -4212,6 +4212,45 @@ fn native_proc_self_exe_path(path: &[u8], current: TaskId) -> bool {
     id == b"self" || id == b"thread-self" || native_parse_u64(id) == Some(u64::from(current.pid))
 }
 
+/// Whether an open of the caller's own executable link may be served by
+/// opening the executable itself. Only a plain read-only open does: a write
+/// and O_PATH, O_NOFOLLOW, O_DIRECTORY, O_CREAT, O_EXCL or O_TRUNC ask about
+/// the procfs link, not the file's bytes, and keep the virtual tree's answer.
+fn native_proc_self_exe_read_only(flags: u64) -> bool {
+    const O_EXCL_HOST: u64 = 0x80;
+    const O_APPEND_HOST: u64 = 0x400;
+    const O_NOFOLLOW_HOST: u64 = 0x2_0000;
+    const O_PATH_HOST: u64 = 0x20_0000;
+    flags & 3 == 0
+        && flags
+            & (O_CREATE_HOST as u64
+                | O_EXCL_HOST
+                | O_TRUNC_HOST as u64
+                | O_APPEND_HOST
+                | O_DIRECTORY_HOST as u64
+                | O_NOFOLLOW_HOST
+                | O_PATH_HOST)
+            == 0
+}
+
+/// The NUL-terminated instance path of the caller's own executable: the same
+/// image link the readlink arm answers, read from the caller's own
+/// `/proc/<host pid>/exe` and rooted at its chroot. `image_link` refuses a
+/// link outside the instance root and one procfs marks deleted, and it is
+/// always the caller's own host pid, so another task's executable is never
+/// named. The tracee then opens that path as an ordinary file inside its
+/// root, where read, pread64, lseek, fstat and mmap behave natively.
+fn native_proc_self_exe_target(host_pid: usize, output: &mut [u8]) -> Result<usize, i64> {
+    let image = crate::tracee_io::image_link(host_pid, b"/exe")?;
+    let path = image.as_bytes();
+    if path.is_empty() || path.len() >= output.len() {
+        return Err(-36);
+    }
+    output[..path.len()].copy_from_slice(path);
+    output[path.len()] = 0;
+    Ok(path.len() + 1)
+}
+
 /// Whether a canonical path names the instance's own synthetic cgroup view.
 /// The virtual tree exposes only the instance hierarchy; no host cgroup is
 /// reachable through it. Reading a file that exists there is a plain read,
@@ -9446,10 +9485,15 @@ fn supervise_native(
         // `/proc/self/cgroup` reads. Judge the canonical path: `/proc/self`
         // is the caller; `/proc/<pid>` and `/proc/self/../<pid>` are not. An
         // explicit grant or denial of `proc.process.read` keeps that rule.
+        // The caller's own executable link is the same kind of read: its
+        // `/proc/thread-self/exe` and `/proc/<own pid>/exe` spellings name the
+        // caller's own image, not another task's process data.
         let proc_self_read = mode == 3
             && syscall == 257
-            && virtual_path_len
-                .is_some_and(|length| native_proc_self_path(&virtual_path[..length]))
+            && virtual_path_len.is_some_and(|length| {
+                let path = &virtual_path[..length];
+                native_proc_self_path(path) || native_proc_self_exe_path(path, task.virtual_id)
+            })
             && registers.rdx & 3 == 0
             && registers.rdx & (O_CREATE_HOST | O_TRUNC_HOST) as u64 == 0
             && contract
@@ -10021,6 +10065,72 @@ fn supervise_native(
                             || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                         {
                             native_fail(instance, pid, b"native proc fd reopen failed");
+                        }
+                    }
+                }
+            }
+            Action::Mediate
+                if mode == 3
+                    && matches!(syscall, 2 | 257)
+                    && virtual_path_len.is_some_and(|length| {
+                        native_proc_self_exe_path(&virtual_path[..length], task.virtual_id)
+                    })
+                    && native_proc_self_exe_read_only(if syscall == 2 {
+                        registers.rsi
+                    } else {
+                        registers.rdx
+                    }) =>
+            {
+                // The tracee's root has no procfs, and the virtual tree can
+                // only describe the caller's own executable link, not hand
+                // out the image file behind it. Bun's `--compile` opens,
+                // preads, seeks and mmaps its own executable, so the
+                // descriptor must name the real image. The caller's own image
+                // path is the same link the readlink arm answers; opening it
+                // in the tracee's own root yields an ordinary regular-file
+                // descriptor. Only the caller's own link reaches this arm:
+                // native_proc_self_exe_path matches the canonical self,
+                // thread-self and own-pid spellings and every other
+                // `/proc/<pid>/exe` stays unexposed.
+                let mut target = [0u8; NATIVE_PATH_MAX];
+                match native_proc_self_exe_target(host_pid, &mut target) {
+                    Err(result) => {
+                        write_all(b"emulate surface=virtual-proc-self-exe result=");
+                        write_i64(result);
+                        write_all(b"\n");
+                        registers.orig_rax = u64::MAX;
+                        task.awaiting_exit = true;
+                        task.override_exit = true;
+                        task.override_result = result;
+                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                            || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                        {
+                            native_fail(instance, pid, b"native proc self exe denial failed");
+                        }
+                    }
+                    Ok(target_len) => {
+                        if task
+                            .path_call
+                            .install_translated_c_string(
+                                host_pid,
+                                if syscall == 2 { 0 } else { 1 },
+                                &target[..target_len],
+                                &mut registers,
+                            )
+                            .is_err()
+                        {
+                            native_fail(
+                                instance,
+                                pid,
+                                b"native proc self exe open translation failed",
+                            );
+                        }
+                        line(b"mediate surface=virtual-proc-self-exe result=pending");
+                        task.awaiting_exit = true;
+                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                            || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                        {
+                            native_fail(instance, pid, b"native proc self exe open resume failed");
                         }
                     }
                 }

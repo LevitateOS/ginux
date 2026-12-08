@@ -1681,6 +1681,70 @@ long native_fixture_main(const word *stack)
                          call3(89, (word)"/proc/2/exe", (word)link, sizeof link));
             print_result("GINUX_FIXTURE: proc-other-exe-indirect=",
                          call3(89, (word)"/proc/self/../2/exe", (word)link, sizeof link));
+            /* Opening another task's exe is not the caller's own image and
+             * stays absent, as the readlink above does. */
+            print_result("GINUX_FIXTURE: proc-other-exe-open=",
+                         call4(257, (word)-100, (word)"/proc/2/exe", 0, 0));
+            /* Bun's `--compile` opens its own executable and reads, preads,
+             * seeks and mmaps it. The virtual tree can only describe the link,
+             * not the image file, so the compiler's read and pread could not
+             * see the ELF header. A read-only open of the caller's own exe
+             * must now be the real image file: the caller's own instance path,
+             * the same link the readlink above answers. Only the caller's own
+             * three spellings are served; another task's exe stays
+             * unexposed. */
+            long exe_fd = call4(257, (word)-100, (word)"/proc/self/exe", 0, 0);
+            unsigned char exe_head[4] = {0, 0, 0, 0};
+            long exe_head_count = exe_fd < 0 ? exe_fd : call3(0, exe_fd, (word)exe_head, 4);
+            print_result("GINUX_FIXTURE: proc-self-exe-open=", exe_fd >= 0);
+            print_result("GINUX_FIXTURE: proc-self-exe-magic=",
+                         exe_head_count == 4 && exe_head[0] == 0x7f
+                             && exe_head[1] == 'E' && exe_head[2] == 'L'
+                             && exe_head[3] == 'F');
+            unsigned char exe_mid[3] = {0, 0, 0};
+            long exe_mid_count =
+                exe_fd < 0 ? exe_fd : call4(17, exe_fd, (word)exe_mid, 3, 1);
+            print_result("GINUX_FIXTURE: proc-self-exe-pread=",
+                         exe_mid_count == 3 && exe_mid[0] == 'E'
+                             && exe_mid[1] == 'L' && exe_mid[2] == 'F');
+            print_result("GINUX_FIXTURE: proc-self-exe-seek=",
+                         exe_fd < 0 ? exe_fd : call3(8, exe_fd, 1, 0 /* SEEK_SET */));
+            unsigned int exe_stat[36];
+            for (int at = 0; at < 36; ++at) exe_stat[at] = 0;
+            long exe_stat_result =
+                exe_fd < 0 ? exe_fd : call3(5, exe_fd, (word)exe_stat, 0);
+            print_result("GINUX_FIXTURE: proc-self-exe-size=",
+                         exe_stat_result == 0
+                             && (exe_stat[12] != 0 || exe_stat[13] != 0));
+            print_result("GINUX_FIXTURE: proc-self-exe-close=",
+                         exe_fd < 0 ? exe_fd : call3(3, exe_fd, 0, 0));
+            /* The legacy open(2) spelling is the same own executable. */
+            long exe_open_fd = call3(2, (word)"/proc/self/exe", 0, 0);
+            unsigned char exe_open_head[4] = {0, 0, 0, 0};
+            long exe_open_count =
+                exe_open_fd < 0 ? exe_open_fd
+                                : call3(0, exe_open_fd, (word)exe_open_head, 4);
+            if (exe_open_fd >= 0) call3(3, exe_open_fd, 0, 0);
+            print_result("GINUX_FIXTURE: proc-self-exe-open-syscall=",
+                         exe_open_count == 4 && exe_open_head[0] == 0x7f
+                             && exe_open_head[1] == 'E' && exe_open_head[2] == 'L'
+                             && exe_open_head[3] == 'F');
+            static const char *const own_exe[] = {
+                "/proc/thread-self/exe", "/proc/1/exe"};
+            static const char *const own_exe_labels[] = {
+                "GINUX_FIXTURE: proc-thread-self-exe-open=",
+                "GINUX_FIXTURE: proc-own-exe-open="};
+            for (int at = 0; at < 2; ++at) {
+                long own_fd = call4(257, (word)-100, (word)own_exe[at], 0, 0);
+                unsigned char own_head[4] = {0, 0, 0, 0};
+                long own_count =
+                    own_fd < 0 ? own_fd : call3(0, own_fd, (word)own_head, 4);
+                if (own_fd >= 0) call3(3, own_fd, 0, 0);
+                print_result(own_exe_labels[at],
+                             own_count == 4 && own_head[0] == 0x7f
+                                 && own_head[1] == 'E' && own_head[2] == 'L'
+                                 && own_head[3] == 'F');
+            }
             /* The stat-family calls on a virtual descriptor act on the
              * descriptor's file, as a real procfs does: statx and newfstatat
              * with AT_EMPTY_PATH must report the same regular read-only file

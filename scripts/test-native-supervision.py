@@ -256,11 +256,13 @@ sys_read = ["/"]
         # grants `syscall.*` and `filesystem.path.read`, not the refined
         # `proc.process.read`, whose default deny broke the first rustc spawn
         # in the `tool-crate` build. The caller's own entry is a plain read.
-        # Another task's entry and the canonical `..` spelling that lands on
-        # it name no task the virtual kernel exposes, so it answers ENOENT
-        # (-2) for a read and EINVAL (-22) for a link and the run records no
-        # `proc.process.read` grant at all: the fix cannot read across
-        # processes.
+        # Bun's `--compile` also opens its own exe and preads it, so that open
+        # must return the real ELF image (opened by the caller's own instance
+        # path), not the link text. Another task's entry and the canonical
+        # `..` spelling that lands on it name no task the virtual kernel
+        # exposes, so it answers ENOENT (-2) for a read and EINVAL (-22) for a
+        # link and the run records no `proc.process.read` grant at all: the
+        # fix cannot read across processes.
         code, out = run("proc-self", recipe_contract, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         refusals = [line for line in out.splitlines()
@@ -276,14 +278,25 @@ sys_read = ["/"]
                   "GINUX_FIXTURE: proc-self-exe-path=1",
                   "GINUX_FIXTURE: proc-other-exe=-22",
                   "GINUX_FIXTURE: proc-other-exe-indirect=-22",
+                  "GINUX_FIXTURE: proc-other-exe-open=-2",
+                  "GINUX_FIXTURE: proc-self-exe-open=1",
+                  "GINUX_FIXTURE: proc-self-exe-magic=1",
+                  "GINUX_FIXTURE: proc-self-exe-pread=1",
+                  "GINUX_FIXTURE: proc-self-exe-seek=1",
+                  "GINUX_FIXTURE: proc-self-exe-size=1",
+                  "GINUX_FIXTURE: proc-self-exe-close=0",
+                  "GINUX_FIXTURE: proc-self-exe-open-syscall=1",
+                  "GINUX_FIXTURE: proc-thread-self-exe-open=1",
+                  "GINUX_FIXTURE: proc-own-exe-open=1",
                   "GINUX_FIXTURE: proc-self-statx=0",
                   "GINUX_FIXTURE: proc-self-statx-mode=32768",
                   "GINUX_FIXTURE: proc-self-fstatat=0",
                   "GINUX_FIXTURE: proc-self-fstatat-mode=32768"]
               and "operation=proc.process.read" not in out
-              and len(refusals) == 2
+              and len(refusals) == 3
               and all("path=/proc" in line for line in refusals)
-              and any("path=/proc/2/statm " in line for line in refusals), code, out)
+              and any("path=/proc/2/statm " in line for line in refusals)
+              and any("path=/proc/2/exe " in line for line in refusals), code, out)
 
         # A thread that creates and waits for a process child, the way Rust's
         # `Command` does inside a rustc codegen thread. The child belongs to
