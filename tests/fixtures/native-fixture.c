@@ -1582,6 +1582,23 @@ long native_fixture_main(const word *stack)
         return 0;
     }
     case 'c': {
+        if (scenario[1] == 'a') {
+            /* Catalog 1002 exact-allows lstat, sched_getaffinity and
+             * sigaltstack through `syscall.*`. The mode-3 native decision
+             * table must mediate them instead of answering ENOSYS: lstat's
+             * path is snapshotted by the caller path policy, and the other
+             * two have no path. */
+            char stat[144];
+            word mask[16];
+            struct { word sp; int flags; word size; } alt = {0};
+            long lstat = call3(6, (word)"/scenario", (word)stat, 0);
+            long affinity = call3(204, 0, sizeof mask, (word)mask);
+            long sigalt = call3(131, 0, (word)&alt, 0);
+            print_result("GINUX_FIXTURE: catalog-lstat=", lstat == 0);
+            print_result("GINUX_FIXTURE: catalog-getaffinity=", affinity > 0);
+            print_result("GINUX_FIXTURE: catalog-sigaltstack=", sigalt == 0);
+            return 0;
+        }
         if (scenario[1] == 'h') {
             /* child-lifetime-loop: 5000 sequential child processes, each
              * exiting immediately. At most one child is live at a time, so

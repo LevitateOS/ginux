@@ -124,7 +124,8 @@ pub const fn decide_systemd(syscall: u64, shared_network: bool) -> Decision {
         63 | 92 | 93 | 94 | 109 | 112 | 121 | 124 | 153 | 165 | 166 | 260 | SYS_GETPRIORITY
         | SYS_SETPRIORITY | SYS_GETTID | SYS_SETUID | SYS_SETGID | SYS_SETREUID | SYS_SETREGID
         | SYS_SETGROUPS | SYS_SETRESUID | SYS_SETRESGID | SYS_REBOOT => Action::Emulate,
-        7
+        6
+        | 7
         | 15
         | 16
         | 18
@@ -163,10 +164,12 @@ pub const fn decide_systemd(syscall: u64, shared_network: bool) -> Decision {
         | 190
         | 193
         | 128
+        | 131
         | 133
         | 135
         | 196
         | 199
+        | 204
         | 213
         | 228
         | 230
@@ -268,7 +271,7 @@ pub const fn systemd_surface(syscall: u64, shared_network: bool) -> BalancedSurf
             | SYS_SETRESGID
     ) {
         BalancedSurface::VirtualIdentity
-    } else if matches!(syscall, 137 | 138 | 193 | SYS_READLINKAT) {
+    } else if matches!(syscall, 6 | 137 | 138 | 193 | SYS_READLINKAT) {
         BalancedSurface::ImageRead
     } else if matches!(
         syscall,
@@ -294,8 +297,10 @@ pub const fn systemd_surface(syscall: u64, shared_network: bool) -> BalancedSurf
             | 125
             | 126
             | 128
+            | 131
             | 135
             | 157
+            | 204
             | 213
             | 228
             | 230
@@ -2109,6 +2114,28 @@ mod tests {
         assert_eq!(decide_balanced(62).action, Action::Deny(38));
         assert_eq!(decide_balanced(435).action, Action::Deny(38));
         assert_eq!(decide_balanced(247).action, Action::Deny(38));
+    }
+
+    #[test]
+    fn configured_catalog_signal_and_affinity_calls_are_mediated_natively() {
+        // Catalog 1002 adds these through `syscall.*`, but they are not on the
+        // balanced surface. Without a mode-3 arm the decision table answered
+        // them with ENOSYS after the contract had exact-allowed them, which
+        // broke a Rust toolchain's `tool-crate` build.
+        for syscall in [SYS_LSTAT, 131, 204] {
+            assert_eq!(decide_systemd(syscall, false).action, Action::Mediate);
+        }
+        assert_eq!(
+            systemd_surface(SYS_LSTAT, false),
+            BalancedSurface::ImageRead
+        );
+        assert_eq!(systemd_surface(131, false), BalancedSurface::Task);
+        assert_eq!(systemd_surface(204, false), BalancedSurface::Task);
+        // Catalog 2 still has no rule for them, so the balanced surface
+        // remains the native balanced policy and the contract still denies.
+        for syscall in [SYS_LSTAT, 131, 204] {
+            assert_eq!(decide_balanced(syscall).action, Action::Deny(38));
+        }
     }
 
     #[test]

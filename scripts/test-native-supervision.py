@@ -55,6 +55,14 @@ proc_read = ["/"]
 sys_read = ["/"]
 """)
 
+        # Catalog 1002 is Recipe's configured namespace. It adds lstat,
+        # sched_getaffinity and sigaltstack to the base catalog, and a
+        # `syscall.*` allow must admit them for a Rust toolchain to run.
+        catalog = work / "catalog.toml"
+        catalog.write_text(configured.read_text().replace("catalog = 2", "catalog = 1002"))
+        if "catalog = 1002" not in catalog.read_text():
+            raise RuntimeError("catalog 1002 was not selected")
+
         def run(scenario, instance=config, stdin=None, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, configured_launch=False, timeout=30, **options):
             (root / "scenario").write_text(scenario)
@@ -186,6 +194,19 @@ sys_read = ["/"]
             "GINUX_FIXTURE: gettid=1", "GINUX_FIXTURE: futex_lock_pi=-1",
             "GINUX_FIXTURE: pi_word=0", "GINUX_FIXTURE: futex_lock_pi_flags=-1",
             "GINUX_FIXTURE: pi_flags_word=0"] and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
+
+        # Catalog 1002 exact-allows lstat, sched_getaffinity and sigaltstack
+        # through `syscall.*`. Before the native decision table carried these
+        # arms, the contract admitted them and the supervisor still answered
+        # ENOSYS, which broke rustc's `tool-crate` build. lstat still runs
+        # through the caller pathname snapshot; the other two carry no path.
+        code, out = run("catalog", catalog, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("catalog 1002 signal and affinity calls are mediated",
+              code == 0 and fixture == [
+                  "GINUX_FIXTURE: catalog-lstat=1",
+                  "GINUX_FIXTURE: catalog-getaffinity=1",
+                  "GINUX_FIXTURE: catalog-sigaltstack=1"], code, out)
 
         code, out = run("ysinfo")
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
