@@ -3,10 +3,12 @@
 import os
 import array
 import fcntl
+import pty
 import resource
 import socket
 import stat
 import threading
+import tty
 from pathlib import Path
 import shutil
 import subprocess
@@ -63,6 +65,28 @@ sys_read = ["/"]
         if "catalog = 1002" not in catalog.read_text():
             raise RuntimeError("catalog 1002 was not selected")
 
+        # Recipe's build base grants `syscall.*`, the console, and the other
+        # semantic families, but not the refined `ioctl.tty.get_winsize`. A
+        # terminal-size query is a read-only console request and must still
+        # reach the kernel on the standard streams.
+        recipe_allow = ('allow = ["syscall.*", "filesystem.path.read", '
+                        '"filesystem.path.write", "device.console.read", '
+                        '"device.console.write", "time.clock.read", '
+                        '"signal.virtual.deliver", "credential.virtual.set", '
+                        '"memory.virtual.manage"]')
+        recipe_contract = work / "recipe-contract.toml"
+        # Only the top-level `[contract]` allow becomes Recipe's build base;
+        # Recipe emits no `[contract.syscalls]` grant, so the refined
+        # `ioctl.tty.get_winsize` stays at its default deny while `syscall.*`
+        # admits `syscall.ioctl`.
+        recipe = catalog.read_text().replace('allow = ["*"]', recipe_allow, 1)
+        recipe = recipe.replace('allow = ["*"]\ndeny = []', 'allow = []\ndeny = []')
+        recipe_contract.write_text(recipe)
+        if recipe_allow not in recipe_contract.read_text():
+            raise RuntimeError("the Recipe build-base allow was not installed")
+        if 'allow = ["*"]' in recipe_contract.read_text():
+            raise RuntimeError("the Recipe contract still grants every syscall")
+
         def run(scenario, instance=config, stdin=None, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, configured_launch=False, timeout=30, **options):
             (root / "scenario").write_text(scenario)
@@ -79,6 +103,42 @@ sys_read = ["/"]
             if not ok:
                 raise RuntimeError(f"{name}: exit={code}\n{output}")
             print(f"PASS native {name}")
+
+        def run_pty(scenario, instance, timeout=30):
+            """Run a configured instance with a pty on stdin, stdout and stderr.
+
+            The fixture's winsize queries need a real terminal on every
+            standard stream, and the audit plus fixture output are drained
+            while the instance runs so the pty buffer cannot block it."""
+            master, slave = pty.openpty()
+            tty.setraw(slave)
+            (root / "scenario").write_text(scenario)
+            proc = subprocess.Popen(
+                [str(work / "ginux"), "native", str(instance), str(root), "configured"],
+                stdin=slave, stdout=slave, stderr=slave)
+            os.close(slave)
+            output = []
+
+            def drain():
+                while True:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    output.append(chunk)
+
+            reader = threading.Thread(target=drain)
+            reader.start()
+            try:
+                code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                code = proc.wait()
+            reader.join(timeout=5)
+            os.close(master)
+            return code, b"".join(output).decode(errors="replace")
 
         # Gate 11 direct dispatch must preserve explicit denial in both modes.
         for dispatch in ("selective", "paranoid"):
@@ -175,6 +235,20 @@ sys_read = ["/"]
               and all(f"GINUX_FIXTURE: {name}=-1\n" in out for name in
                       ("fioasync", "fiosetown", "siocspgrp", "high-fioasync"))
               and "GINUX_FIXTURE: tcgets=-9\n" in out, code, out)
+
+        # Recipe's build base grants `syscall.*` and the console but not
+        # `ioctl.tty.get_winsize`. The refined operation's default deny must
+        # not override the granted ioctl for a read-only query on a terminal:
+        # before the console classification it answered ENOSYS (-38), which
+        # broke rustc's first spawn in the `tool-crate` build.
+        code, out = run_pty("q-winsize", recipe_contract)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("native winsize query on the standard streams reaches the terminal",
+              code == 0 and fixture == [
+                  "GINUX_FIXTURE: winsize-stdin=0",
+                  "GINUX_FIXTURE: winsize-stdout=0",
+                  "GINUX_FIXTURE: winsize-stderr=0",
+                  "GINUX_FIXTURE: winsize-alias=0"], code, out)
 
         # The thread identity matches the virtual pid: set_tid_address returns
         # it instead of the host tid, and PI futexes, which would store the

@@ -137,6 +137,7 @@ const PTRACE_PEEKDATA: usize = 2;
 const SYS_IOCTL_HOST: usize = 16;
 const TIOCSCTTY: u64 = 0x540e;
 const TIOCGPGRP: u64 = 0x540f;
+const TIOCGWINSZ: u64 = 0x5413;
 const TIOCSPGRP: u64 = 0x5410;
 const SYS_MMAP_HOST: usize = 9;
 const SYS_FUTEX_HOST: usize = 202;
@@ -9203,6 +9204,21 @@ fn supervise_native(
         // reuse exactly like the underlying Linux file description.
         let descriptor_table = &descriptor_tables[task.descriptor_table];
         let on_console = native_fd_contains(&descriptor_table.console_fds, registers.rdi as usize);
+        // A terminal-size query is a read-only console request. Recipe's build
+        // base grants `syscall.*` and the console, not this refined operation,
+        // so the refined operation's default deny would otherwise override the
+        // granted ioctl and answer ENOSYS. Decide a query on a console, a
+        // standard stream or a descriptor that names no file (a pipe, socket
+        // or terminal) as the console read it is; a regular file keeps the
+        // refined rule, as does an explicit grant or denial of it.
+        let winsize_console = syscall == SYS_IOCTL_HOST as u64
+            && registers.rsi as u32 == TIOCGWINSZ as u32
+            && (on_console
+                || registers.rdi < 3
+                || !native_fd_names_file(host_pid, registers.rdi as u32 as usize))
+            && contract
+                .operation_rule("ioctl.tty.get_winsize")
+                .is_some_and(|rule| rule.provenance == ginux_contract::Provenance::DefaultDeny);
         let semantic_operation = if mode == 3 && syscall == 257 {
             if tracee_string_starts_with(host_pid, registers.rsi as usize, b"/proc") {
                 Some("proc.process.read")
@@ -9218,6 +9234,8 @@ fn supervise_native(
             } else {
                 Some("filesystem.path.read")
             }
+        } else if winsize_console {
+            Some("device.console.read")
         } else if matches!(syscall, 0 | 17 | 19 | 295 | 327) && on_console {
             Some("device.console.read")
         } else if matches!(syscall, 1 | 18 | 20 | 296 | 328) && on_console {

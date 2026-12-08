@@ -2753,11 +2753,12 @@ mod tests {
         for operation in CONFIGURED_OPERATIONS {
             let number = operation.abi_number.unwrap();
             assert!(original.syscall_rule(number).is_none());
+            // Catalog 2 default-denies the addition. The shared mode-3
+            // dispatch table may carry an arm for it because configured
+            // launch needs one, but the contract denial is applied before
+            // dispatch, so only catalog 1002 admits it.
+            assert_eq!(original.syscall_action(number), Action::Deny(38));
             assert_eq!(configured.syscall_action(number), Action::Mediate);
-            assert_eq!(
-                ginux_core::decide_systemd(number, true).action,
-                ginux_core::Action::Deny(38)
-            );
         }
         for (old, new) in original.rules().iter().zip(configured.rules()) {
             assert_eq!(old.operation.id, new.operation.id);
@@ -3050,21 +3051,35 @@ mod tests {
     fn systemd_dispatch_and_catalog_are_consistent() {
         for number in 0..=512 {
             let implementation = ginux_core::decide_systemd(number, true).action;
-            let catalog = CATALOG
+            let base = CATALOG
                 .iter()
                 .find(|operation| operation.abi_number == Some(number));
-            match (implementation, catalog) {
-                (ginux_core::Action::Deny(_), None) => {}
-                (ginux_core::Action::Emulate, Some(operation)) => {
+            let configured = CONFIGURED_OPERATIONS
+                .iter()
+                .find(|operation| operation.abi_number == Some(number));
+            match (implementation, base, configured) {
+                (ginux_core::Action::Deny(_), None, _) => {}
+                (ginux_core::Action::Emulate, Some(operation), _) => {
                     assert_eq!(operation.action, Action::Emulate, "syscall {number}");
                 }
-                (ginux_core::Action::Mediate, Some(operation)) => {
+                (ginux_core::Action::Mediate, Some(operation), _) => {
                     assert_eq!(operation.action, Action::Mediate, "syscall {number}");
                 }
-                (ginux_core::Action::Deny(errno), Some(operation)) => {
+                (ginux_core::Action::Deny(errno), Some(operation), _) => {
                     assert_eq!(operation.action, Action::Deny(errno), "syscall {number}");
                 }
-                (_, None) => panic!("implemented syscall {number} is missing from the catalog"),
+                // The mode-3 table is shared with configured launch. A
+                // non-deny arm for a catalog-1002 addition is documented
+                // there while catalog 2 still denies it.
+                (ginux_core::Action::Emulate, None, Some(operation)) => {
+                    assert_eq!(operation.action, Action::Emulate, "syscall {number}");
+                }
+                (ginux_core::Action::Mediate, None, Some(operation)) => {
+                    assert_eq!(operation.action, Action::Mediate, "syscall {number}");
+                }
+                (_, None, None) => {
+                    panic!("implemented syscall {number} is missing from the catalog")
+                }
             }
         }
     }

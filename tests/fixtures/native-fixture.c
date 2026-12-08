@@ -796,6 +796,24 @@ long native_fixture_main(const word *stack)
         return 0;
     }
     case 'q': {
+        if (scenario[1] == '-') {
+            /* A terminal-size query is read-only and must reach the kernel on
+             * every standard stream, including an alias of one, even when the
+             * contract grants `syscall.*` and the console but not the refined
+             * `ioctl.tty.get_winsize`. The harness runs this on a pty. */
+            unsigned short window[4];
+            print_result("GINUX_FIXTURE: winsize-stdin=",
+                         call3(16, 0, 0x5413, (word)window));
+            print_result("GINUX_FIXTURE: winsize-stdout=",
+                         call3(16, 1, 0x5413, (word)window));
+            print_result("GINUX_FIXTURE: winsize-stderr=",
+                         call3(16, 2, 0x5413, (word)window));
+            print_result("GINUX_FIXTURE: winsize-alias=",
+                         call3(33, 1, 3, 0) == 3
+                             ? call3(16, 3, 0x5413, (word)window)
+                             : -1);
+            return 0;
+        }
         print_result("GINUX_FIXTURE: fioasync=", call3(16, -1, 0x5452, 0));
         print_result("GINUX_FIXTURE: fiosetown=", call3(16, -1, 0x8901, 0));
         print_result("GINUX_FIXTURE: siocspgrp=", call3(16, -1, 0x8902, 0));
