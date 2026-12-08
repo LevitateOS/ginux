@@ -297,6 +297,25 @@ sys_read = ["/"]
                   "GINUX_FIXTURE: thread-spawn-wait=1",
                   "GINUX_FIXTURE: thread-spawn-status=0"], code, out)
 
+        # getcwd answers the caller's own cwd inside the instance root, and its
+        # buffer size cannot overrun anything: the kernel writes at most
+        # PATH_MAX bytes and answers ERANGE for less. `char cwd[PATH_MAX + 1]`
+        # (4097), libiberty's `getpwd` guess, is the canonical idiom. Capping
+        # the size at PATH_MAX denied it with EPERM; binutils' `as -g` (run
+        # with a cleared environment, so its $PWD shortcut fails) then
+        # dereferenced the NULL, which ended the `tool-crate` build in strlen.
+        code, out = run("$", recipe_contract, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("native getcwd serves the caller's own instance directory",
+              code == 0 and fixture == [
+                  "GINUX_FIXTURE: getcwd-created=1",
+                  "GINUX_FIXTURE: getcwd-entered=0",
+                  "GINUX_FIXTURE: getcwd-path-max=14",
+                  "GINUX_FIXTURE: getcwd-path=/tmp/deep/dir",
+                  "GINUX_FIXTURE: getcwd-large=14",
+                  "GINUX_FIXTURE: getcwd-short=-34",
+                  "GINUX_FIXTURE: getcwd-null=-1"], code, out)
+
         # A thread killed out of a reported ptrace stop by its own group's
         # exit: exit_group SIGKILLs every thread of the group, including one
         # whose stop the supervisor has already been told about and not yet

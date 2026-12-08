@@ -3409,6 +3409,40 @@ long native_fixture_main(const word *stack)
         print("GINUX_FIXTURE: exit-group-threads=PASS\n");
         return 0;
     }
+    case '$': {
+        /* getcwd is the caller's own working directory inside the instance
+         * root: the kernel writes at most PATH_MAX bytes and answers ERANGE
+         * for a shorter buffer, so the size cannot overrun the caller's
+         * buffer. `char cwd[PATH_MAX + 1]` (4097) is the canonical idiom and
+         * what libiberty's getpwd asks for; rejecting it with EPERM made
+         * binutils' `as -g` (whose caller cleared $PWD) dereference the NULL
+         * its getcwd returned. The path must be the instance's own, never the
+         * host directory that backs it. */
+        char path[8193];
+        long created = call3(83, (word)"/tmp/deep", 0700, 0);
+        long nested = call3(83, (word)"/tmp/deep/dir", 0700, 0);
+        long entered = call3(80, (word)"/tmp/deep/dir", 0, 0);
+        print_result("GINUX_FIXTURE: getcwd-created=",
+                     (created == 0 || created == -17) && (nested == 0 || nested == -17));
+        print_result("GINUX_FIXTURE: getcwd-entered=", entered);
+        long length = call3(79, (word)path, 4097, 0);
+        print_result("GINUX_FIXTURE: getcwd-path-max=", length);
+        if (length > 0 && length < (long)sizeof path) {
+            /* One write per line: the supervisor's audit records share stderr,
+             * and a path split over writes could be read apart from its label. */
+            static char line[64];
+            const char *label = "GINUX_FIXTURE: getcwd-path=";
+            word used = 0;
+            while (*label) line[used++] = *label++;
+            for (long at = 0; at < length - 1; ++at) line[used++] = path[at];
+            line[used++] = '\n';
+            call3(1, 1, (word)line, used);
+        }
+        print_result("GINUX_FIXTURE: getcwd-large=", call3(79, (word)path, 8192, 0));
+        print_result("GINUX_FIXTURE: getcwd-short=", call3(79, (word)path, 1, 0));
+        print_result("GINUX_FIXTURE: getcwd-null=", call3(79, 0, 4096, 0));
+        return 0;
+    }
     default:
         return 81;
     }

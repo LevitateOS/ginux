@@ -12996,7 +12996,13 @@ fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> 
             98 => {
                 (registers.rdi <= 1 || registers.rdi == u64::from(u32::MAX)) && registers.rsi != 0
             }
-            79 => registers.rdi != 0 && registers.rsi <= 4096,
+            // The kernel writes the caller's own cwd into the buffer, at most
+            // PATH_MAX bytes, and answers ERANGE when the buffer is smaller:
+            // the size cannot make it write past what the caller handed over.
+            // `char cwd[PATH_MAX + 1]` (4097) is the canonical idiom (libiberty's
+            // getpwd asks for MAXPATHLEN + 1), and capping it at PATH_MAX
+            // denied the call, after which `as -g` dereferenced its NULL.
+            79 => registers.rdi != 0,
             81 | 306 => registers.rdi < INSTANCE_NULL_FD as u64,
             280 => {
                 (registers.rdi as u32 == (-100i32) as u32
