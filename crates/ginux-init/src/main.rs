@@ -4113,6 +4113,44 @@ fn native_virtual_kernel_path(
     }
 }
 
+/// The virtual kernel path a stat-family call acts on. With `AT_EMPTY_PATH`
+/// and an empty pathname the call acts on `dirfd` itself, so the virtual
+/// descriptor's own path answers it. The generic resolver would instead join
+/// the descriptor path with a separator and leave the leaf dangling
+/// (`/proc/self/statm/`), which names nothing, so a statx or newfstatat of the
+/// caller's own virtual descriptor failed with ENOENT where a real procfs
+/// succeeds. A pathname that is not empty, or a call without AT_EMPTY_PATH,
+/// keeps the existing resolution unchanged.
+fn native_virtual_kernel_stat_path(
+    host_pid: usize,
+    directory_fd: i64,
+    address: usize,
+    empty_path: bool,
+    entries: &[NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
+    output: &mut [u8; 192],
+) -> Option<usize> {
+    if empty_path && tracee_string_equals(host_pid, address, b"") {
+        let descriptor = native_virtual_kernel_fd(entries, host_pid, directory_fd)?;
+        let length = descriptor.path_len;
+        output[..length].copy_from_slice(&descriptor.path[..length]);
+        return Some(length);
+    }
+    native_virtual_kernel_path(host_pid, directory_fd, address, entries, output)
+}
+
+/// The process a task belongs to. Children are the process's children, not
+/// the creating thread's: Linux lets any thread of the group reap them, and
+/// SIGCHLD belongs to the group. Comparing a child's parent against the
+/// waiting task's own pid only matched the thread-group leader, so a worker
+/// thread that spawned and waited for a child (Rust's `Command` inside a
+/// rustc codegen thread) saw ECHILD for a child that existed.
+fn native_task_process(processes: &ProcessTable<128>, virtual_id: TaskId) -> u32 {
+    processes
+        .view(virtual_id)
+        .map(|view| view.tgid)
+        .unwrap_or(virtual_id.pid)
+}
+
 /// Whether a canonical path names the caller's own process entry. `/proc/self`
 /// is the tracee's own task, not another task in the instance: reading it is a
 /// plain read of the caller's own process data. Every other `/proc/<pid>`
@@ -6863,7 +6901,7 @@ fn supervise_native(
             task.clone_call.sigchld |= tasks.iter().flatten().any(|candidate| {
                 !candidate.tracing
                     && processes.view(candidate.virtual_id).is_ok_and(|view| {
-                        view.parent == task.virtual_id.pid
+                        view.parent == native_task_process(&processes, task.virtual_id)
                             && matches!(view.state, TaskState::Exited(_) | TaskState::Signaled(_))
                     })
             });
@@ -6882,7 +6920,7 @@ fn supervise_native(
             let reportable_child = tasks.iter().flatten().any(|candidate| {
                 !candidate.tracing
                     && processes.view(candidate.virtual_id).is_ok_and(|view| {
-                        view.parent == task.virtual_id.pid
+                        view.parent == native_task_process(&processes, task.virtual_id)
                             && matches!(view.state, TaskState::Exited(_) | TaskState::Signaled(_))
                     })
             });
@@ -9285,7 +9323,23 @@ fn supervise_native(
                     &virtual_kernel_fds,
                     &mut virtual_path,
                 ),
-                257 | 258 | 262 | 263 | 267 | 269 | 332 | 439 => native_virtual_kernel_path(
+                262 => native_virtual_kernel_stat_path(
+                    host_pid,
+                    registers.rdi as i32 as i64,
+                    registers.rsi as usize,
+                    registers.r10 & AT_EMPTY_PATH != 0,
+                    &virtual_kernel_fds,
+                    &mut virtual_path,
+                ),
+                332 => native_virtual_kernel_stat_path(
+                    host_pid,
+                    registers.rdi as i32 as i64,
+                    registers.rsi as usize,
+                    registers.rdx & AT_EMPTY_PATH != 0,
+                    &virtual_kernel_fds,
+                    &mut virtual_path,
+                ),
+                257 | 258 | 263 | 267 | 269 | 439 => native_virtual_kernel_path(
                     host_pid,
                     registers.rdi as i32 as i64,
                     registers.rsi as usize,
@@ -12471,11 +12525,12 @@ fn supervise_native(
                         registers.rdi = u64::MAX;
                     } else if selector > 0 {
                         let selected = selector as u32;
+                        let process = native_task_process(&processes, task.virtual_id);
                         let target = tasks.iter().flatten().find(|candidate| {
                             candidate.virtual_id.pid == selected
                                 && processes
                                     .view(candidate.virtual_id)
-                                    .is_ok_and(|view| view.parent == task.virtual_id.pid)
+                                    .is_ok_and(|view| view.parent == process)
                         });
                         let Some(target) = target else {
                             write_all(b"mediate surface=task-wait result=-");

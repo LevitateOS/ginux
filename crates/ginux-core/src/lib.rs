@@ -133,6 +133,8 @@ pub const fn decide_systemd(syscall: u64, shared_network: bool) -> Decision {
         | 25
         | 32
         | 33
+        | 45
+        | 53
         | 56
         | 57
         | 58
@@ -280,6 +282,8 @@ pub const fn systemd_surface(syscall: u64, shared_network: bool) -> BalancedSurf
             | 24
             | 32
             | 33
+            | 45
+            | 53
             | 56
             | 57
             | 58
@@ -2134,6 +2138,30 @@ mod tests {
         // Catalog 2 still has no rule for them, so the balanced surface
         // remains the native balanced policy and the contract still denies.
         for syscall in [SYS_LSTAT, 131, 204] {
+            assert_eq!(decide_balanced(syscall).action, Action::Deny(38));
+        }
+    }
+
+    #[test]
+    fn native_socketpair_is_a_local_pair_not_a_network_operation() {
+        // `socketpair(AF_UNIX, SOCK_SEQPACKET)` is the unnamed connected pair
+        // std's `Command` uses for its CLOEXEC/pidfd status pipe on Linux, the
+        // path rustc takes to spawn its linker. It names no address and can
+        // reach no host network: it is a local channel like `pipe2` (293).
+        // The decision table omitted it and the balanced-surface fallback
+        // answered ENOSYS after the contract had exact-allowed `syscall.*`,
+        // so every fork-based spawn failed with "Function not implemented".
+        // Reading that pair is `recvfrom` (45), the read half of the same
+        // local channel: a write-only admission still failed at the first
+        // status read.
+        for syscall in [45, 53] {
+            assert_eq!(decide_systemd(syscall, false).action, Action::Mediate);
+            assert_eq!(systemd_surface(syscall, false), BalancedSurface::Task);
+            // With the shared network backend both keep their network surface.
+            assert_eq!(decide_systemd(syscall, true).action, Action::Mediate);
+            assert_eq!(systemd_surface(syscall, true), BalancedSurface::Network);
+            // The balanced contract has no local-channel surface and still
+            // denies, so this widens only the native decision table.
             assert_eq!(decide_balanced(syscall).action, Action::Deny(38));
         }
     }

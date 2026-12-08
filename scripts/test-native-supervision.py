@@ -269,11 +269,27 @@ sys_read = ["/"]
                   "GINUX_FIXTURE: proc-self-maps=1",
                   "GINUX_FIXTURE: proc-self-cgroup=1",
                   "GINUX_FIXTURE: proc-other=-2",
-                  "GINUX_FIXTURE: proc-other-indirect=-2"]
+                  "GINUX_FIXTURE: proc-other-indirect=-2",
+                  "GINUX_FIXTURE: proc-self-statx=0",
+                  "GINUX_FIXTURE: proc-self-statx-mode=32768",
+                  "GINUX_FIXTURE: proc-self-fstatat=0",
+                  "GINUX_FIXTURE: proc-self-fstatat-mode=32768"]
               and "operation=proc.process.read" not in out
               and len(refusals) == 2
               and all("path=/proc" in line for line in refusals)
               and any("path=/proc/2/statm " in line for line in refusals), code, out)
+
+        # A thread that creates and waits for a process child, the way Rust's
+        # `Command` does inside a rustc codegen thread. The child belongs to
+        # the thread group, so the wait must find it from any thread of the
+        # group; comparing against the calling thread's own pid answered
+        # ECHILD for a child that existed.
+        code, out = run("tspawn", recipe_contract, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("native thread wait finds its process child",
+              code == 0 and fixture == [
+                  "GINUX_FIXTURE: thread-spawn-wait=1",
+                  "GINUX_FIXTURE: thread-spawn-status=0"], code, out)
 
         # rustc also reads /sys/fs/cgroup/cpu.max to size its parallelism.
         # That is a read of the instance's own virtual cgroup view, not a

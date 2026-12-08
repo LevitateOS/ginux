@@ -143,6 +143,8 @@ static int bytes_equal(const char *left, const char *right, word count)
 }
 
 static volatile long thread_open_result = -1000;
+static volatile long thread_spawn_wait = -1000;
+static volatile long thread_spawn_status = -1;
 
 /* A CLONE_THREAD child that opens PATH read-only, stores the result in
  * thread_open_result and exits. */
@@ -846,6 +848,32 @@ long native_fixture_main(const word *stack)
             }
             print_result("GINUX_FIXTURE: thread-exit-loop=", created);
             return created == 200 ? 0 : 1;
+        }
+        if (scenario[1] == 's') {
+            /* A thread-group member creates a process child and waits for it
+             * with wait4. The child's parent is the process, not the creating
+             * thread: the wait must find it from inside the thread. Rust's
+             * `Command` spawns and waits this way inside rustc's codegen
+             * threads; comparing against the thread's own pid answered ECHILD
+             * for a child that existed. */
+            static char thread_stack[1 << 16] __attribute__((aligned(16)));
+            static char child_stack[1 << 16] __attribute__((aligned(16)));
+            const word thread = 0x50f00; /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM */
+            long tid = call5(56, thread, (word)(thread_stack + sizeof thread_stack), 0, 0, 0);
+            if (tid == 0) {
+                long pid = call5(56, 0x4111 /* VM|VFORK|SIGCHLD */,
+                                 (word)(child_stack + sizeof child_stack), 0, 0, 0);
+                if (pid == 0) call3(60, 0, 0, 0);
+                int status = 0;
+                long waited = pid < 0 ? pid : call4(61, pid, (word)&status, 0, 0);
+                thread_spawn_status = status;
+                thread_spawn_wait = waited;
+                call3(60, 0, 0, 0);
+            }
+            while (thread_spawn_wait == -1000) __asm__ volatile("pause");
+            print_result("GINUX_FIXTURE: thread-spawn-wait=", thread_spawn_wait > 0);
+            print_result("GINUX_FIXTURE: thread-spawn-status=", thread_spawn_status);
+            return thread_spawn_wait > 0 && thread_spawn_status == 0 ? 0 : 1;
         }
         /* A plain SIGTRAP stop between syscalls; uname stays denied before and
          * after it unless supervision has lost track of entry and exit stops. */
@@ -1563,6 +1591,29 @@ long native_fixture_main(const word *stack)
                          call4(257, (word)-100, (word)"/proc/2/statm", 0, 0));
             print_result("GINUX_FIXTURE: proc-other-indirect=",
                          call4(257, (word)-100, (word)"/proc/self/../2/statm", 0, 0));
+            /* The stat-family calls on a virtual descriptor act on the
+             * descriptor's file, as a real procfs does: statx and newfstatat
+             * with AT_EMPTY_PATH must report the same regular read-only file
+             * fstat does, not ENOENT for a path the descriptor does not name.
+             * Rust's File::metadata issues exactly this statx on its own
+             * /proc/self/statm. */
+            unsigned int st[36], sx[64];
+            for (int at = 0; at < 36; ++at) st[at] = 0;
+            for (int at = 0; at < 64; ++at) sx[at] = 0;
+            long statm = call4(257, (word)-100, (word)"/proc/self/statm", 0, 0);
+            long statx_result = statm < 0
+                                    ? statm
+                                    : call5(332, statm, (word)"",
+                                            0x1000 /* AT_EMPTY_PATH */,
+                                            0x7ff /* STATX_BASIC_STATS */, (word)sx);
+            long fstatat_result =
+                statm < 0 ? statm
+                          : call4(262, statm, (word)"", (word)st, 0x1000 /* AT_EMPTY_PATH */);
+            if (statm >= 0) call3(3, statm, 0, 0);
+            print_result("GINUX_FIXTURE: proc-self-statx=", statx_result);
+            print_result("GINUX_FIXTURE: proc-self-statx-mode=", sx[7] & 0170000);
+            print_result("GINUX_FIXTURE: proc-self-fstatat=", fstatat_result);
+            print_result("GINUX_FIXTURE: proc-self-fstatat-mode=", st[6] & 0170000);
             return 0;
         }
         if (scenario[1] == 'o') {
