@@ -1384,6 +1384,13 @@ long native_fixture_main(const word *stack)
                      call4(280, allowed, (word)"", (word)stamp, 0x1000));
         print_result("GINUX_FIXTURE: metadata-utimensat-symlink-itself-allowed=",
                      call4(280, -100, (word)"/via-link", (word)stamp, 0x100 /* AT_SYMLINK_NOFOLLOW */));
+        /* fchmodat takes three arguments; r10 is not one of them and glibc
+         * leaves it dirty, so a dirty r10 must not refuse the mode change.
+         * fchmodat2 does take flags in r10, and an unknown one is still refused. */
+        print_result("GINUX_FIXTURE: metadata-fchmodat-dirty-r10-allowed=",
+                     call4(268, -100 /* AT_FDCWD */, (word)"/allowed", 0640, 0xdeadbeef));
+        print_result("GINUX_FIXTURE: metadata-fchmodat2-dirty-r10-denied=",
+                     call4(452, -100 /* AT_FDCWD */, (word)"/allowed", 0640, 0xdeadbeef));
         /* fchmodat2(fd, "", mode, AT_EMPTY_PATH) acts on the descriptor's file. */
         print_result("GINUX_FIXTURE: metadata-fchmodat2-empty-denied=",
                      call4(452, denied, (word)"", 0600, 0x1000));

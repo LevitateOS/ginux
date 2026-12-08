@@ -12656,10 +12656,7 @@ fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> 
             293 => registers.rdi != 0 && registers.rsi & !(0x8_0000 | 0x800) == 0,
             ginux_core::SYS_CLOSE_RANGE => true,
             268 => {
-                instance_dirfd(registers.rdi)
-                    && registers.rsi != 0
-                    && registers.rdx & !0o7777 == 0
-                    && registers.r10 & !(0x100 | 0x400 | 0x800 | 0x1000) == 0
+                instance_dirfd(registers.rdi) && registers.rsi != 0 && registers.rdx & !0o7777 == 0
             }
             452 => {
                 instance_dirfd(registers.rdi)
