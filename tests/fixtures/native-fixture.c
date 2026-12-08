@@ -2497,6 +2497,41 @@ long native_fixture_main(const word *stack)
         return 0;
     }
     case 'F': {
+        if (scenario[1] == '1') {
+            /* `pipe` (22) is the legacy spelling of `pipe2` (293): the one
+             * argument is the int[2] destination and there are no flags. The
+             * supervisor must mediate it as the same task pipe, so the pair
+             * carries data, is tracked for close, and starts without
+             * close-on-exec whatever stale value rsi holds (the O_CLOEXEC bit
+             * is deliberately set in it). */
+            int fds[2] = {-1, -1};
+            char buffer[8] = {0};
+            const char payload[] = "legacy";
+            long created = call3(22, (word)fds, 0xdeadbeef /* not a flags word */, 0);
+            long flags = created == 0
+                         ? call3(72, fds[0], 1 /* F_GETFD */, 0)
+                               | call3(72, fds[1], 1, 0)
+                         : -1;
+            long wrote = created == 0 ? call3(1, fds[1], (word)payload, 6) : created;
+            long read = wrote == 6 ? call3(0, fds[0], (word)buffer, sizeof buffer) : wrote;
+            long matched = read == 6;
+            for (word at = 0; matched && at < 6; ++at)
+                matched = buffer[at] == payload[at];
+            long closed = created == 0
+                          && call3(3, fds[0], 0, 0) == 0
+                          && call3(3, fds[1], 0, 0) == 0
+                          && call3(72, fds[0], 1 /* F_GETFD */, 0) == -9
+                          && call3(72, fds[1], 1, 0) == -9;
+            print_result("GINUX_FIXTURE: pipe=", created);
+            print_result("GINUX_FIXTURE: pipe-fds=",
+                         created == 0 && fds[0] >= 0 && fds[1] >= 0 && fds[0] != fds[1]);
+            print_result("GINUX_FIXTURE: pipe-flags=", flags);
+            print_result("GINUX_FIXTURE: pipe-write=", wrote);
+            print_result("GINUX_FIXTURE: pipe-read=", read);
+            print_result("GINUX_FIXTURE: pipe-data=", matched);
+            print_result("GINUX_FIXTURE: pipe-close=", closed);
+            return 0;
+        }
         /* Pipe descriptor tracking follows the host descriptor table: a
          * pipe a CLONE_FILES child closes is closed for its creator too, a
          * file duplicated over a pipe end replaces it, a pipe end duplicated

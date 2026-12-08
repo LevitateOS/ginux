@@ -3525,7 +3525,9 @@ struct NativeSupervisorTask {
     descriptor_table: usize,
     // Table whose mutation barrier this task currently owns, or usize::MAX.
     descriptor_barrier: usize,
-    pipe2_address: usize,
+    // Destination of an in-flight `pipe` (22) or `pipe2` (293): the pair the
+    // host wrote there is mirrored into `pipe_fds` at the exit stop.
+    pipefd_address: usize,
     pending_socket_duplicate: i16,
     pending_socket_cloexec: bool,
     pending_socket_family: u16,
@@ -3741,6 +3743,7 @@ fn native_descriptor_barrier_syscall(syscall: u64) -> bool {
             | 280
             | 292
             | 293
+            | SYS_PIPE
             | 299
             | 316
             | 332
@@ -6375,7 +6378,7 @@ fn supervise_native(
         pending_reopen_truncate: -1,
         descriptor_table: 0,
         descriptor_barrier: usize::MAX,
-        pipe2_address: 0,
+        pipefd_address: 0,
         pending_socket_duplicate: 0,
         pending_socket_cloexec: false,
         pending_socket_family: 0,
@@ -6783,7 +6786,7 @@ fn supervise_native(
                 pending_reopen_truncate: -1,
                 descriptor_table,
                 descriptor_barrier: usize::MAX,
-                pipe2_address: 0,
+                pipefd_address: 0,
                 pending_socket_duplicate: 0,
                 pending_socket_cloexec: false,
                 pending_socket_family: 0,
@@ -8237,16 +8240,23 @@ fn supervise_native(
                 }
                 task.pending_getsockname = 0;
             }
-            if task.syscall == 293 && registers.rax as i64 == 0 && task.pipe2_address != 0 {
-                let read_fd = read_tracee_u32(host_pid, task.pipe2_address);
-                let write_fd = read_tracee_u32(host_pid, task.pipe2_address + 4);
+            if matches!(task.syscall, SYS_PIPE | SYS_PIPE2)
+                && registers.rax as i64 == 0
+                && task.pipefd_address != 0
+            {
+                let read_fd = read_tracee_u32(host_pid, task.pipefd_address);
+                let write_fd = read_tracee_u32(host_pid, task.pipefd_address + 4);
                 let Some((read_fd, write_fd)) = read_fd.zip(write_fd) else {
-                    native_fail(instance, pid, b"native pipe2 descriptor read failed");
+                    native_fail(instance, pid, b"native pipe descriptor read failed");
                 };
+                // `pipe` has no flags argument: rsi is not an input, so both
+                // ends start without close-on-exec, exactly as the kernel made
+                // them. `pipe2` mirrors its validated O_CLOEXEC onto the pair.
+                let cloexec = task.syscall == SYS_PIPE2 && registers.rsi & O_CLOEXEC != 0;
                 let table = &mut descriptor_tables[task.descriptor_table];
                 for pipe_fd in [read_fd as usize, write_fd as usize] {
                     native_fd_set(&mut table.pipe_fds, pipe_fd);
-                    native_fd_assign(&mut table.cloexec, pipe_fd, registers.rsi & O_CLOEXEC != 0);
+                    native_fd_assign(&mut table.cloexec, pipe_fd, cloexec);
                 }
             }
             if task.syscall == ginux_core::SYS_CLOSE_RANGE && registers.rax as i64 == 0 {
@@ -8360,7 +8370,7 @@ fn supervise_native(
             task.translated_rdi = 0;
             task.wait_status = 0;
             task.waitid_info = 0;
-            task.pipe2_address = 0;
+            task.pipefd_address = 0;
             task.pending_socket_family = 0;
             task.pending_socket_type = 0;
             task.pending_getsockname = 0;
@@ -9525,6 +9535,13 @@ fn supervise_native(
             // fchmodat is chmod's directory-fd spelling; catalog 2 has no
             // separate operation for it.
             90
+        } else if mode == 3 && syscall == SYS_PIPE && contract.syscall_rule(SYS_PIPE).is_none() {
+            // `pipe` is `pipe2`'s legacy spelling with no flags; catalog 2
+            // (owned by upstream Gate 11) has only `pipe2`, and a shell that
+            // issues the plain call would otherwise be denied before the
+            // handler. A catalog that carries its own `pipe` (the configured
+            // 1002 namespace) keeps that rule instead.
+            SYS_PIPE2
         } else {
             syscall
         };
@@ -12152,12 +12169,12 @@ fn supervise_native(
                     native_fail(instance, pid, b"native virtual device open failed");
                 }
             }
-            Action::Mediate if mode == 3 && syscall == 293 => {
+            Action::Mediate if mode == 3 && matches!(syscall, SYS_PIPE | SYS_PIPE2) => {
                 line(b"mediate surface=task-pipe result=pending");
-                task.pipe2_address = registers.rdi as usize;
+                task.pipefd_address = registers.rdi as usize;
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native pipe2 resume failed");
+                    native_fail(instance, pid, b"native pipe resume failed");
                 }
             }
             Action::Mediate if virtual_inotify_watch => {
@@ -12959,7 +12976,10 @@ fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> 
         match syscall {
             ginux_core::SYS_PIDFD_OPEN => registers.rdi > 0 && registers.rsi == 0,
             299 => registers.rdx <= 16,
-            293 => registers.rdi != 0 && registers.rsi & !(0x8_0000 | 0x800) == 0,
+            // `pipe` takes only the destination; `pipe2` additionally takes
+            // the flags the mirror can represent (O_CLOEXEC, O_NONBLOCK).
+            SYS_PIPE => registers.rdi != 0,
+            SYS_PIPE2 => registers.rdi != 0 && registers.rsi & !(0x8_0000 | 0x800) == 0,
             ginux_core::SYS_CLOSE_RANGE => true,
             268 => {
                 instance_dirfd(registers.rdi) && registers.rsi != 0 && registers.rdx & !0o7777 == 0

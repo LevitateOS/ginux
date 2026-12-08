@@ -4,6 +4,7 @@ pub const SYS_WRITE: u64 = 1;
 pub const SYS_STAT: u64 = 4;
 pub const SYS_LSTAT: u64 = 6;
 pub const SYS_READV: u64 = 19;
+pub const SYS_PIPE: u64 = 22;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_FORK: u64 = 57;
 pub const SYS_EXIT: u64 = 60;
@@ -202,6 +203,7 @@ pub const fn decide_systemd(syscall: u64, shared_network: bool) -> Decision {
         | 292
         | 293
         | 294
+        | SYS_PIPE
         | 317
         | SYS_MEMFD_CREATE
         | SYS_PIDFD_SEND_SIGNAL
@@ -326,6 +328,7 @@ pub const fn systemd_surface(syscall: u64, shared_network: bool) -> BalancedSurf
             | 292
             | 293
             | 294
+            | SYS_PIPE
             | 317
             | SYS_PIDFD_SEND_SIGNAL
             | SYS_PIDFD_OPEN
@@ -1998,6 +2001,12 @@ mod tests {
         assert_eq!(systemd_surface(292, true), BalancedSurface::Task);
         assert_eq!(decide_systemd(293, true).action, Action::Mediate);
         assert_eq!(systemd_surface(293, true), BalancedSurface::Task);
+        // `pipe` (22) is the legacy spelling of `pipe2` (293) without flags;
+        // the native systemd lane mediates it as the same task pipe. The
+        // balanced surface still denies it, so this widens only that table.
+        assert_eq!(decide_systemd(SYS_PIPE, true).action, Action::Mediate);
+        assert_eq!(systemd_surface(SYS_PIPE, true), BalancedSurface::Task);
+        assert_eq!(decide_balanced(SYS_PIPE).action, Action::Deny(38));
         assert_eq!(decide_systemd(32, true).action, Action::Mediate);
         assert_eq!(systemd_surface(32, true), BalancedSurface::Task);
         assert_eq!(decide_systemd(33, true).action, Action::Mediate);

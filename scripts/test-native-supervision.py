@@ -897,6 +897,24 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                                   "GINUX_FIXTURE: exec-dropped-console=0",
                                   "GINUX_FIXTURE: exec-kept-console=4"], code, out)
 
+        # `pipe` (22) is the legacy `pipe2` without flags. Busybox's `sh` and
+        # Acorn's desktop-app builds issue it, while catalog 2 only lists
+        # `pipe2` (293); the supervisor must mediate it as the same task pipe
+        # rather than denying it with ENOSYS and leaving the pair unwritten.
+        # The fixture passes a stale non-flags rsi to prove it is not read.
+        code, out = run("F1-pipe-legacy", systemd_config)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("legacy pipe(22) is mediated as a task pipe", code == 0
+              and fixture == ["GINUX_FIXTURE: pipe=0",
+                              "GINUX_FIXTURE: pipe-fds=1",
+                              "GINUX_FIXTURE: pipe-flags=0",
+                              "GINUX_FIXTURE: pipe-write=6",
+                              "GINUX_FIXTURE: pipe-read=6",
+                              "GINUX_FIXTURE: pipe-data=1",
+                              "GINUX_FIXTURE: pipe-close=1"]
+              and out.count("surface=task-pipe ") == 3
+              and "syscall=22 action=deny" not in out, code, out)
+
         # Pipe descriptor tracking follows the host descriptor table too:
         # pipes a CLONE_FILES child closes, pipe ends a dup2 replaces and
         # close-on-exec pipes an exec drops leave it, a pipe end dup2 copies
