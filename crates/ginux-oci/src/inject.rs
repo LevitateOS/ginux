@@ -5,10 +5,11 @@
 //! other processes running as that identity may still change it while the injection runs. The
 //! stream is caller-controlled. Therefore:
 //!
-//! - when started as root the process first becomes the root's owner (as `export-tree` does),
-//!   which is the workload's host identity: uid/gid 65534 for a root caller, the caller's own
-//!   ids for any other caller. Every created object then belongs to the workload identity and a
-//!   resolver mistake can only write where that identity could write itself;
+//! - when started as root the process first becomes the root's owner, which is the workload's
+//!   host identity: uid/gid 65534 for a root caller, the caller's own ids for any other caller.
+//!   Every created object then belongs to the workload identity and a resolver mistake can only
+//!   write where that identity could write itself (the exporter does not do this: a mixed-owner
+//!   build output cannot be read by one unprivileged identity, so it reads as root);
 //! - every lookup is descriptor-relative through `openat2(2)`, pinned below the parent
 //!   descriptor, with no symbolic links in any component, no magic links and no mount
 //!   crossings; every descended directory is checked to be a real directory;

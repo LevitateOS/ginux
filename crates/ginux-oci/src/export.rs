@@ -1,17 +1,23 @@
 //! `export-tree`: one tar stream of named directories below an instance root.
 //!
-//! The root is writable by an untrusted identity (the workload's host identity) that may change
-//! it while the export runs. Therefore every lookup is descriptor-relative through `openat2(2)`
-//! with resolution pinned below the parent descriptor, no symbolic links in any component, no
-//! magic links and no mount crossings; every opened object is checked against the inode that
-//! `fstatat(2)` reported for its name; only directories, regular files and symbolic links are
-//! exported (anything else fails without being opened); and when started as root the process
-//! first becomes the root directory's owner, which is the workload's host identity. A root
-//! caller's tracee runs as uid/gid 65534; any other caller's tracee runs as the caller's own
-//! ids inside a private user namespace, so that owner is not always 65534. Reading with the
-//! tree owner's ids lets the exporter read the 0600 and 0640 files the workload created; the
-//! resolution rules below still bound every lookup to the tree, so the identity change does not
-//! widen which paths can be read.
+//! The root is a build output that mixes owners: the instance root, files installed by a package
+//! manager and files the workload created are not necessarily the same uid, and some of those
+//! files are execute-only or owner-only. It is writable by an untrusted identity (the workload's
+//! host identity) that may change it while the export runs. Therefore every lookup is
+//! descriptor-relative through `openat2(2)` with resolution pinned below the parent descriptor,
+//! no symbolic links in any component, no magic links and no mount crossings; every opened
+//! object is checked against the inode that `fstatat(2)` reported for its name; and only
+//! directories, regular files and symbolic links are exported (anything else fails without
+//! being opened).
+//!
+//! The read runs as the identity the exporter started with, root included: there is no uid
+//! change. A mixed-owner tree cannot be exported by one unprivileged identity, because whichever
+//! single identity is chosen cannot read files owned by another, so a root caller keeps root for
+//! the walk and the tar stream. When root it also becomes non-dumpable and sets no-new-privileges
+//! where the kernel allows, so no other process of the workload can inspect or ptrace it; those
+//! steps are best effort and never fail the export. The resolution rules below bound every lookup
+//! to the tree, so keeping root does not widen which paths can be read: only the reader's uid
+//! differs from an unprivileged reader, not the set of names the walk may reach.
 
 use crate::{exit, ToolError};
 use std::ffi::{CStr, CString, OsString};
@@ -65,19 +71,19 @@ pub(crate) fn standard_output() -> Result<ManuallyDrop<File>, ToolError> {
 
 /// Writes the tar stream of the requested directories to `output`.
 ///
-/// `drop_identity` permits the switch to the root owner's uid/gid when the effective uid is 0;
-/// tests pass `false` so a test process running as root keeps its identity.
+/// `harden` permits the in-process hardening (non-dumpable, no-new-privileges) when the effective
+/// uid is 0; tests pass `false` so a root test process is not changed. The reader's identity is
+/// never changed: a mixed-owner tree needs the identity the process started with.
 pub fn export_tree<W: Write>(
     arguments: &[OsString],
     output: W,
-    drop_identity: bool,
+    harden: bool,
 ) -> Result<(), ToolError> {
     let request = parse(arguments)?;
-    let root = open_root(&request.root)?;
-    if drop_identity {
-        let owner = tree_owner(&root)?;
-        drop_privileges(owner.uid, owner.gid)?;
+    if harden {
+        harden_export();
     }
+    let root = open_root(&request.root)?;
     let mut walker = Walker {
         out: tar::Builder::new(BufWriter::with_capacity(COPY_BUFFER, output)),
         max_bytes: request.max_bytes,
@@ -323,6 +329,32 @@ pub(crate) fn same_inode(left: &libc::stat, right: &libc::stat) -> bool {
     left.st_dev == right.st_dev && left.st_ino == right.st_ino
 }
 
+/// Best-effort hardening for a root-run export that keeps root.
+///
+/// A mixed-owner build output cannot be read by one unprivileged identity, so the exporter stays
+/// root and only removes the ways another process could take its authority: it becomes
+/// non-dumpable (no ptrace, no `/proc` descriptor theft by the workload's identity) and sets
+/// no-new-privileges (nothing it could execute gains privileges). Each step is attempted and a
+/// refusal is ignored: failing the export over hardening alone would leave the tree unexportable
+/// for no security gain. No identity change is attempted, so there is no half-applied switch.
+fn harden_export() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    const OFF: libc::c_ulong = 0;
+    const ON: libc::c_ulong = 1;
+    const UNUSED: libc::c_ulong = 0;
+    // SAFETY: prctl with integer arguments.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, OFF, UNUSED, UNUSED, UNUSED);
+    }
+    // SAFETY: prctl with integer arguments.
+    unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, ON, UNUSED, UNUSED, UNUSED);
+    }
+}
+
 /// Host identity of the workload that owns the exported tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TreeOwner {
@@ -330,12 +362,12 @@ pub(crate) struct TreeOwner {
     pub(crate) gid: u32,
 }
 
-/// Reads the exported root's owner from its own descriptor.
+/// Reads the injected root's owner from its own descriptor.
 ///
 /// The launch model makes that owner the workload's host identity: a root caller's tracee runs
 /// as uid/gid 65534, while any other caller's tracee runs as the caller's own ids inside a
-/// private user namespace. Reading with the owner's identity is what lets the exporter read the
-/// 0600 and 0640 files the workload created.
+/// private user namespace. `inject-tree` creates what it writes as that identity, so a resolver
+/// mistake can only write where the workload could write itself.
 pub(crate) fn tree_owner(root: &OwnedFd) -> Result<TreeOwner, ToolError> {
     let status = stat_fd(root).map_err(|error| internal("unable to stat root", error))?;
     Ok(TreeOwner {
@@ -362,6 +394,9 @@ struct CapabilityData {
 /// owner, no capabilities, then set non-dumpable and no-new-privileges. Every step is verified;
 /// any failure stops. A root-owned tree keeps uid/gid 0, so that identity change is a no-op, but
 /// non-dumpable and no-new-privileges still apply.
+///
+/// `inject-tree` uses this so the members it creates belong to the workload. The exporter does
+/// not: a mixed-owner build output cannot be read by one unprivileged identity.
 pub(crate) fn drop_privileges(uid: u32, gid: u32) -> Result<(), ToolError> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
@@ -998,15 +1033,27 @@ mod tests {
     }
 
     #[test]
-    fn export_identity_is_the_root_owner() {
-        let tree = TempTree::new("owner");
+    fn export_reads_as_the_starting_identity() {
+        let tree = TempTree::new("identity");
         let root = tree.root();
         fs::create_dir_all(root.join("out")).unwrap();
         fs::write(root.join("out/secret"), b"owner only").unwrap();
         fs::set_permissions(root.join("out/secret"), fs::Permissions::from_mode(0o600)).unwrap();
-        // The selected identity is the root descriptor's own owner, not a fixed 65534. The
-        // actual uid change is not exercised here: it would replace the test process's
-        // identity and cannot be undone.
+        // SAFETY: geteuid has no preconditions.
+        let before = unsafe { libc::geteuid() };
+        // A 0600 file is part of the export because the reader keeps the identity it started
+        // with. A root test process stays root; nothing here changes the test process's ids.
+        let listed = members(&export(&root, WIDE, &["/out"]).unwrap());
+        let secret = listed
+            .iter()
+            .find(|member| member.path == b"out/secret")
+            .unwrap();
+        assert_eq!(secret.data, b"owner only");
+        assert_eq!(secret.mode, 0o600);
+        // SAFETY: geteuid has no preconditions.
+        assert_eq!(unsafe { libc::geteuid() }, before);
+        // `tree_owner` still names the identity `inject-tree` creates members as: the root
+        // descriptor's own owner, not a fixed 65534.
         let metadata = fs::metadata(&root).unwrap();
         let name = CString::new(root.as_os_str().as_bytes()).unwrap();
         let descriptor = open_root(&name).unwrap();
@@ -1017,15 +1064,42 @@ mod tests {
                 gid: metadata.gid(),
             }
         );
-        // A 0600 file owned by the root owner is part of the export. The process reads it with
-        // the owner's rights, exactly what `export-tree` keeps after the identity switch.
+    }
+
+    #[test]
+    fn mixed_owner_tree_exports_in_full() {
+        // A build output can hold files owned by another identity than the root: apk-installed
+        // files are execute-only or owner-only, so one unprivileged reader cannot reach them
+        // all. The exporter keeps its own identity (root when this test runs as root) and still
+        // reads every member.
+        let tree = TempTree::new("mixed-owner");
+        let root = tree.root();
+        let directory = root.join("out/bin");
+        fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("bbsuid");
+        fs::write(&file, b"execute only").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o711)).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let before = unsafe { libc::geteuid() };
+        if before == 0 {
+            // Give the file a different owner from the root, without touching any other uid:
+            // 65534 is the workload's host identity. A non-root run leaves the file owned by
+            // the test itself, which is still readable through the owner bits.
+            let name = CString::new(file.as_os_str().as_bytes()).unwrap();
+            // SAFETY: valid NUL-terminated path and plain uid/gid arguments.
+            assert_eq!(unsafe { libc::chown(name.as_ptr(), 65534, 65534) }, 0);
+            assert_ne!(fs::metadata(&root).unwrap().uid(), 65534);
+        }
         let listed = members(&export(&root, WIDE, &["/out"]).unwrap());
-        let secret = listed
+        let exported = listed
             .iter()
-            .find(|member| member.path == b"out/secret")
+            .find(|member| member.path == b"out/bin/bbsuid")
             .unwrap();
-        assert_eq!(secret.data, b"owner only");
-        assert_eq!(secret.mode, 0o600);
+        assert_eq!(exported.data, b"execute only");
+        assert_eq!(exported.mode, 0o711);
+        // The reader's identity is unchanged by the export, whatever it started as.
+        // SAFETY: geteuid has no preconditions.
+        assert_eq!(unsafe { libc::geteuid() }, before);
     }
 
     #[test]
