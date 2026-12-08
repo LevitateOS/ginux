@@ -8903,6 +8903,14 @@ fn supervise_native(
         } else {
             None
         };
+        // A target with no remaining name (an unnamed O_TMPFILE, or a file
+        // unlinked after it was opened) has no instance path to rewrite the
+        // source to: procfs marks its path " (deleted)", and the supervisor
+        // links the tracee's own descriptor instead
+        // (native_link_unlinked_tracee_fd_into_instance).
+        let linkat_fd_source_unlinked = linkat_fd_source_len.is_some_and(|length| {
+            length.is_some_and(|length| linkat_fd_source[..length].ends_with(b" (deleted)"))
+        });
         // Whether a descriptor argument is the console, which has no instance
         // path for the deny list to judge.
         let console_descriptor = |fd: u64| {
@@ -12012,7 +12020,8 @@ fn supervise_native(
                     && registers.rdi as u32 == (-100i32) as u32
                     && registers.rdx as u32 == (-100i32) as u32
                     && registers.r8 == 0x400
-                    && proc_link_source_fd.is_some() =>
+                    && proc_link_source_fd.is_some()
+                    && !linkat_fd_source_unlinked =>
             {
                 // A descriptor whose file is outside the instance root, such
                 // as an inherited standard stream, gets no name inside it:
@@ -12176,6 +12185,35 @@ fn supervise_native(
                         }
                         continue;
                     };
+                    // An inode with no remaining name (an unnamed O_TMPFILE,
+                    // or a file unlinked after it was opened) cannot be
+                    // linked by its instance path. The supervisor follows the
+                    // tracee's own descriptor at /proc/<pid>/fd/N into the
+                    // destination directory, which the policy already judged;
+                    // the source stays the workload's descriptor.
+                    if linkat_fd_source_unlinked && registers.r8 & 0x400 != 0 {
+                        let result = native_link_unlinked_tracee_fd_into_instance(
+                            host_pid,
+                            root_descriptor,
+                            proc_link_source_fd.unwrap_or(usize::MAX),
+                            registers.rdx,
+                            registers.r10 as usize,
+                        );
+                        write_all(b"emulate surface=virtual-proc-fd-link result=");
+                        write_i64(result);
+                        write_all(b"\n");
+                        registers.orig_rax = u64::MAX;
+                        task.awaiting_exit = true;
+                        task.override_exit = true;
+                        task.override_result = result;
+                        tasks[task_index] = Some(task);
+                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                            || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                        {
+                            native_fail(instance, pid, b"native unlinked fd link emulation failed");
+                        }
+                        continue;
+                    }
                     if task
                         .path_call
                         .install_translated_c_string(
@@ -14855,6 +14893,127 @@ fn native_link_tracee_fd_into_instance(
             source.as_ptr() as usize,
             parent as usize,
             destination[separator + 1..].as_ptr() as usize,
+            0x400,
+        ) as i64
+    };
+    let _ = unsafe { syscall1(SYS_CLOSE_HOST, parent as usize) };
+    result
+}
+
+/// Link a tracee descriptor whose inode has no remaining name — an unnamed
+/// O_TMPFILE, or a file unlinked while open — at the destination a
+/// `linkat(AT_FDCWD, "/proc/self/fd/N", newdirfd, name, AT_SYMLINK_FOLLOW)`
+/// asked for. The tracee's root has no /proc, so the supervisor follows
+/// `/proc/<host_pid>/fd/N` itself. Only an inode whose proc target lies under
+/// the instance root reaches here (native_link_instance_target), and the
+/// destination directory is resolved beneath the instance root, never through
+/// the supervisor's own paths (openat2 RESOLVE_IN_ROOT), before the new name
+/// is created there as linkat creates it (EEXIST when it is taken). The caller
+/// has already judged the source and the destination, and turns the result
+/// into the tracee's return value.
+#[inline(never)]
+fn native_link_unlinked_tracee_fd_into_instance(
+    host_pid: usize,
+    root_descriptor: usize,
+    source_fd: usize,
+    newdirfd: u64,
+    destination_address: usize,
+) -> i64 {
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let mut source = [0u8; 64];
+    let mut source_len = 0usize;
+    if native_buffer_append(&mut source, &mut source_len, b"/proc/").is_none()
+        || native_buffer_append_u32(
+            &mut source,
+            &mut source_len,
+            u32::try_from(host_pid).unwrap_or(u32::MAX),
+        )
+        .is_none()
+        || native_buffer_append(&mut source, &mut source_len, b"/fd/").is_none()
+        || native_buffer_append_u32(
+            &mut source,
+            &mut source_len,
+            u32::try_from(source_fd).unwrap_or(u32::MAX),
+        )
+        .is_none()
+        || source_len >= source.len()
+    {
+        return -EINVAL;
+    }
+    source[source_len] = 0;
+
+    // The destination as the tracee named it, relative to its dirfd or cwd
+    // and rooted at the instance root. `..` is applied by the walk below, not
+    // here.
+    let mut destination = [0u8; NATIVE_PATH_MAX];
+    let Some(destination_len) =
+        native_instance_path(host_pid, newdirfd, destination_address, &mut destination)
+    else {
+        return -EFAULT;
+    };
+    let Some(separator) = destination[..destination_len]
+        .iter()
+        .rposition(|byte| *byte == b'/')
+    else {
+        return -EINVAL;
+    };
+    let leaf = &destination[separator + 1..destination_len];
+    if leaf.is_empty() || leaf == b"." || leaf == b".." {
+        return -EINVAL;
+    }
+    let mut parent_path = [0u8; NATIVE_PATH_MAX];
+    let parent_len = if separator <= 1 {
+        parent_path[0] = b'.';
+        1
+    } else {
+        parent_path[..separator - 1].copy_from_slice(&destination[1..separator]);
+        separator - 1
+    };
+    parent_path[parent_len] = 0;
+    // Absolute links restart at the root and `..` stops there, as under the
+    // tracee's chroot; no magic link is followed.
+    let how = OpenHow {
+        // O_PATH | O_DIRECTORY | O_CLOEXEC
+        flags: 0x29_0000,
+        mode: 0,
+        // RESOLVE_NO_MAGICLINKS | RESOLVE_IN_ROOT
+        resolve: 0x02 | 0x10,
+    };
+    let mut parent = -11;
+    for _ in 0..3 {
+        parent = unsafe {
+            syscall4(
+                SYS_OPENAT2_HOST,
+                root_descriptor,
+                parent_path.as_ptr() as usize,
+                &how as *const OpenHow as usize,
+                core::mem::size_of::<OpenHow>(),
+            )
+        };
+        if parent != -11 {
+            break;
+        }
+    }
+    match parent {
+        -11 => return -EPERM,
+        -38 => return -18,
+        error if error < 0 => return error as i64,
+        _ => {}
+    }
+    let mut leaf_with_nul = [0u8; NATIVE_PATH_MAX];
+    leaf_with_nul[..leaf.len()].copy_from_slice(leaf);
+    let result = unsafe {
+        syscall5(
+            ginux_core::SYS_LINKAT as usize,
+            AT_FDCWD,
+            source.as_ptr() as usize,
+            parent as usize,
+            leaf_with_nul.as_ptr() as usize,
             0x400,
         ) as i64
     };

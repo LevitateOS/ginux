@@ -850,6 +850,7 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: propagate-link-escape=-40",
                               "GINUX_FIXTURE: propagate-link-dotdot=-1",
                               "GINUX_FIXTURE: propagate-link-tmpfile=0",
+                              "GINUX_FIXTURE: linkat-o-tmpfile-allowed=0",
                               "GINUX_FIXTURE: unix-bind-denied=-1",
                               "GINUX_FIXTURE: unix-bind-relative-denied=-1",
                               "GINUX_FIXTURE: unix-bind-allowed=0",
@@ -883,6 +884,7 @@ port_forwards = ["udp/lo/18083/18081"]'''))
               == (root / "tmp/allowed").stat().st_ino
               and not any(escape_scratch.iterdir())
               and (root / "run/systemd/propagate/tmpfile-link").is_file()
+              and (root / "tmp/o-tmpfile-link").is_file()
               and stat.S_ISSOCK((root / "tmp/allowed.sock").lstat().st_mode)
               and stat.S_ISSOCK((root / "tmp/pair.sock").lstat().st_mode), code, out)
 

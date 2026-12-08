@@ -2820,6 +2820,13 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: propagate-link-tmpfile=",
                      call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", tmpfile),
                            (word)-100, (word)"/run/systemd/propagate/tmpfile-link", 0x400));
+        /* An unnamed descriptor has no instance path to rewrite the
+         * /proc/self/fd/N source to; Ginux links the descriptor's own inode
+         * into the destination directory the call named. */
+        long unlinked_tmpfile = call4(2, (word)"/tmp", 020200002 /* O_TMPFILE|O_RDWR */, 0600, 0);
+        print_result("GINUX_FIXTURE: linkat-o-tmpfile-allowed=",
+                     call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", unlinked_tmpfile),
+                           tmp_directory, (word)"o-tmpfile-link", 0x400 /* AT_SYMLINK_FOLLOW */));
         /* Binding an AF_UNIX socket to a path creates its inode there: a
          * denied path, also relative to a denied cwd, is refused; an allowed
          * one is bound. */
