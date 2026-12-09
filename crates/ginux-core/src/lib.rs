@@ -23,8 +23,10 @@ pub const SYS_SETRESUID: u64 = 117;
 pub const SYS_SETRESGID: u64 = 119;
 pub const SYS_GETPPID: u64 = 110;
 pub const SYS_GETPGRP: u64 = 111;
+pub const SYS_TKILL: u64 = 200;
 pub const SYS_FUTEX: u64 = 202;
 pub const SYS_SET_TID_ADDRESS: u64 = 218;
+pub const SYS_TGKILL: u64 = 234;
 pub const SYS_GETPRIORITY: u64 = 140;
 pub const SYS_SETPRIORITY: u64 = 141;
 pub const SYS_REBOOT: u64 = 169;
@@ -207,6 +209,8 @@ pub const fn decide_systemd(syscall: u64, shared_network: bool) -> Decision {
         | SYS_PIPE
         | 317
         | SYS_MEMFD_CREATE
+        | SYS_TKILL
+        | SYS_TGKILL
         | SYS_PIDFD_SEND_SIGNAL
         | SYS_PIDFD_OPEN
         | 435
@@ -330,6 +334,8 @@ pub const fn systemd_surface(syscall: u64, shared_network: bool) -> BalancedSurf
             | 293
             | 294
             | SYS_PIPE
+            | SYS_TKILL
+            | SYS_TGKILL
             | 317
             | SYS_PIDFD_SEND_SIGNAL
             | SYS_PIDFD_OPEN
@@ -2150,6 +2156,24 @@ mod tests {
         // Catalog 2 still has no rule for them, so the balanced surface
         // remains the native balanced policy and the contract still denies.
         for syscall in [SYS_LSTAT, 131, 204] {
+            assert_eq!(decide_balanced(syscall).action, Action::Deny(38));
+        }
+    }
+
+    #[test]
+    fn configured_thread_directed_signals_are_mediated_natively() {
+        // Catalog 1002 exact-allows tkill/tgkill as same-process thread
+        // signals, but the mode-3 table had no arm and answered ENOSYS.
+        // musl's `__membarrier` fallback sends SIGSYNCCALL to every sibling
+        // with tkill and waits once per sibling for the handler, so a denied
+        // tkill deadlocks the dynamic linker while it installs new TLS.
+        for syscall in [SYS_TKILL, SYS_TGKILL] {
+            assert_eq!(decide_systemd(syscall, false).action, Action::Mediate);
+            assert_eq!(systemd_surface(syscall, false), BalancedSurface::Task);
+        }
+        // The balanced contract still has no thread-signal surface and keeps
+        // its existing denial.
+        for syscall in [SYS_TKILL, SYS_TGKILL] {
             assert_eq!(decide_balanced(syscall).action, Action::Deny(38));
         }
     }

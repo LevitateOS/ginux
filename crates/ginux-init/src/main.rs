@@ -3528,6 +3528,10 @@ struct NativeSupervisorTask {
     // Destination of an in-flight `pipe` (22) or `pipe2` (293): the pair the
     // host wrote there is mirrored into `pipe_fds` at the exit stop.
     pipefd_address: usize,
+    // A forked (non-shared-VM) child's `CLONE_CHILD_SETTID` cell: the host
+    // tid the kernel stored in the child's private copy becomes the virtual
+    // tid at the child's initial stop.
+    child_tid: usize,
     pending_socket_duplicate: i16,
     pending_socket_cloexec: bool,
     pending_socket_family: u16,
@@ -6418,6 +6422,7 @@ fn supervise_native(
         descriptor_table: 0,
         descriptor_barrier: usize::MAX,
         pipefd_address: 0,
+        child_tid: 0,
         pending_socket_duplicate: 0,
         pending_socket_cloexec: false,
         pending_socket_family: 0,
@@ -6692,7 +6697,11 @@ fn supervise_native(
             // every other creation is read once from the parent's registers
             // at the reporting stop (fork(2) reads 0). The same flags also
             // decide CLONE_FILES, for fork and vfork events too.
+            let mut parent_tid = 0usize;
+            let mut child_tid = 0usize;
             let clone_flags = if task.clone_call.phase == native_clone::Phase::Call {
+                parent_tid = task.clone_call.parent_tid() as usize;
+                child_tid = task.clone_call.child_tid() as usize;
                 task.clone_call.flags()
             } else {
                 let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
@@ -6701,6 +6710,12 @@ fn supervise_native(
                 }
                 let registers = unsafe { registers.assume_init() };
                 if registers.orig_rax == 56 {
+                    if registers.rdi & crate::process_hooks::CLONE_PARENT_SETTID != 0 {
+                        parent_tid = registers.rdx as usize;
+                    }
+                    if registers.rdi & crate::process_hooks::CLONE_CHILD_SETTID != 0 {
+                        child_tid = registers.r10 as usize;
+                    }
                     registers.rdi
                 } else {
                     0
@@ -6741,6 +6756,34 @@ fn supervise_native(
                     b"native virtual child failed: other process error",
                 ),
             };
+            // The kernel wrote the host tid into the clone tid cells. Thread
+            // identity inside the instance is the virtual tid, exactly as
+            // `gettid` and `set_tid_address` report it, so publish that value
+            // before the child or its siblings can run. A shared-VM child
+            // reads the parent's cell; a forked child's private copy is
+            // rewritten at its initial stop.
+            if parent_tid != 0 {
+                match store_tracee_tid(host_pid, parent_tid, child_virtual.pid) {
+                    Err(()) => native_fail(instance, pid, b"native parent tid store failed"),
+                    Ok(true) => {
+                        write_all(b"GINUX_NATIVE: parent-tid virtual-tid=");
+                        write_u64(child_virtual.pid as u64);
+                        write_all(b"\n");
+                    }
+                    Ok(false) => {}
+                }
+            }
+            if child_tid != 0 && clone_flags & crate::process_hooks::CLONE_VM != 0 {
+                match store_tracee_tid(host_pid, child_tid, child_virtual.pid) {
+                    Err(()) => native_fail(instance, pid, b"native child tid store failed"),
+                    Ok(true) => {
+                        write_all(b"GINUX_NATIVE: child-tid virtual-tid=");
+                        write_u64(child_virtual.pid as u64);
+                        write_all(b"\n");
+                    }
+                    Ok(false) => {}
+                }
+            }
             let child_view = processes.view(child_virtual).unwrap_or_else(|_| {
                 native_fail(instance, pid, b"native virtual child view failed")
             });
@@ -6826,6 +6869,11 @@ fn supervise_native(
                 descriptor_table,
                 descriptor_barrier: usize::MAX,
                 pipefd_address: 0,
+                child_tid: if clone_flags & crate::process_hooks::CLONE_VM == 0 {
+                    child_tid
+                } else {
+                    0
+                },
                 pending_socket_duplicate: 0,
                 pending_socket_cloexec: false,
                 pending_socket_family: 0,
@@ -6869,6 +6917,22 @@ fn supervise_native(
                     native_clone_start_child(child).unwrap_or_else(|| {
                         native_fail(instance, pid, b"native child clone cleanup failed")
                     });
+                    if child.child_tid != 0 {
+                        match store_tracee_tid(
+                            child_host_pid,
+                            child.child_tid,
+                            child.virtual_id.pid,
+                        ) {
+                            Err(()) => native_fail(instance, pid, b"native child tid store failed"),
+                            Ok(true) => {
+                                write_all(b"GINUX_NATIVE: child-tid virtual-tid=");
+                                write_u64(child.virtual_id.pid as u64);
+                                write_all(b"\n");
+                            }
+                            Ok(false) => {}
+                        }
+                        child.child_tid = 0;
+                    }
                 }
                 if ptrace(PTRACE_CONT, child_host_pid, 0, 0) < 0 {
                     native_fail(instance, pid, b"pending native child resume failed");
@@ -6998,6 +7062,18 @@ fn supervise_native(
             native_clone_start_child(&mut task).unwrap_or_else(|| {
                 native_fail(instance, pid, b"native child clone cleanup failed")
             });
+            if task.child_tid != 0 {
+                match store_tracee_tid(host_pid, task.child_tid, task.virtual_id.pid) {
+                    Err(()) => native_fail(instance, pid, b"native child tid store failed"),
+                    Ok(true) => {
+                        write_all(b"GINUX_NATIVE: child-tid virtual-tid=");
+                        write_u64(task.virtual_id.pid as u64);
+                        write_all(b"\n");
+                    }
+                    Ok(false) => {}
+                }
+                task.child_tid = 0;
+            }
             tasks[task_index] = Some(task);
             let _ = ptrace(PTRACE_SETOPTIONS, host_pid, 0, options);
             if ptrace(PTRACE_CONT, host_pid, 0, 0) < 0 {
@@ -11593,6 +11669,119 @@ fn supervise_native(
                 task.override_exit = false;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
                     native_fail(instance, pid, b"native lifecycle resume failed");
+                }
+            }
+            Action::Mediate
+                if mode == 3
+                    && matches!(syscall, ginux_core::SYS_TKILL | ginux_core::SYS_TGKILL) =>
+            {
+                // Thread-directed signals name virtual tids. A signal for a
+                // thread of the caller's own process runs as `tgkill` with
+                // the caller's own host thread group and the target's host
+                // thread, so the kernel itself refuses any thread outside
+                // that group; an id that is not a running task of this
+                // instance is ESRCH and never reaches the host. Other
+                // processes of the instance get only the `kill` subset.
+                let (tgid, tid, signal) = if syscall == ginux_core::SYS_TGKILL {
+                    (
+                        Some(registers.rdi as i32),
+                        registers.rsi as i32,
+                        registers.rdx,
+                    )
+                } else {
+                    (None, registers.rdi as i32, registers.rsi)
+                };
+                let delivery = if tid <= 0 || tgid.is_some_and(|tgid| tgid <= 0) {
+                    Err(-22i64)
+                } else {
+                    let target = processes
+                        .thread_signal_target(
+                            task.virtual_id,
+                            tgid.map(|tgid| tgid as u32),
+                            tid as u32,
+                        )
+                        .ok()
+                        .and_then(|(view, own)| {
+                            tasks
+                                .iter()
+                                .position(|candidate| {
+                                    candidate.as_ref().is_some_and(|candidate| {
+                                        candidate.tracing && candidate.virtual_id == view.id
+                                    })
+                                })
+                                .map(|index| (index, own))
+                        });
+                    match target {
+                        None => Err(-3i64),
+                        Some((target_index, own_process)) => {
+                            let target_host = tasks[target_index].as_ref().unwrap().host_pid;
+                            let default_stop = matches!(signal, 20..=22)
+                                && crate::task_signals::Signals::read(target_host)
+                                    .is_none_or(|signals| signals.default_action(signal as usize));
+                            match ginux_core::thread_signal(signal, own_process, default_stop) {
+                                ginux_core::ThreadSignal::Exists => Ok((0i64, None)),
+                                ginux_core::ThreadSignal::Refuse(errno) => Err(errno),
+                                ginux_core::ThreadSignal::Kill => {
+                                    let result =
+                                        unsafe { syscall2(SYS_KILL, target_host, SIGKILL) } as i64;
+                                    Ok((result, None))
+                                }
+                                ginux_core::ThreadSignal::Deliver => {
+                                    let Some((thread_group, _)) =
+                                        crate::tracee_io::native_identity(host_pid)
+                                    else {
+                                        native_fail(
+                                            instance,
+                                            pid,
+                                            b"native thread signal identity failed",
+                                        )
+                                    };
+                                    Ok((0, Some((thread_group, target_host))))
+                                }
+                            }
+                        }
+                    }
+                };
+                match delivery {
+                    Ok((_, Some((thread_group, target_host)))) => {
+                        write_all(b"mediate surface=own-process-thread-signal signal=");
+                        write_u64(signal);
+                        write_all(b"\n");
+                        registers.orig_rax = ginux_core::SYS_TGKILL;
+                        // The kernel preserves argument registers across a
+                        // syscall, so the caller may keep live values in
+                        // rdi/rsi/rdx that the original tkill never changed.
+                        // Restore them at the exit stop, exactly as the
+                        // device-argument replays do.
+                        task.pending_device_arguments =
+                            Some([registers.rdi, registers.rsi, registers.rdx]);
+                        registers.rdi = thread_group as u64;
+                        registers.rsi = target_host as u64;
+                        registers.rdx = signal;
+                        task.awaiting_exit = true;
+                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                            || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                        {
+                            native_fail(instance, pid, b"native thread signal translation failed");
+                        }
+                    }
+                    other => {
+                        let result = match other {
+                            Ok((result, _)) | Err(result) => result,
+                        };
+                        write_all(b"emulate surface=own-process-thread-signal result=");
+                        write_i64(result);
+                        write_all(b"\n");
+                        registers.orig_rax = u64::MAX;
+                        task.awaiting_exit = true;
+                        task.override_exit = true;
+                        task.override_result = result;
+                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                            || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                        {
+                            native_fail(instance, pid, b"native thread signal emulation failed");
+                        }
+                    }
                 }
             }
             Action::Mediate if mode == 3 && syscall == 62 => {

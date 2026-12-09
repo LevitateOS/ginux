@@ -571,8 +571,27 @@ sys_read = ["/"]
         check("detached and pidfd thread clone flags are accepted", code == 0 and fixture == [
             "GINUX_FIXTURE: clone-detached=1", "GINUX_FIXTURE: clone-detached-finished=1",
             "GINUX_FIXTURE: clone-detached-parent-tid=1",
+            "GINUX_FIXTURE: clone-detached-parent-tid-match=1",
             "GINUX_FIXTURE: clone-detached-ctid-clear=1", "GINUX_FIXTURE: clone-pidfd=1",
             "GINUX_FIXTURE: clone-pidfd-fd=1", "GINUX_FIXTURE: clone-pidfd-close=1"], code, out)
+        # musl's `__membarrier` fallback sends SIGSYNCCALL to every sibling
+        # with tkill and waits once per sibling for the handler's sem_post.
+        # tkill/tgkill must translate the virtual tid to the target host
+        # thread and deliver the signal; denying them (or leaving the host
+        # tid in the clone CLONE_PARENT_SETTID cell) makes that wait hang.
+        # tkill/tgkill are catalog-1002 additions; catalog 2 default-denies
+        # them, so the signal fallback needs the configured build base.
+        code, out = run("@thread-signal", catalog, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("thread-directed signals reach virtual siblings", code == 0 and fixture == [
+            "GINUX_FIXTURE: thread-signal-tkill0=0",
+            "GINUX_FIXTURE: thread-signal-tkill1=0",
+            "GINUX_FIXTURE: thread-signal-tgkill=0",
+            "GINUX_FIXTURE: thread-signal-self=0",
+            "GINUX_FIXTURE: thread-signal-bogus=-3",
+            "GINUX_FIXTURE: thread-signal-handled=4",
+            "GINUX_FIXTURE: thread-signal-parent-tid=1",
+            "GINUX_FIXTURE: thread-signal-virtual-tid=1"], code, out)
         # posix_spawn, as Rust's Command uses, creates its child with
         # clone(CLONE_VM|CLONE_VFORK|SIGCHLD), no CLONE_THREAD, then execs.
         # Those children are processes, not threads: each must be waitable

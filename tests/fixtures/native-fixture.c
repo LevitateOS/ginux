@@ -257,6 +257,48 @@ static void replay_signal_handler(int signal, void *info, void *context)
     ++replay_signal_context[0];
 }
 
+/* A CLONE_THREAD child that stores its virtual tid in *child_tid, then spins
+ * until *go is nonzero and exits. The parent_tid argument is the clone
+ * CLONE_PARENT_SETTID cell the caller passes in rdx. */
+long native_thread_record_tid(word flags, word stack, volatile long *parent_tid,
+                              volatile long *child_tid, volatile long *go);
+__asm__(".global native_thread_record_tid\n"
+        "native_thread_record_tid:\n"
+        "push %r12\n"
+        "push %r13\n"
+        "push %r14\n"
+        "mov %rdx, %r12\n"
+        "mov %rcx, %r13\n"
+        "mov %r8, %r14\n"
+        "xor %r10d, %r10d\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 2f\n"
+        "mov $186, %eax\n"
+        "syscall\n"
+        "mov %rax, (%r13)\n"
+        "1: mov (%r14), %rax\n"
+        "test %rax, %rax\n"
+        "jz 1b\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "2: pop %r14\n"
+        "pop %r13\n"
+        "pop %r12\n"
+        "ret\n");
+
+static volatile long thread_signals;
+
+static void thread_signal_handler(int signal)
+{
+    (void)signal;
+    __sync_fetch_and_add(&thread_signals, 1);
+}
+
 static void print_replay_signal(word caller_rdi, word caller_rsi)
 {
     print_result("GINUX_FIXTURE: replay-signal-handled=", replay_signal_context[0]);
@@ -907,12 +949,14 @@ long native_fixture_main(const word *stack)
             static volatile long detached_finished;
             static volatile long pidfd_finished;
             static volatile int detached_parent_tid;
+            static volatile int detached_child_tid;
             static volatile int detached_ctid;
             static volatile int pidfd_ctid;
             int pidfd = -1;
             long detached = call5(56, 0x7d0f00, (word)(detached_stack + sizeof detached_stack),
                                   (word)&detached_parent_tid, (word)&detached_ctid, 0);
             if (detached == 0) {
+                detached_child_tid = (int)call3(186, 0, 0, 0);
                 ++detached_finished;
                 call3(60, 0, 0, 0);
             }
@@ -924,6 +968,8 @@ long native_fixture_main(const word *stack)
             print_result("GINUX_FIXTURE: clone-detached=", detached > 0 ? 1 : detached);
             print_result("GINUX_FIXTURE: clone-detached-finished=", detached_finished == 1);
             print_result("GINUX_FIXTURE: clone-detached-parent-tid=", detached_parent_tid > 0);
+            print_result("GINUX_FIXTURE: clone-detached-parent-tid-match=",
+                         detached_parent_tid == detached_child_tid && detached_parent_tid < 1000);
             print_result("GINUX_FIXTURE: clone-detached-ctid-clear=", detached_ctid == 0);
             /* CLONE_PIDFD with CLONE_THREAD and no CLONE_PARENT_SETTID, the
              * only combination the kernel accepts: the pidfd descriptor is
@@ -984,6 +1030,59 @@ long native_fixture_main(const word *stack)
         }
         print_result("GINUX_FIXTURE: int80-fork=", pid);
         return 0;
+    }
+    case '@': {
+        /* Thread-directed signals name virtual tids, and musl's
+         * `__membarrier` fallback sends SIGSYNCCALL to every sibling and
+         * waits for each handler. A native lane that denies tkill leaves
+         * that wait forever. The parent_tid cells must also hold the virtual
+         * tid, or the workload's own pthread list carries host tids. */
+        struct { word handler, flags, restorer, mask; } action = {
+            (word)thread_signal_handler, 0x04000000 | 0x10000000,
+            (word)sigchld_restorer, 0};
+        static char stacks[2][1 << 16] __attribute__((aligned(16)));
+        static volatile long parent_tids[2], child_tids[2], go[2];
+        if (call4(13, 34, (word)&action, 0, 8) != 0) return 84;
+        for (int at = 0; at < 2; ++at) {
+            long created = native_thread_record_tid(
+                0x150f00 /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|PARENT_SETTID */,
+                (word)(stacks[at] + sizeof stacks[at]), &parent_tids[at],
+                &child_tids[at], &go[at]);
+            if (created <= 0) return 85;
+        }
+        for (int at = 0; at < 2; ++at)
+            for (volatile long spin = 0; child_tids[at] == 0 && spin < 20000000; ++spin)
+                __asm__ volatile("pause");
+        long tkill0 = call3(200, (word)parent_tids[0], 34, 0);
+        long tkill1 = call3(200, (word)parent_tids[1], 34, 0);
+        for (volatile long spin = 0; thread_signals < 2 && spin < 20000000; ++spin)
+            __asm__ volatile("pause");
+        long tgkill0 = call5(234, call3(39, 0, 0, 0), (word)parent_tids[0], 34, 0, 0);
+        for (volatile long spin = 0; thread_signals < 3 && spin < 20000000; ++spin)
+            __asm__ volatile("pause");
+        long self = call3(200, call3(186, 0, 0, 0), 34, 0);
+        for (volatile long spin = 0; thread_signals < 4 && spin < 20000000; ++spin)
+            __asm__ volatile("pause");
+        long bogus = call3(200, 0x7ffffff0, 34, 0);
+        go[0] = 1;
+        go[1] = 1;
+        print_result("GINUX_FIXTURE: thread-signal-tkill0=", tkill0);
+        print_result("GINUX_FIXTURE: thread-signal-tkill1=", tkill1);
+        print_result("GINUX_FIXTURE: thread-signal-tgkill=", tgkill0);
+        print_result("GINUX_FIXTURE: thread-signal-self=", self);
+        print_result("GINUX_FIXTURE: thread-signal-bogus=", bogus);
+        print_result("GINUX_FIXTURE: thread-signal-handled=", thread_signals);
+        print_result("GINUX_FIXTURE: thread-signal-parent-tid=",
+                     parent_tids[0] == child_tids[0] && parent_tids[1] == child_tids[1]);
+        print_result("GINUX_FIXTURE: thread-signal-virtual-tid=",
+                     parent_tids[0] > 0 && parent_tids[0] < 1000
+                         && parent_tids[1] > 0 && parent_tids[1] < 1000);
+        return tkill0 == 0 && tkill1 == 0 && tgkill0 == 0 && self == 0
+                       && bogus == -3 && thread_signals == 4
+                       && parent_tids[0] == child_tids[0]
+                       && parent_tids[1] == child_tids[1]
+                   ? 0
+                   : 1;
     }
     case 'v': {
         /* Thread identity: set_tid_address returns the caller's tid, which

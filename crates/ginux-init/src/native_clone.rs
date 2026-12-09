@@ -94,6 +94,12 @@ impl Pending {
     pub fn exit_signal(&self) -> u64 {
         u64::from_ne_bytes(self.args[32..40].try_into().unwrap())
     }
+    pub fn child_tid(&self) -> u64 {
+        u64::from_ne_bytes(self.args[16..24].try_into().unwrap())
+    }
+    pub fn parent_tid(&self) -> u64 {
+        u64::from_ne_bytes(self.args[24..32].try_into().unwrap())
+    }
     pub fn cgroup(&self) -> u64 {
         u64::from_ne_bytes(self.args[80..88].try_into().unwrap())
     }
