@@ -53,7 +53,9 @@ plain forms; `readlinkat` on `/dev` returns EINVAL as `readlink` does. A
 `readv` shares the 256 MiB request bound of one image read, summed over a
 snapshot of the caller's vectors; an array Linux itself rejects (more than
 1024 entries, a negative length or an unreadable array) keeps the kernel's
-EINVAL or EFAULT. Native policy and catalog membership are unchanged.
+EINVAL or EFAULT. The native systemd-contract lane mediates `readv` the same
+way, as the `read` it is and under the same bounds; catalog membership and the
+balanced surface are unchanged.
 
 Catalog 1002 also serves `preadv`, `preadv2`, `readahead`, `fadvise64`,
 `sendfile`, `copy_file_range` and every xattr call, each with no authority

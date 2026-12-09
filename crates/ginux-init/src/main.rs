@@ -12495,7 +12495,7 @@ fn supervise_native(
                     native_fail(instance, pid, b"native clone snapshot setup failed");
                 }
             }
-            Action::Mediate if native_arguments_allowed(syscall, &registers, mode) => {
+            Action::Mediate if native_arguments_allowed(host_pid, syscall, &registers, mode) => {
                 if cgroup_procs_path {
                     task.pending_cgroup_procs_open = true;
                 }
@@ -13078,7 +13078,7 @@ fn instance_dirfd(dirfd: u64) -> bool {
     dirfd as u32 == (-100i32) as u32 || dirfd < INSTANCE_NULL_FD as u64
 }
 
-fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> bool {
+fn native_arguments_allowed(pid: usize, syscall: u64, registers: &UserRegs, mode: usize) -> bool {
     if ginux_core::signal_driven_io(syscall, registers.rsi, registers.rdx) {
         return false;
     }
@@ -13124,6 +13124,23 @@ fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> 
                     && registers.rdx <= ginux_core::CONFIGURED_READ_BOUND
             }
             18 => registers.rdi < VIRTUAL_KERNEL_FD_BASE as u64 && registers.rdx <= 1024 * 1024,
+            // readv reads the caller's own descriptor into its vectors, as
+            // read does. The vectors stay in the caller's memory and the
+            // host executes the call in place, so only the descriptor, the
+            // kernel's vector count and the summed length are bounded: the
+            // same 256 MiB request bound as one native read, with the sum
+            // taken from a snapshot of the stopped caller's array. An array
+            // the kernel itself rejects keeps its own EFAULT or EINVAL.
+            19 => {
+                const UIO_MAXIOV: u64 = 1024;
+                registers.rdi < VIRTUAL_KERNEL_FD_BASE as u64
+                    && u64::from(registers.rdx as u32) <= UIO_MAXIOV
+                    && ginux_core::configured_vectors_allowed(crate::tracee_io::vector_total(
+                        pid,
+                        registers.rsi,
+                        registers.rdx,
+                    ))
+            }
             25 => {
                 registers.rsi <= 1024 * 1024 * 1024
                     && registers.rdx <= 1024 * 1024 * 1024

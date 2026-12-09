@@ -397,6 +397,23 @@ sys_read = ["/"]
                   "GINUX_FIXTURE: catalog-getaffinity=1",
                   "GINUX_FIXTURE: catalog-sigaltstack=1"], code, out)
 
+        # Catalog 1002 exact-allows `readv` too, and Alpine binutils `as`
+        # reads its assembly input with it. The native systemd-contract lane
+        # had no arm for 19 and answered ENOSYS after the contract admitted
+        # the call, so `as` failed with "Function not implemented". It is a
+        # read of the caller's own descriptor and must be mediated as `read`.
+        (root / "allowed").write_bytes(b"readv-two-iov")
+        code, out = run("readv", catalog, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("catalog 1002 readv is mediated as read",
+              code == 0 and fixture == [
+                  "GINUX_FIXTURE: readv-open=1",
+                  "GINUX_FIXTURE: readv=13",
+                  "GINUX_FIXTURE: readv-data=1",
+                  "GINUX_FIXTURE: readv-close=0"], code, out)
+        if "operation=syscall.readv policy-source=exact-allow" not in out:
+            raise RuntimeError(f"readv audit missing:\n{out}")
+
         code, out = run("ysinfo")
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("sysinfo is deterministic and private", code == 0 and fixture == [

@@ -1048,6 +1048,31 @@ long native_fixture_main(const word *stack)
         return 0;
     }
     case 'r': {
+        if (scenario[1] == 'e') {
+            /* readv of the caller's own regular file: Alpine binutils `as`
+             * reads its assembly input with readv (19). Before the native
+             * systemd-contract lane carried a readv arm, the contract
+             * exact-allowed the call and the supervisor still answered
+             * ENOSYS. Two vectors must arrive in order, the second continuing
+             * the first, and the result is their sum. */
+            struct { char *base; word length; } vectors[2];
+            static char first[4], second[9];
+            int status = 0;
+            long fd = call4(257, (word)-100, (word)"/allowed", 0, 0);
+            vectors[0].base = first;
+            vectors[0].length = sizeof first;
+            vectors[1].base = second;
+            vectors[1].length = sizeof second;
+            long count = fd < 0 ? fd : call3(19, fd, (word)vectors, 2);
+            print_result("GINUX_FIXTURE: readv-open=", fd >= 0);
+            print_result("GINUX_FIXTURE: readv=", count);
+            print_result("GINUX_FIXTURE: readv-data=",
+                         count == 13 && bytes_equal(first, "read", 4)
+                             && bytes_equal(second, "v-two-iov", 9));
+            if (fd >= 0) status = (int)call3(3, fd, 0, 0);
+            print_result("GINUX_FIXTURE: readv-close=", status);
+            return 0;
+        }
         static char random[512];
         print_result("GINUX_FIXTURE: getrandom=", call3(318, (word)random, sizeof random, 0));
         return 0;

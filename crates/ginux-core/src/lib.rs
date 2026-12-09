@@ -130,6 +130,7 @@ pub const fn decide_systemd(syscall: u64, shared_network: bool) -> Decision {
         | 15
         | 16
         | 18
+        | 19
         | 24
         | 25
         | 32
@@ -275,7 +276,7 @@ pub const fn systemd_surface(syscall: u64, shared_network: bool) -> BalancedSurf
             | SYS_SETRESGID
     ) {
         BalancedSurface::VirtualIdentity
-    } else if matches!(syscall, 6 | 137 | 138 | 193 | SYS_READLINKAT) {
+    } else if matches!(syscall, 6 | 137 | 138 | 193 | SYS_READLINKAT | SYS_READV) {
         BalancedSurface::ImageRead
     } else if matches!(
         syscall,
@@ -2151,6 +2152,26 @@ mod tests {
         for syscall in [SYS_LSTAT, 131, 204] {
             assert_eq!(decide_balanced(syscall).action, Action::Deny(38));
         }
+    }
+
+    #[test]
+    fn configured_vectored_read_is_mediated_natively() {
+        // Catalog 1002 exact-allows `readv` for musl stdio and for Alpine
+        // binutils `as`, but the mode-3 table had no arm and answered ENOSYS
+        // after the contract had allowed it. A readv reads the caller's own
+        // descriptor as `read` does, so the native systemd lane mediates it
+        // as an image read, not as a network call.
+        assert_eq!(decide_systemd(SYS_READV, false).action, Action::Mediate);
+        assert_eq!(decide_systemd(SYS_READV, true).action, Action::Mediate);
+        assert_eq!(
+            systemd_surface(SYS_READV, false),
+            BalancedSurface::ImageRead
+        );
+        assert_eq!(systemd_surface(SYS_READV, true), BalancedSurface::ImageRead);
+        // The balanced contract still has no vectored read surface, so this
+        // widens only the native decision table.
+        assert_eq!(balanced_surface(SYS_READV), BalancedSurface::Denied);
+        assert_eq!(decide_balanced(SYS_READV).action, Action::Deny(38));
     }
 
     #[test]
