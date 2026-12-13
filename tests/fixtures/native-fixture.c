@@ -1838,6 +1838,43 @@ long native_fixture_main(const word *stack)
         return 0;
     }
     case 'p': {
+        if (scenario[1] == 'w') {
+            /* pwrite-large: single pwrite64 calls above 1 MiB at a non-zero
+             * offset must write everything and read back intact; a request
+             * above the 256 MiB request bound is refused before the kernel
+             * sees it, so a bogus pointer gives the refusal, never EFAULT. */
+            static unsigned char out[4 * 1024 * 1024], in[4 * 1024 * 1024];
+            const word sizes[2] = {1024 * 1024 + 1, 4 * 1024 * 1024};
+            const char *const counts[2] = {"GINUX_FIXTURE: pwrite-1m-count=",
+                                           "GINUX_FIXTURE: pwrite-4m-count="};
+            const char *const data[2] = {"GINUX_FIXTURE: pwrite-1m-data=",
+                                         "GINUX_FIXTURE: pwrite-4m-data="};
+            for (word at = 0; at < sizeof out; ++at) out[at] = (unsigned char)(at * 31 + (at >> 8));
+            for (int trial = 0; trial < 2; ++trial) {
+                long fd = call3(2, (word)"/tmp/pwrite-large", 0x242, 0600);
+                long written = fd < 0 ? fd : call4(18, fd, (word)out, sizes[trial], 4096);
+                print_result(counts[trial], written);
+                long ok = written == (long)sizes[trial];
+                for (word got = 0; ok && got < sizes[trial];) {
+                    long step = call4(17, fd, (word)in + got, sizes[trial] - got, 4096 + got);
+                    if (step <= 0) { ok = 0; break; }
+                    got += step;
+                }
+                for (word at = 0; ok && at < sizes[trial]; ++at)
+                    if (in[at] != out[at]) ok = 0;
+                print_result(data[trial], ok);
+                if (fd >= 0) call3(3, fd, 0, 0);
+            }
+            long fd = call3(2, (word)"/tmp/pwrite-large", 0x2, 0);
+            /* Exactly at the bound the call reaches the kernel, which finds
+             * the bogus pointer. */
+            print_result("GINUX_FIXTURE: pwrite-at-bound=",
+                         fd < 0 ? fd : call4(18, fd, 1, 256UL * 1024 * 1024, 0));
+            print_result("GINUX_FIXTURE: pwrite-over-bound=",
+                         fd < 0 ? fd : call4(18, fd, 1, 256UL * 1024 * 1024 + 1, 0));
+            if (fd >= 0) call3(3, fd, 0, 0);
+            return 0;
+        }
         if (scenario[1] == 'r') {
             /* rustc reads its own /proc/self/statm, /proc/self/maps and
              * /proc/self/cgroup while starting a build script. The caller's

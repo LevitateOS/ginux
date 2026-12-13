@@ -570,7 +570,9 @@ pub const fn balanced_arguments_allowed(syscall: u64, arg0: u64, arg1: u64, arg2
 
 /// The finite request bound of one image read, in bytes: large enough to cover
 /// the largest toolchain executable a configured build may read in one pread.
-/// Configured launch and the native systemd-contract lane share this bound.
+/// Configured launch and the native systemd-contract lane share this bound,
+/// and the native lane applies it to one `pwrite64` as well, so a writer can
+/// emit a whole object file section in one call.
 pub const CONFIGURED_READ_BOUND: u64 = 256 * 1024 * 1024;
 
 /// Configured image reads have a separate finite request bound. Native callers

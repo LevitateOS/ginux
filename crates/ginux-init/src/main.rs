@@ -13327,7 +13327,13 @@ fn native_arguments_allowed(pid: usize, syscall: u64, registers: &UserRegs, mode
                 registers.rdi < VIRTUAL_KERNEL_FD_BASE as u64
                     && registers.rdx <= ginux_core::CONFIGURED_READ_BOUND
             }
-            18 => registers.rdi < VIRTUAL_KERNEL_FD_BASE as u64 && registers.rdx <= 1024 * 1024,
+            // The same request bound as a read: a writer may emit a whole
+            // section or object in one pwrite64. Anything larger is refused
+            // before its pointer is looked at.
+            18 => {
+                registers.rdi < VIRTUAL_KERNEL_FD_BASE as u64
+                    && registers.rdx <= ginux_core::CONFIGURED_READ_BOUND
+            }
             // readv reads the caller's own descriptor into its vectors, as
             // read does. The vectors stay in the caller's memory and the
             // host executes the call in place, so only the descriptor, the

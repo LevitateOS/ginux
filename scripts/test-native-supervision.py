@@ -577,6 +577,15 @@ sys_read = ["/"]
             "GINUX_FIXTURE: thread-clone-storm=4800",
             "GINUX_FIXTURE: thread-clone-storm-registers=1"]
               and "snapshot" not in out, code, out)
+        # One native pwrite64 is bounded by the same 256 MiB request bound as
+        # a read, not by 1 MiB: libelf writes a whole section in one call. A
+        # larger request is refused before the kernel sees its pointer.
+        code, out = run("pwrite-large", configured, timeout=120)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("native pwrite64 admits large requests up to the bound", code == 0 and fixture == [
+            "GINUX_FIXTURE: pwrite-1m-count=1048577", "GINUX_FIXTURE: pwrite-1m-data=1",
+            "GINUX_FIXTURE: pwrite-4m-count=4194304", "GINUX_FIXTURE: pwrite-4m-data=1",
+            "GINUX_FIXTURE: pwrite-at-bound=-14", "GINUX_FIXTURE: pwrite-over-bound=-1"], code, out)
         # The Recipe worker's first command-reader thread is a musl detached
         # pthread: clone(0x7d0f00), which carries the ignored CLONE_DETACHED
         # bit. The lane must accept the shape, and a CLONE_PIDFD thread (the
