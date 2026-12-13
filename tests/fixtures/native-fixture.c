@@ -409,6 +409,25 @@ __asm__(".global native_clone_spawn\n"
         "ud2\n"
         "1: ret\n");
 
+/* clone3(args, size) of a CLONE_THREAD child that, as its first act, stores the
+ * rdi and rsi it sees into the two words at rdx (the syscall ABI preserves
+ * every register but rax, rcx and r11) and exits. The caller gets the clone3
+ * result. */
+long native_clone3_thread_regs(void *args, word size, volatile word *seen);
+__asm__(".global native_clone3_thread_regs\n"
+        "native_clone3_thread_regs:\n"
+        "mov $435, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "mov %rdi, (%rdx)\n"
+        "mov %rsi, 8(%rdx)\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "1: ret\n");
+
 /* A CLONE_THREAD child that loops in getpid until its thread group is killed.
  * The group exit (exit_group in another thread, or a SIGKILL) ends this
  * thread even while its ptrace stop is reported and unhandled. */
@@ -910,6 +929,57 @@ long native_fixture_main(const word *stack)
             }
             print_result("GINUX_FIXTURE: thread-exit-loop=", created);
             return created == 200 ? 0 : 1;
+        }
+        if (scenario[1] == 'c') {
+            /* tclone-storm: bursts of raw clone3 thread creations from one
+             * thread, back to back. Every thread shares the caller's address
+             * space; each creation must return a positive tid however soon
+             * the previous child ran, and each child must start with the
+             * caller's own rdi and rsi. A stack is reused only after the
+             * kernel cleared its tid cell at the thread's exit. */
+            enum { BURST = 6, ROUNDS = 800 };
+            static char stacks[BURST][8192] __attribute__((aligned(16)));
+            static volatile word tid_cell[BURST];
+            static volatile word seen[BURST][2];
+            struct {
+                word flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls;
+            } args[BURST];
+            /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|PARENT_SETTID|CHILD_CLEARTID */
+            const word flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x100000 | 0x200000;
+            long created = 0, failed = 0, registers_ok = 1;
+            for (int slot = 0; slot < BURST; ++slot) {
+                args[slot].flags = flags;
+                args[slot].pidfd = 0;
+                args[slot].child_tid = args[slot].parent_tid = (word)&tid_cell[slot];
+                args[slot].exit_signal = 0;
+                args[slot].stack = (word)stacks[slot];
+                args[slot].stack_size = sizeof stacks[slot];
+                args[slot].tls = 0;
+            }
+            for (long round = 0; round < ROUNDS && !failed; ++round) {
+                for (int slot = 0; slot < BURST; ++slot) {
+                    tid_cell[slot] = 1;
+                    seen[slot][0] = seen[slot][1] = 0;
+                    long tid = native_clone3_thread_regs(&args[slot], sizeof args[slot],
+                                                         seen[slot]);
+                    if (tid <= 0) {
+                        print_result("GINUX_FIXTURE: thread-clone-storm-error=", tid);
+                        failed = 1;
+                        break;
+                    }
+                    ++created;
+                }
+                for (int slot = 0; slot < BURST; ++slot) {
+                    for (long spin = 0; tid_cell[slot] != 0 && spin < 400000000L; ++spin)
+                        __asm__ volatile("pause");
+                    if (tid_cell[slot] != 0) { failed = 1; continue; }
+                    if (seen[slot][0] != (word)&args[slot] || seen[slot][1] != sizeof args[slot])
+                        registers_ok = 0;
+                }
+            }
+            print_result("GINUX_FIXTURE: thread-clone-storm=", created);
+            print_result("GINUX_FIXTURE: thread-clone-storm-registers=", registers_ok);
+            return created == BURST * ROUNDS && registers_ok && !failed ? 0 : 1;
         }
         if (scenario[1] == 's') {
             /* A thread-group member creates a process child and waits for it

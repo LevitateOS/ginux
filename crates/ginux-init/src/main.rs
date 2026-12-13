@@ -7748,8 +7748,19 @@ fn supervise_native(
                 Phase::Map if registers.rax as i64 >= 0 => {
                     task.clone_call
                         .mapped(host_pid, &mut registers)
-                        .unwrap_or_else(|_| {
-                            native_fail(instance, pid, b"native clone snapshot write failed")
+                        .unwrap_or_else(|error| match error {
+                            native_clone::MapError::Write(errno) => native_fail_number(
+                                instance,
+                                pid,
+                                b"native clone snapshot write failed errno=",
+                                errno.unsigned_abs(),
+                            ),
+                            native_clone::MapError::Elsewhere(address) => native_fail_number(
+                                instance,
+                                pid,
+                                b"native clone snapshot mapped elsewhere address=",
+                                address,
+                            ),
                         });
                     task.awaiting_exit = false;
                     tasks[task_index] = Some(task);
@@ -13043,10 +13054,14 @@ fn native_clone_start_child(task: &mut NativeSupervisorTask) -> Option<()> {
         return None;
     }
     let mut registers = unsafe { registers.assume_init() };
-    if !native_replay_signal_begin(task.host_pid, &mut task.replay_signal_mask) {
-        return None;
+    if task.clone_call.shares_address_space() {
+        task.clone_call.start_shared(&mut registers);
+    } else {
+        if !native_replay_signal_begin(task.host_pid, &mut task.replay_signal_mask) {
+            return None;
+        }
+        task.clone_call.unmap(&mut registers, 0);
     }
-    task.clone_call.unmap(&mut registers, 0);
     if ptrace(
         PTRACE_SETREGS,
         task.host_pid,
@@ -13701,6 +13716,28 @@ fn native_sockaddr_with_source(word: u64, source: [u8; 4]) -> u64 {
 fn native_fail(instance: &mut Instance, pid: usize, reason: &[u8]) -> ! {
     kill_tracee(pid);
     instance_fail(instance, reason)
+}
+
+/// `native_fail` for a reason that ends in a decimal number, which the
+/// instance's failure line carries as one record.
+fn native_fail_number(instance: &mut Instance, pid: usize, reason: &[u8], mut number: u64) -> ! {
+    let mut line = [0u8; 96];
+    let mut digits = [0u8; 20];
+    let mut count = 0;
+    loop {
+        digits[count] = b'0' + (number % 10) as u8;
+        count += 1;
+        number /= 10;
+        if number == 0 {
+            break;
+        }
+    }
+    let length = reason.len().min(line.len() - digits.len());
+    line[..length].copy_from_slice(&reason[..length]);
+    for place in 0..count {
+        line[length + place] = digits[count - 1 - place];
+    }
+    native_fail(instance, pid, &line[..length + count])
 }
 
 /// Ends a traced child with `kill(2)` and `SIGKILL` and reaps it, as

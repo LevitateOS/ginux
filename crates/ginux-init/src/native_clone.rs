@@ -5,6 +5,7 @@ use crate::supervisor::{poke_tracee_bytes, syscall6, UserRegs, EFAULT, EINVAL};
 const BASE: u64 = 0x6000_0000_0000;
 const PAGE: u64 = 4096;
 const END: u64 = BASE + 128 * PAGE;
+const CLONE_VM: u64 = 0x100;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -13,6 +14,15 @@ pub enum Phase {
     Call,
     Child,
     Unmap,
+}
+
+/// Why the snapshot page could not be filled in after its mapping call.
+#[derive(Clone, Copy)]
+pub enum MapError {
+    /// The mapping call returned this address instead of the requested one.
+    Elsewhere(u64),
+    /// The supervisor's ptrace write into the page failed with this errno.
+    Write(i64),
 }
 
 #[derive(Clone, Copy)]
@@ -112,13 +122,13 @@ impl Pending {
         // path can map into the reserved range; the mapping is born read-only.
         set_call(regs, 9, [self.address, PAGE, 1, 0x100022, u64::MAX, 0]);
     }
-    pub fn mapped(&mut self, pid: usize, regs: &mut UserRegs) -> Result<(), i64> {
+    pub fn mapped(&mut self, pid: usize, regs: &mut UserRegs) -> Result<(), MapError> {
         if regs.rax != self.address {
-            return Err(regs.rax as i64);
+            return Err(MapError::Elsewhere(regs.rax));
         }
         // ptrace intentionally writes this supervisor-owned, read-only page.
         // No process_vm_writev fallback or caller-memory write is involved.
-        poke_tracee_bytes(pid, self.address as usize, &self.args)?;
+        poke_tracee_bytes(pid, self.address as usize, &self.args).map_err(MapError::Write)?;
         self.phase = Phase::Call;
         self.replay(
             regs,
@@ -145,6 +155,26 @@ impl Pending {
             sigchld: false,
             ..*self
         }
+    }
+    /// Whether the child lives in the caller's own address space (CLONE_VM:
+    /// threads, vfork and posix_spawn children).
+    pub fn shares_address_space(&self) -> bool {
+        self.flags() & CLONE_VM != 0
+    }
+    /// Start a child that shares the caller's address space. The snapshot
+    /// page is the caller's: the caller unmaps it in that shared space when
+    /// its own call completes. A child that unmapped it too would do so
+    /// whenever it happens to run, which can be after the caller has mapped
+    /// the same address for its next call and removes that new page. Such a
+    /// child only gets the caller's original registers back (the replayed call
+    /// handed it the page's address and size in rdi and rsi) and returns 0
+    /// from the call; it keeps the signal mask it inherited and has no
+    /// cleanup phase.
+    pub fn start_shared(&mut self, regs: &mut UserRegs) {
+        set_call(regs, 435, self.original);
+        regs.rip = self.rip;
+        regs.rax = 0;
+        self.phase = Phase::Idle;
     }
     pub fn matches_entry(&self, regs: &UserRegs) -> bool {
         regs.rip == self.rip

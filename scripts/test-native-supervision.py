@@ -561,6 +561,22 @@ sys_read = ["/"]
         check("thread exits release their slots", code == 0
               and "GINUX_FIXTURE: thread-exit-loop=200\n" in out
               and "table full" not in out, code, out)
+        # A clone3 is replayed from a private snapshot page that the caller
+        # unmaps when the call completes. A CLONE_VM child shares that address
+        # space, so its own cleanup must never unmap the page: with eight vcpus
+        # the late unmap removes the page a back-to-back second clone3 has
+        # just mapped at the same address. Every creation must return a tid,
+        # and each child must start with the caller's rdi and rsi.
+        storm_config = work / "storm.toml"
+        storm_config.write_text(configured.read_text().replace("vcpus = 1", "vcpus = 8"))
+        if "vcpus = 8" not in storm_config.read_text():
+            raise RuntimeError("the eight-vcpu instance was not written")
+        code, out = run("tclone-storm", storm_config, configured_launch=True, timeout=120)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("back-to-back clone3 threads keep their snapshot page", code == 0 and fixture == [
+            "GINUX_FIXTURE: thread-clone-storm=4800",
+            "GINUX_FIXTURE: thread-clone-storm-registers=1"]
+              and "snapshot" not in out, code, out)
         # The Recipe worker's first command-reader thread is a musl detached
         # pthread: clone(0x7d0f00), which carries the ignored CLONE_DETACHED
         # bit. The lane must accept the shape, and a CLONE_PIDFD thread (the
