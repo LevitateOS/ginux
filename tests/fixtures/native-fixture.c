@@ -428,6 +428,27 @@ __asm__(".global native_clone3_thread_regs\n"
         "ud2\n"
         "1: ret\n");
 
+/* clone3(args, size) of a CLONE_THREAD child that sets *alive, spins until
+ * *go is nonzero, and exits. Both cells arrive in rdx and r8, which the
+ * syscall ABI preserves. The caller gets the clone3 result. */
+long native_clone3_thread_hold(void *args, word size, volatile long *go, word unused,
+                               volatile long *alive);
+__asm__(".global native_clone3_thread_hold\n"
+        "native_clone3_thread_hold:\n"
+        "mov $435, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 2f\n"
+        "movq $1, (%r8)\n"
+        "1: mov (%rdx), %rax\n"
+        "test %rax, %rax\n"
+        "jz 1b\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "2: ret\n");
+
 /* A CLONE_THREAD child that loops in getpid until its thread group is killed.
  * The group exit (exit_group in another thread, or a SIGKILL) ends this
  * thread even while its ptrace stop is reported and unhandled. */
@@ -1147,7 +1168,34 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: thread-signal-virtual-tid=",
                      parent_tids[0] > 0 && parent_tids[0] < 1000
                          && parent_tids[1] > 0 && parent_tids[1] < 1000);
-        return tkill0 == 0 && tkill1 == 0 && tgkill0 == 0 && self == 0
+        /* glibc 2.44 pthread_create: clone3 with PARENT_SETTID|CHILD_CLEARTID
+         * and two different cells, child_tid being the join state word. The
+         * kernel never writes child_tid at creation (no CHILD_SETTID), so the
+         * marker must survive while the thread lives and become 0 at exit. */
+        static char clear_stack[1 << 16] __attribute__((aligned(16)));
+        static volatile long clear_parent, clear_child, clear_go, clear_alive;
+        struct {
+            word flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls;
+        } clear_args = {
+            0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x100000 | 0x200000,
+            0, (word)&clear_child, (word)&clear_parent, 0, (word)clear_stack,
+            sizeof clear_stack, 0};
+        clear_child = 0x5a5a5a5a;
+        long clear_tid = native_clone3_thread_hold(&clear_args, sizeof clear_args,
+                                                   &clear_go, 0, &clear_alive);
+        if (clear_tid <= 0) return 86;
+        for (volatile long spin = 0; !clear_alive && spin < 20000000; ++spin)
+            __asm__ volatile("pause");
+        long clear_kept = clear_child == 0x5a5a5a5a;
+        long clear_virtual = clear_parent > 0 && clear_parent < 1000;
+        clear_go = 1;
+        for (volatile long spin = 0; clear_child != 0 && spin < 400000000L; ++spin)
+            __asm__ volatile("pause");
+        long clear_cleared = clear_child == 0;
+        print_result("GINUX_FIXTURE: clone3-cleartid-marker-kept=", clear_kept);
+        print_result("GINUX_FIXTURE: clone3-cleartid-parent-tid=", clear_virtual);
+        print_result("GINUX_FIXTURE: clone3-cleartid-cleared=", clear_cleared);
+        return !clear_kept || !clear_virtual || !clear_cleared ? 1 : tkill0 == 0 && tkill1 == 0 && tgkill0 == 0 && self == 0
                        && bogus == -3 && thread_signals == 4
                        && parent_tids[0] == child_tids[0]
                        && parent_tids[1] == child_tids[1]

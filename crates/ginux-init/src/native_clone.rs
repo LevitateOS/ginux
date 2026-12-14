@@ -104,10 +104,20 @@ impl Pending {
     pub fn exit_signal(&self) -> u64 {
         u64::from_ne_bytes(self.args[32..40].try_into().unwrap())
     }
+    /// The `child_tid` cell, or 0 unless `CLONE_CHILD_SETTID` asks for it to
+    /// be written at creation (`CLONE_CHILD_CLEARTID` alone only clears it at
+    /// exit, and the cell may hold other state, as glibc's join state does).
     pub fn child_tid(&self) -> u64 {
+        if self.flags() & crate::process_hooks::CLONE_CHILD_SETTID == 0 {
+            return 0;
+        }
         u64::from_ne_bytes(self.args[16..24].try_into().unwrap())
     }
+    /// The `parent_tid` cell, or 0 unless `CLONE_PARENT_SETTID` is set.
     pub fn parent_tid(&self) -> u64 {
+        if self.flags() & crate::process_hooks::CLONE_PARENT_SETTID == 0 {
+            return 0;
+        }
         u64::from_ne_bytes(self.args[24..32].try_into().unwrap())
     }
     pub fn cgroup(&self) -> u64 {

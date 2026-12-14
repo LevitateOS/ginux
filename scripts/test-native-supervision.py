@@ -616,7 +616,10 @@ sys_read = ["/"]
             "GINUX_FIXTURE: thread-signal-bogus=-3",
             "GINUX_FIXTURE: thread-signal-handled=4",
             "GINUX_FIXTURE: thread-signal-parent-tid=1",
-            "GINUX_FIXTURE: thread-signal-virtual-tid=1"], code, out)
+            "GINUX_FIXTURE: thread-signal-virtual-tid=1",
+            "GINUX_FIXTURE: clone3-cleartid-marker-kept=1",
+            "GINUX_FIXTURE: clone3-cleartid-parent-tid=1",
+            "GINUX_FIXTURE: clone3-cleartid-cleared=1"], code, out)
         # posix_spawn, as Rust's Command uses, creates its child with
         # clone(CLONE_VM|CLONE_VFORK|SIGCHLD), no CLONE_THREAD, then execs.
         # Those children are processes, not threads: each must be waitable
