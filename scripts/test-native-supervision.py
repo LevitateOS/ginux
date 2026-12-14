@@ -414,6 +414,111 @@ sys_read = ["/"]
         if "operation=syscall.readv policy-source=exact-allow" not in out:
             raise RuntimeError(f"readv audit missing:\n{out}")
 
+        # Catalog 1002 exact-allows the path xattr calls as well, and the same
+        # gap answered ENOSYS, which Python's shutil.copystat does not
+        # tolerate: `meson install` died. The descriptor forms had an arm, but
+        # ran on the host file. The confined filesystem has no extended
+        # attributes, so the attribute put on the host file here must be
+        # neither found, listed, replaced nor removed, and every path must
+        # resolve as stat resolves it.
+        xattrs = root / "xattr"
+        (xattrs / "private").mkdir(parents=True)
+        (xattrs / "private").chmod(0o700)
+        (xattrs / "private/file").write_bytes(b"p")
+        labelled = xattrs / "file"
+        labelled.write_bytes(b"x")
+        os.chown(labelled, 65534, 65534)
+        for link, target in (("dangling", "/xattr/nowhere"), ("loop", "loop"),
+                             ("via-dir", "/xattr"), ("outside", str(outside))):
+            (xattrs / link).symlink_to(target)
+        try:
+            os.setxattr(labelled, "user.ginux", b"host")
+        except OSError:
+            pass  # No user attributes on this filesystem: only the answers count.
+        host_xattrs = lambda: {name: os.getxattr(labelled, name) for name in os.listxattr(labelled)}
+        labels = host_xattrs()
+        absent = [f"GINUX_FIXTURE: {prefix}{call}xattr={result}"
+                  for call, result in (("set", -95), ("get", -61), ("list", 0), ("remove", -95))
+                  for prefix in ("", "l", "f")]
+        for name, instance in (("catalog 1002", catalog), ("the Recipe build base", recipe_contract)):
+            code, out = run("%xattr", instance, configured_launch=True)
+            fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+            check(f"{name} xattr calls find no attributes",
+                  code == 0 and fixture == absent + [
+                      "GINUX_FIXTURE: listxattr-directory=0",
+                      "GINUX_FIXTURE: listxattr-size-query=0",
+                      "GINUX_FIXTURE: listxattr-missing=-2",
+                      "GINUX_FIXTURE: getxattr-dangling=-2",
+                      "GINUX_FIXTURE: lgetxattr-dangling=-61",
+                      "GINUX_FIXTURE: listxattr-below-file=-20",
+                      "GINUX_FIXTURE: listxattr-loop=-40",
+                      "GINUX_FIXTURE: llistxattr-loop=0",
+                      "GINUX_FIXTURE: listxattr-unsearchable=-13",
+                      "GINUX_FIXTURE: listxattr-null-path=-14",
+                      "GINUX_FIXTURE: listxattr-long-path=-36",
+                      "GINUX_FIXTURE: xattr-paths-as-stat=1",
+                      "GINUX_FIXTURE: getxattr-empty-name=-34",
+                      "GINUX_FIXTURE: getxattr-long-name=-34",
+                      "GINUX_FIXTURE: removexattr-null-name=-14",
+                      "GINUX_FIXTURE: setxattr-flags=-22",
+                      "GINUX_FIXTURE: setxattr-size=-7",
+                      "GINUX_FIXTURE: setxattr-value=-14",
+                      "GINUX_FIXTURE: fsetxattr-flags=-22",
+                      "GINUX_FIXTURE: fsetxattr-size=-7",
+                      "GINUX_FIXTURE: fgetxattr-empty-name=-34",
+                      "GINUX_FIXTURE: fxattr-closed=1",
+                      "GINUX_FIXTURE: fxattr-negative=1",
+                      "GINUX_FIXTURE: fxattr-o-path=1",
+                      "GINUX_FIXTURE: fxattr-procfs=1",
+                      "GINUX_FIXTURE: fxattr-device=1",
+                      "GINUX_FIXTURE: fxattr-pipe=1",
+                      "GINUX_FIXTURE: fxattr-console=1",
+                      "GINUX_FIXTURE: xattr-buffer-untouched=1"]
+                  and host_xattrs() == labels, code, out)
+            for call in ("syscall.listxattr", "syscall.setxattr", "syscall.fgetxattr"):
+                if f"operation={call} " not in out:
+                    raise RuntimeError(f"{call} audit missing:\n{out}")
+        # The calls keep their answers and the caller's registers while
+        # signals arrive at any stage and a sibling thread issues them too.
+        code, out = run("%signals", catalog, configured_launch=True, timeout=120)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("xattr calls survive signals and a sibling thread",
+              code == 0 and fixture == absent + [
+                  "GINUX_FIXTURE: xattr-signal-rounds=240",
+                  "GINUX_FIXTURE: xattr-thread-rounds=240",
+                  "GINUX_FIXTURE: xattr-signals-handled=1"] and host_xattrs() == labels, code, out)
+        # A contract decision comes first. Catalog 2 has only the descriptor
+        # forms, so the others stay ENOSYS, an explicitly denied operation and
+        # a change below a deny list are EPERM, and the balanced surface has
+        # no xattr call.
+        refused = work / "xattr-refused.toml"
+        refused.write_text(catalog.read_text().replace(
+            "deny = []", 'deny = ["listxattr", "lsetxattr", "fgetxattr"]'))
+        listed = work / "xattr-deny-list.toml"
+        listed.write_text(catalog.read_text().replace(
+            'create = ["/"]\n', 'create = ["/"]\ndeny = ["/xattr"]\n', 1))
+        for name, instance, answers in (
+                ("catalog 2", configured, {
+                    f"{prefix}{call}": -38 for prefix in ("", "l")
+                    for call in ("set", "get", "list", "remove")}),
+                ("a denied operation", refused, {"list": -1, "lset": -1, "fget": -1}),
+                ("a deny list", listed, {
+                    f"{prefix}{call}": -1 for prefix in ("", "l", "f")
+                    for call in ("set", "remove")}),
+                ("the balanced surface", config, {
+                    f"{prefix}{call}": -38 for prefix in ("", "l", "f")
+                    for call in ("set", "get", "list", "remove")})):
+            expected = []
+            for line in absent:
+                call = line.removeprefix("GINUX_FIXTURE: ").split("xattr=")[0]
+                expected.append(f"GINUX_FIXTURE: {call}xattr={answers[call]}"
+                                if call in answers else line)
+            code, out = run("%denied", instance, configured_launch=instance != config)
+            fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+            check(f"{name} decides xattr calls first",
+                  code == 0 and fixture == expected and host_xattrs() == labels, code, out)
+        shutil.rmtree(xattrs)
+
         code, out = run("ysinfo")
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("sysinfo is deterministic and private", code == 0 and fixture == [

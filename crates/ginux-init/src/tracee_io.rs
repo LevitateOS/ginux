@@ -1,5 +1,5 @@
 //! Controlled copies and x86-64 metadata serialization for native tracees.
-use crate::supervisor::{syscall4, syscall6};
+use crate::supervisor::{syscall4, syscall6, UserRegs};
 use ginux_instance::Text;
 use ginux_vfs::MAX_PATH;
 type Path = Text<MAX_PATH>;
@@ -469,6 +469,44 @@ pub fn xattr_name_error(pid: usize, address: u64) -> Option<i64> {
         }
     }
     ginux_core::xattr_name_error(&bytes[..copied])
+}
+
+/// The set forms' flags, name, size and value, or a named form's name, in
+/// Linux's order. List forms take no name.
+pub fn xattr_arguments(pid: usize, xattr: ginux_core::XattrCall, r: &UserRegs) -> Result<(), i64> {
+    if xattr.value {
+        if let Some(error) = ginux_core::xattr_flags_error(r.r8) {
+            return Err(error);
+        }
+    }
+    if xattr.named {
+        if let Some(error) = xattr_name_error(pid, r.rsi) {
+            return Err(error);
+        }
+    }
+    if xattr.value {
+        if let Some(error) = ginux_core::xattr_size_error(r.r10) {
+            return Err(error);
+        }
+        if r.r10 != 0 && !readable(pid, r.rdx, r.r10) {
+            return Err(-14);
+        }
+    }
+    Ok(())
+}
+
+/// Turn a path xattr call into the existence check that resolves its path,
+/// `faccessat2(AT_FDCWD, path, F_OK, flags)`: `stat`'s resolution, or
+/// `lstat`'s for the forms that do not follow a final symlink. The caller
+/// restores the registers and maps success to the xattr call's answer.
+pub fn xattr_resolution(r: &mut UserRegs, follow: bool) {
+    const AT_FDCWD: u64 = -100i64 as u64;
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    r.orig_rax = 439;
+    r.rsi = r.rdi;
+    r.rdi = AT_FDCWD;
+    r.rdx = 0;
+    r.r10 = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
 }
 
 /// Whether all `length` bytes at `address` of the stopped tracee can be

@@ -17,12 +17,11 @@
 use super::{ready, Backends, Descriptor, DescriptorCall, DescriptorTable, Handle};
 use crate::dispatch::NativeDecision;
 use crate::supervisor::{syscall3, syscall4, UserRegs};
-use crate::tracee_io::{copy_memory, NativeFile};
+use crate::tracee_io::{copy_memory, xattr_arguments, xattr_resolution, NativeFile};
 use ginux_core::{
     copy_range_count, copy_range_files, fadvise_result, readahead_result, sendfile_input,
-    sendfile_output, transfer_range, vectored_read_flags, vectored_read_form, xattr_call,
-    xattr_flags_error, xattr_size_error, FileKind, FileView, SYS_COPY_FILE_RANGE, SYS_PREADV2,
-    SYS_READAHEAD, TRANSFER_BOUND,
+    sendfile_output, transfer_range, vectored_read_flags, vectored_read_form, xattr_call, FileKind,
+    FileView, SYS_COPY_FILE_RANGE, SYS_PREADV2, SYS_READAHEAD, TRANSFER_BOUND,
 };
 
 /// One transfer chunk, as the owned backends copy.
@@ -263,13 +262,7 @@ impl DescriptorTable {
             return Ok(ready(xattr.result));
         };
         xattr_arguments(pid, xattr, r)?;
-        const AT_FDCWD: u64 = -100i64 as u64;
-        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-        r.orig_rax = 439;
-        r.rsi = r.rdi;
-        r.rdi = AT_FDCWD;
-        r.rdx = 0;
-        r.r10 = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
+        xattr_resolution(r, follow);
         call.success = Some(xattr.result);
         self.path_descriptor(pid, r, backends)
     }
@@ -447,30 +440,6 @@ fn move_bytes(
         }
     }
     Ok(moved)
-}
-
-/// The set forms' flags, name, size and value, or a named form's name, in
-/// Linux's order. List forms take no name.
-fn xattr_arguments(pid: usize, xattr: ginux_core::XattrCall, r: &UserRegs) -> Result<(), i64> {
-    if xattr.value {
-        if let Some(error) = xattr_flags_error(r.r8) {
-            return Err(error);
-        }
-    }
-    if xattr.named {
-        if let Some(error) = crate::tracee_io::xattr_name_error(pid, r.rsi) {
-            return Err(error);
-        }
-    }
-    if xattr.value {
-        if let Some(error) = xattr_size_error(r.r10) {
-            return Err(error);
-        }
-        if r.r10 != 0 && !crate::tracee_io::readable(pid, r.rdx, r.r10) {
-            return Err(-14);
-        }
-    }
-    Ok(())
 }
 
 fn read_offset(pid: usize, address: u64) -> Result<u64, i64> {

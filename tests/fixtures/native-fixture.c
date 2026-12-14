@@ -299,6 +299,97 @@ static void thread_signal_handler(int signal)
     __sync_fetch_and_add(&thread_signals, 1);
 }
 
+/* The list or value buffer of the xattr calls below, which none may write. */
+static unsigned char xattr_buffer[64];
+
+static int xattr_buffer_untouched(void)
+{
+    for (word at = 0; at < sizeof xattr_buffer; ++at)
+        if (xattr_buffer[at] != 0xa5) return 0;
+    return 1;
+}
+
+/* One xattr call of any form on FILE, a path or a descriptor: its result, or
+ * -1000 if it changed an argument register or the buffer. The value of a set
+ * form is the buffer, its size 64 and its flags 0. */
+static long xattr_on(long number, word file)
+{
+    register word r10 __asm__("r10") = sizeof xattr_buffer;
+    register word r8 __asm__("r8") = 0;
+    register word r9 __asm__("r9") = 0x0909;
+    int list = number >= 194 && number <= 196;
+    word rdi = file, rdx = list ? sizeof xattr_buffer : (word)xattr_buffer;
+    word second = list ? (word)xattr_buffer : (word)"user.ginux", rsi = second, third = rdx;
+    long result = number;
+    __asm__ volatile("syscall"
+                     : "+a"(result), "+D"(rdi), "+S"(rsi), "+d"(rdx), "+r"(r10), "+r"(r8),
+                       "+r"(r9)
+                     : : "rcx", "r11", "memory");
+    if (rdi != file || rsi != second || rdx != third || r10 != sizeof xattr_buffer || r8 != 0
+        || r9 != 0x0909 || !xattr_buffer_untouched()) {
+        memset(xattr_buffer, 0xa5, sizeof xattr_buffer);
+        return -1000;
+    }
+    return result;
+}
+
+/* What an xattr call answers once its file resolves. */
+static long xattr_absent(long number)
+{
+    return number >= 194 && number <= 196 ? 0 : number >= 191 && number <= 193 ? -61 : -95;
+}
+
+/* Whether every path form answers for PATH as newfstatat and faccessat2
+ * resolve it, followed or not. */
+static int xattr_path_parity(const char *path)
+{
+    static char status[144];
+    for (long number = 188; number < 200; ++number) {
+        if ((number - 188) % 3 == 2) continue;
+        long flags = (number - 188) % 3 ? 0x100 /* AT_SYMLINK_NOFOLLOW */ : 0;
+        long found = call4(262, (word)-100, (word)path, (word)status, flags);
+        if (found == 0) found = xattr_absent(number);
+        if (xattr_on(number, (word)path) != found) return 0;
+    }
+    return 1;
+}
+
+static long xattr_rounds(long rounds)
+{
+    long kept = 0;
+    for (long round = 0; round < rounds; ++round) {
+        long number = 188 + round % 12;
+        word file = (number - 188) % 3 == 2 ? 0 : (word)"/xattr/file";
+        kept += xattr_on(number, file) == xattr_absent(number);
+    }
+    return kept;
+}
+
+static volatile long xattr_thread_kept = -1;
+
+__attribute__((used)) static void xattr_thread(void)
+{
+    xattr_thread_kept = xattr_rounds(240);
+}
+
+/* A CLONE_THREAD child that runs xattr_thread on its own stack and exits. */
+long native_thread_xattr(word flags, word stack);
+__asm__(".global native_thread_xattr\n"
+        "native_thread_xattr:\n"
+        "xor %edx, %edx\n"
+        "xor %r10d, %r10d\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 2f\n"
+        "call xattr_thread\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "2: ret\n");
+
 static void print_replay_signal(word caller_rdi, word caller_rsi)
 {
     print_result("GINUX_FIXTURE: replay-signal-handled=", replay_signal_context[0]);
@@ -3875,6 +3966,116 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: getcwd-large=", call3(79, (word)path, 8192, 0));
         print_result("GINUX_FIXTURE: getcwd-short=", call3(79, (word)path, 1, 0));
         print_result("GINUX_FIXTURE: getcwd-null=", call3(79, 0, 4096, 0));
+        return 0;
+    }
+    case '%': {
+        /* The confined filesystem has no extended attributes: once its
+         * arguments are valid and its path or descriptor resolves, a read
+         * finds none, a list is empty and a change is not supported. */
+        static const char *const forms[12] = {
+            "GINUX_FIXTURE: setxattr=", "GINUX_FIXTURE: lsetxattr=",
+            "GINUX_FIXTURE: fsetxattr=", "GINUX_FIXTURE: getxattr=",
+            "GINUX_FIXTURE: lgetxattr=", "GINUX_FIXTURE: fgetxattr=",
+            "GINUX_FIXTURE: listxattr=", "GINUX_FIXTURE: llistxattr=",
+            "GINUX_FIXTURE: flistxattr=", "GINUX_FIXTURE: removexattr=",
+            "GINUX_FIXTURE: lremovexattr=", "GINUX_FIXTURE: fremovexattr="};
+        static char long_name[300], long_path[5000];
+        const char *file = "/xattr/file", *name = "user.ginux";
+        memset(xattr_buffer, 0xa5, sizeof xattr_buffer);
+        memset(long_name, 'n', sizeof long_name - 1);
+        memset(long_path, '/', sizeof long_path - 1);
+        long fd = call3(2, (word)file, 0, 0);
+        if (fd < 0) return 91;
+        for (long at = 0; at < 12; ++at)
+            print_result(forms[at], xattr_on(188 + at, at % 3 == 2 ? (word)fd : (word)file));
+        if (scenario[1] == 'd') return 0;
+        if (scenario[1] == 's') {
+            /* Signals with a handler arriving at any stage of the calls, and
+             * a thread issuing the same calls in the same address space. */
+            static char stack[1 << 16] __attribute__((aligned(16)));
+            struct { word handler, flags, restorer, mask; } action = {
+                (word)restart_handler, 0x14000000 /* SA_RESTORER | SA_RESTART */,
+                (word)sigchld_restorer, 0};
+            int status = 0;
+            long parent = call3(39, 0, 0, 0);
+            if (call4(13, 10, (word)&action, 0, 8) != 0) return 92;
+            call3(33, fd, 0, 0); /* xattr_rounds uses descriptor 0 */
+            long child = call3(57, 0, 0, 0);
+            if (child == 0) {
+                for (int at = 0; at < 60; ++at) call3(62, parent, 10, 0);
+                call3(231, 0, 0, 0);
+            }
+            long thread = native_thread_xattr(0x50f00, (word)(stack + sizeof stack));
+            print_result("GINUX_FIXTURE: xattr-signal-rounds=", xattr_rounds(240));
+            long waited = call4(61, child, (word)&status, 0, 0);
+            for (long spin = 0; xattr_thread_kept < 0 && spin < 4000000000L; ++spin)
+                __asm__ volatile("pause");
+            print_result("GINUX_FIXTURE: xattr-thread-rounds=", thread > 0 ? xattr_thread_kept : thread);
+            print_result("GINUX_FIXTURE: xattr-signals-handled=",
+                         waited == child && status == 0 && restart_signals > 0);
+            return 0;
+        }
+        print_result("GINUX_FIXTURE: listxattr-directory=", xattr_on(194, (word)"/xattr"));
+        print_result("GINUX_FIXTURE: listxattr-size-query=", call3(194, (word)file, 0, 0));
+        print_result("GINUX_FIXTURE: listxattr-missing=", xattr_on(194, (word)"/xattr/missing"));
+        print_result("GINUX_FIXTURE: getxattr-dangling=", xattr_on(191, (word)"/xattr/dangling"));
+        print_result("GINUX_FIXTURE: lgetxattr-dangling=", xattr_on(192, (word)"/xattr/dangling"));
+        print_result("GINUX_FIXTURE: listxattr-below-file=", xattr_on(194, (word)"/xattr/file/x"));
+        print_result("GINUX_FIXTURE: listxattr-loop=", xattr_on(194, (word)"/xattr/loop"));
+        print_result("GINUX_FIXTURE: llistxattr-loop=", xattr_on(195, (word)"/xattr/loop"));
+        print_result("GINUX_FIXTURE: listxattr-unsearchable=",
+                     xattr_on(194, (word)"/xattr/private/file"));
+        print_result("GINUX_FIXTURE: listxattr-null-path=", xattr_on(194, 0));
+        print_result("GINUX_FIXTURE: listxattr-long-path=", xattr_on(194, (word)long_path));
+        static const char *const paths[] = {
+            "/", ".", "", "xattr/file", "/xattr/./../xattr/file", "/xattr/file/", "/xattr/via-dir/file",
+            "/xattr/outside", "/proc", "/proc/self/status", "/proc/self/missing", "/proc/self/exe",
+            "/proc/1", "/proc/999999", "/sys/fs/cgroup", "/sys/missing", "/dev", "/dev/null",
+            "/dev/console", "/dev/missing", "/tmp", 0};
+        long parity = 0, checked = 0;
+        for (; paths[checked]; ++checked) {
+            int same = xattr_path_parity(paths[checked]);
+            if (!same) print_result("GINUX_FIXTURE: xattr-path-differs=", checked);
+            parity += same;
+        }
+        print_result("GINUX_FIXTURE: xattr-paths-as-stat=", parity == checked);
+        print_result("GINUX_FIXTURE: getxattr-empty-name=",
+                     call4(191, (word)file, (word)"", (word)xattr_buffer, 64));
+        print_result("GINUX_FIXTURE: getxattr-long-name=",
+                     call4(191, (word)file, (word)long_name, (word)xattr_buffer, 64));
+        print_result("GINUX_FIXTURE: removexattr-null-name=", call3(197, (word)file, 0, 0));
+        print_result("GINUX_FIXTURE: setxattr-flags=",
+                     call5(188, (word)file, (word)name, (word)"v", 1, 4));
+        print_result("GINUX_FIXTURE: setxattr-size=",
+                     call5(188, (word)file, (word)name, (word)"v", 65537, 0));
+        print_result("GINUX_FIXTURE: setxattr-value=",
+                     call5(188, (word)file, (word)name, 1, 1, 0));
+        print_result("GINUX_FIXTURE: fsetxattr-flags=",
+                     call5(190, fd, (word)name, (word)"v", 1, 4));
+        print_result("GINUX_FIXTURE: fsetxattr-size=",
+                     call5(190, fd, (word)name, (word)"v", 65537, 0));
+        print_result("GINUX_FIXTURE: fgetxattr-empty-name=",
+                     call4(193, fd, (word)"", (word)xattr_buffer, 64));
+        long reference = call3(2, (word)file, 0x200000 /* O_PATH */, 0);
+        long process = call3(2, (word)"/proc/self/status", 0, 0);
+        long null = call3(2, (word)"/dev/null", 0, 0);
+        int ends[2] = {-1, -1};
+        call3(293, (word)ends, 0, 0);
+        const struct { const char *label; word fd; int open; } descriptors[] = {
+            {"GINUX_FIXTURE: fxattr-closed=", 200, 0}, {"GINUX_FIXTURE: fxattr-negative=", (word)-1, 0},
+            {"GINUX_FIXTURE: fxattr-o-path=", (word)reference, 0},
+            {"GINUX_FIXTURE: fxattr-procfs=", (word)process, 1},
+            {"GINUX_FIXTURE: fxattr-device=", (word)null, 1},
+            {"GINUX_FIXTURE: fxattr-pipe=", (word)ends[0], 1},
+            {"GINUX_FIXTURE: fxattr-console=", 1, 1}};
+        for (word at = 0; at < sizeof descriptors / sizeof *descriptors; ++at) {
+            int as_expected = 1;
+            for (long number = 190; number < 200; number += 3)
+                as_expected &= xattr_on(number, descriptors[at].fd)
+                    == (descriptors[at].open ? xattr_absent(number) : -9);
+            print_result(descriptors[at].label, as_expected);
+        }
+        print_result("GINUX_FIXTURE: xattr-buffer-untouched=", xattr_buffer_untouched());
         return 0;
     }
     default:

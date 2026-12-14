@@ -167,14 +167,11 @@ pub const fn decide_systemd(syscall: u64, shared_network: bool) -> Decision {
         | 137
         | 138
         | 157
-        | 190
-        | 193
+        | SYS_SETXATTR..=SYS_FREMOVEXATTR
         | 128
         | 131
         | 133
         | 135
-        | 196
-        | 199
         | 204
         | 213
         | 228
@@ -249,9 +246,8 @@ pub const fn systemd_surface(syscall: u64, shared_network: bool) -> BalancedSurf
             | 93
             | 94
             | 133
-            | 190
-            | 196
-            | 199
+            | 188..=190
+            | 196..=199
             | 258
             | 259
             | 260
@@ -280,7 +276,10 @@ pub const fn systemd_surface(syscall: u64, shared_network: bool) -> BalancedSurf
             | SYS_SETRESGID
     ) {
         BalancedSurface::VirtualIdentity
-    } else if matches!(syscall, 6 | 137 | 138 | 193 | SYS_READLINKAT | SYS_READV) {
+    } else if matches!(
+        syscall,
+        6 | 137 | 138 | 191..=195 | SYS_READLINKAT | SYS_READV
+    ) {
         BalancedSurface::ImageRead
     } else if matches!(
         syscall,
@@ -2198,6 +2197,31 @@ mod tests {
         // widens only the native decision table.
         assert_eq!(balanced_surface(SYS_READV), BalancedSurface::Denied);
         assert_eq!(decide_balanced(SYS_READV).action, Action::Deny(38));
+    }
+
+    #[test]
+    fn configured_xattr_calls_are_mediated_natively() {
+        // Catalog 1002 exact-allows the path forms beside catalog 2's
+        // descriptor forms, but the mode-3 table had no arm for the path
+        // forms and answered ENOSYS after the contract had allowed them,
+        // which Python's shutil.copystat does not tolerate. Only an allowed
+        // call reaches this table; the balanced surface still has none.
+        for syscall in SYS_SETXATTR..=SYS_FREMOVEXATTR {
+            for shared_network in [false, true] {
+                assert_eq!(
+                    decide_systemd(syscall, shared_network).action,
+                    Action::Mediate
+                );
+            }
+            if xattr_call(syscall).unwrap().write {
+                assert_eq!(
+                    systemd_surface(syscall, false),
+                    BalancedSurface::InstanceWrite
+                );
+            }
+            assert_eq!(balanced_surface(syscall), BalancedSurface::Denied);
+            assert_eq!(decide_balanced(syscall).action, Action::Deny(38));
+        }
     }
 
     #[test]

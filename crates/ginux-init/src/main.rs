@@ -57,7 +57,7 @@ use crate::launch::{
 };
 use crate::process_hooks::{
     dup3_flags_valid, exec_mediated, fcntl_supported, pipe2_flags_valid, thread_supported,
-    FD_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, O_CLOEXEC, PTRACE_EVENT_CLONE,
+    FD_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, O_CLOEXEC, PTRACE_EVENT_CLONE,
     PTRACE_EVENT_VFORK, PTRACE_O_TRACECLONE, PTRACE_O_TRACEVFORK, SYS_ARCH_PRCTL, SYS_CLOSE,
     SYS_DUP, SYS_DUP2, SYS_DUP3, SYS_FCNTL, SYS_FUTEX, SYS_GETTID, SYS_GET_ROBUST_LIST, SYS_PIPE,
     SYS_PIPE2, SYS_READ, SYS_RSEQ, SYS_SET_ROBUST_LIST, SYS_SET_TID_ADDRESS,
@@ -7655,6 +7655,11 @@ fn supervise_native(
                     }
                     let result = if task.override_exit {
                         task.override_result
+                    } else if let (0, Some(xattr)) =
+                        (registers.rax, ginux_core::xattr_call(task.syscall))
+                    {
+                        // The path resolved (see the xattr arm below).
+                        xattr.result
                     } else {
                         registers.rax as i64
                     };
@@ -8015,6 +8020,19 @@ fn supervise_native(
                 if !task.override_exit {
                     task.override_exit = true;
                     task.override_result = registers.rax as i64;
+                }
+            }
+            if registers.orig_rax == SYS_FCNTL {
+                if let Some(xattr) = ginux_core::xattr_call(task.syscall) {
+                    // A descriptor xattr call ran as F_GETFL of its
+                    // descriptor (see the xattr arm below): EBADF for a
+                    // closed one and, as Linux's fdget, an O_PATH reference.
+                    registers.orig_rax = task.syscall;
+                    task.override_result = if (registers.rax as i64) < 0 {
+                        registers.rax as i64
+                    } else {
+                        native_fd_xattr_result(host_pid, xattr, registers.rax, &registers)
+                    };
                 }
             }
             if task.override_exit {
@@ -9531,13 +9549,15 @@ fn supervise_native(
             None
         } else {
             match syscall {
-                2 | 21 | 83 | 84 | 89 => native_virtual_kernel_path(
-                    host_pid,
-                    AT_FDCWD as i64,
-                    registers.rdi as usize,
-                    &virtual_kernel_fds,
-                    &mut virtual_path,
-                ),
+                2 | 21 | 83 | 84 | 89 | 188 | 189 | 191 | 192 | 194 | 195 | 197 | 198 => {
+                    native_virtual_kernel_path(
+                        host_pid,
+                        AT_FDCWD as i64,
+                        registers.rdi as usize,
+                        &virtual_kernel_fds,
+                        &mut virtual_path,
+                    )
+                }
                 262 => native_virtual_kernel_stat_path(
                     host_pid,
                     registers.rdi as i32 as i64,
@@ -10006,6 +10026,7 @@ fn supervise_native(
         } else {
             false
         };
+        let xattr = ginux_core::xattr_call(syscall);
         write_all(b" action=");
         match decision.action {
             Action::Mediate if syscall == 99 => {
@@ -10316,6 +10337,72 @@ fn supervise_native(
                 task.override_result = result;
                 if !native_virtual_kernel_override(host_pid, &mut registers, result) {
                     native_fail(instance, pid, b"native virtual access emulation failed");
+                }
+            }
+            // The confined filesystem has no extended attributes, and no
+            // xattr call runs on the host as itself: host attributes, security
+            // labels included, are never read, listed, set or removed. A path
+            // form runs as the existence check of the same snapshotted path
+            // and a descriptor form as F_GETFL of its descriptor; the exit
+            // stop turns success into the call's answer and restores the
+            // caller's registers.
+            Action::Mediate if mode == 3 && xattr.is_some() => {
+                let xattr = xattr.unwrap_or_else(|| unreachable!());
+                let answer = if xattr.follow.is_none() {
+                    // A virtual kernel descriptor has no host descriptor.
+                    native_virtual_kernel_fd(
+                        &virtual_kernel_fds,
+                        host_pid,
+                        registers.rdi as u32 as i64,
+                    )
+                    .map(|entry| native_fd_xattr_result(host_pid, xattr, entry.flags, &registers))
+                } else if let Err(error) = tracee_io::xattr_arguments(host_pid, xattr, &registers) {
+                    Some(error)
+                } else if let Some(length) = virtual_path_len {
+                    Some(
+                        if native_virtual_kernel_exists(
+                            &virtual_path[..length],
+                            task.virtual_id,
+                            &processes,
+                            &tasks,
+                            &virtual_kernel_state,
+                            &virtual_kernel_fds,
+                        ) {
+                            xattr.result
+                        } else {
+                            -2
+                        },
+                    )
+                } else {
+                    // newfstatat answers for the virtual console itself.
+                    tracee_string_equals(host_pid, registers.rdi as usize, b"/dev/console")
+                        .then_some(xattr.result)
+                };
+                task.awaiting_exit = true;
+                if let Some(result) = answer {
+                    write_all(b"emulate surface=absent-xattr result=");
+                    write_i64(result);
+                    write_all(b"\n");
+                    task.override_exit = true;
+                    task.override_result = result;
+                    if !native_virtual_kernel_override(host_pid, &mut registers, result) {
+                        native_fail(instance, pid, b"native xattr emulation failed");
+                    }
+                } else {
+                    line(b"mediate surface=absent-xattr result=pending");
+                    if let Some(follow) = xattr.follow {
+                        tracee_io::xattr_resolution(&mut registers, follow);
+                    } else {
+                        task.pending_device_arguments =
+                            Some([registers.rdi, registers.rsi, registers.rdx]);
+                        registers.orig_rax = SYS_FCNTL;
+                        registers.rsi = F_GETFL;
+                    }
+                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                        || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                    {
+                        native_fail(instance, pid, b"native xattr resolution failed");
+                    }
                 }
             }
             Action::Mediate
@@ -13387,13 +13474,8 @@ fn native_arguments_allowed(pid: usize, syscall: u64, registers: &UserRegs, mode
                     || registers.rdx < INSTANCE_NULL_FD as u64;
                 old_directory && new_directory && registers.r8 & !(0x1000 | 0x400) == 0
             }
-            190 => {
-                registers.rdi < INSTANCE_NULL_FD as u64
-                    && registers.r10 <= 64 * 1024
-                    && registers.r8 <= 2
-            }
-            196 => registers.rdi < INSTANCE_NULL_FD as u64 && registers.rdx <= 64 * 1024,
-            199 => registers.rdi < INSTANCE_NULL_FD as u64,
+            // Answered by their own arm; the host never runs an xattr call.
+            ginux_core::SYS_SETXATTR..=ginux_core::SYS_FREMOVEXATTR => false,
             1
             | 2
             | 7
@@ -13426,7 +13508,6 @@ fn native_arguments_allowed(pid: usize, syscall: u64, registers: &UserRegs, mode
             | 137
             | 138
             | 157
-            | 193
             | 213
             | 232
             | 233
@@ -16063,6 +16144,23 @@ fn native_task_fd_path(
     }
     output[length] = 0;
     Some(())
+}
+
+/// The answer of a descriptor xattr call whose descriptor is open with the
+/// file status flags `flags`: EBADF for an `O_PATH` reference, then the name
+/// and value checks, then a file without extended attributes.
+fn native_fd_xattr_result(
+    host_pid: usize,
+    xattr: ginux_core::XattrCall,
+    flags: u64,
+    registers: &UserRegs,
+) -> i64 {
+    const O_PATH: u64 = 0o10000000;
+    if flags & O_PATH != 0 {
+        return -EBADF;
+    }
+    tracee_io::xattr_arguments(host_pid, xattr, registers)
+        .map_or_else(|error| error, |()| xattr.result)
 }
 
 /// The file status flags of the tracee's descriptor `fd` (the `flags:` line

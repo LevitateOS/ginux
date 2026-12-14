@@ -119,6 +119,7 @@ pub const PIPE2_ALLOWED_FLAGS: u64 = O_CLOEXEC | O_NONBLOCK;
 pub const F_DUPFD: u64 = 0;
 pub const F_GETFD: u64 = 1;
 pub const F_SETFD: u64 = 2;
+pub const F_GETFL: u64 = 3;
 pub const F_DUPFD_CLOEXEC: u64 = 1030;
 /// `FD_CLOEXEC` flag bit for `F_GETFD`/`F_SETFD`.
 pub const FD_CLOEXEC: u64 = 1;

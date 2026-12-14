@@ -96,6 +96,17 @@ same errno for the same refusal. Every catalog 1002 digest changed with them.
   closed number and, as Linux's `fdget`, an `O_PATH` reference), then the
   name, and answer the same way for every open descriptor. Reads and lists
   are `filesystem.path.read`; changes are `filesystem.path.write`.
+  The native systemd-contract lane gives the same answers for the operations
+  its contract allows, and no xattr call runs on the host there either. A path
+  form runs as the same `faccessat2` on the lane's snapshot of the path, inside
+  the instance root, and answers below `/proc` and `/sys` from the virtual
+  tree; a path that cannot be read at all (EFAULT, or ENAMETOOLONG past
+  PATH_MAX) is refused when it is copied, before the name is checked. A
+  descriptor form runs as `fcntl(fd, F_GETFL)`, which tells an open descriptor
+  from a closed or `O_PATH` one. The exit stop gives the call its answer and
+  restores its registers, and an interrupted call restarts as itself. A change
+  below a filesystem `deny` entry stays EPERM, and catalog 2 keeps ENOSYS for
+  the path forms it does not have.
 - `sendfile` (40) and `copy_file_range` (326) are a read of the input as
   `pread64` composed with a write of the output as `write` (or `pwrite64` for
   an explicit `copy_file_range` output offset), a 4096-byte chunk at a time,

@@ -1768,8 +1768,11 @@ pub const fn filesystem_lane_owns(syscall: u64) -> bool {
 pub const fn path_snapshot_arguments(syscall: u64) -> u8 {
     match syscall {
         2 | 4 | 6 | 21 | 59 | 76 | 80 | 83 | 84 | 85 | 87 | 89 | 90 | 92 | 94 | 132 | 133 | 137
-        | 194 | 195 => 1 << 0,
-        82 | 86 | 88 | 188 | 189 | 191 | 192 | 197 | 198 => (1 << 0) | (1 << 1),
+        // The attribute name of an xattr call is no path: the kernel never
+        // reads it, and its own length and errors are checked where the call
+        // is answered.
+        | 188 | 189 | 191 | 192 | 194 | 195 | 197 | 198 => 1 << 0,
+        82 | 86 | 88 => (1 << 0) | (1 << 1),
         254 | 257 | 258 | 259 | 260 | 261 | 262 | 263 | 267 | 268 | 269 | 280 | 322 | 332 | 437
         | 439 | 452 => 1 << 1,
         264 | 265 | 316 => (1 << 1) | (1 << 3),
@@ -2396,7 +2399,10 @@ mod tests {
                 operation.syscall
             );
         }
-        for syscall in [82, 86, 88, 188, 189, 191, 192, 197, 198, 264, 265, 266, 316] {
+        for syscall in [188, 189, 191, 192, 194, 195, 197, 198] {
+            assert_eq!(path_snapshot_arguments(syscall), 1 << 0);
+        }
+        for syscall in [82, 86, 88, 264, 265, 266, 316] {
             assert_eq!(
                 path_snapshot_arguments(syscall).count_ones(),
                 2,
