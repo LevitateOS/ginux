@@ -13,6 +13,9 @@ static long call(long n, word a, word b, word c, word d, word e, word f)
 }
 #define DO(n,a,b,c) call(n,(word)(a),(word)(b),(word)(c),0,0,0)
 #define CHECK(condition,code) if (!(condition)) return code
+/* CONFIGURED_READ_BOUND of crates/ginux-core: the largest request of one image
+   read, 256 MiB. */
+#define READ_BOUND (256UL*1024*1024)
 static unsigned char buffer[2*1024*1024+32];
 static word info[15];
 static long system_view(int denied) {
@@ -203,10 +206,10 @@ static long vectored(void)
     CHECK(vectored_file(fd),104);
     CHECK(vectored_file(owned),105);
     /* The image read bound applies to the sum of the vectors, as to read. */
-    struct iov bound[2]={{buffer,1},{buffer+1,64*1024*1024-1}};
+    struct iov bound[2]={{buffer,1},{buffer+1,READ_BOUND-1}};
     CHECK(DO(8,fd,0,0)==0 && DO(19,fd,bound,2)==TEXT && DO(0,fd,buffer,1)==0,106);
-    bound[1].len=64*1024*1024;
-    CHECK(DO(19,fd,bound,2)==-1 && DO(0,fd,buffer,64*1024*1024+1)==-1,107);
+    bound[1].len=READ_BOUND;
+    CHECK(DO(19,fd,bound,2)==-1 && DO(0,fd,buffer,READ_BOUND+1)==-1,107);
     long large=DO(2,"/image",0,0); CHECK(large>=3,108);
     struct iov whole[2]={{buffer,1},{buffer+1,sizeof buffer-1}};
     CHECK(DO(19,large,whole,2)==(long)sizeof buffer && buffer[0]=='Q' && buffer[sizeof buffer-1]=='Q',109);
@@ -427,9 +430,9 @@ static long vectored_at(void)
     CHECK(positional_file(fd),203);
     CHECK(positional_file(owned),204);
     /* The image read bound applies to the sum, as to readv. */
-    struct iov bound[2]={{buffer,1},{buffer+1,64*1024*1024-1}};
+    struct iov bound[2]={{buffer,1},{buffer+1,READ_BOUND-1}};
     CHECK(preadv_at(fd,bound,2,0)==TEXT && preadv2_at(fd,bound,2,0,0)==TEXT,205);
-    bound[1].len=64*1024*1024;
+    bound[1].len=READ_BOUND;
     CHECK(preadv_at(fd,bound,2,0)==-1 && DO(19,fd,bound,2)==-1,206);
     struct iov v[2]={{one,1},{wide,sizeof wide}};
     /* Directories, references, pipes, devices and the console answer as

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def main():
@@ -42,6 +43,13 @@ def main():
             os.setxattr(root / 'image-labelled', 'security.ginux', b'host-label')
         except OSError:
             pass
+        # The stat parity checks compare every field of lstat and newfstatat,
+        # st_atim included. Entries created moments ago would have their access
+        # time moved by relatime when the instance reads them between the two
+        # calls, so put every atime a day ahead of mtime (mtime unchanged).
+        future = time.time() + 86400
+        for path in [root] + [Path(d) / n for d, ds, fs in os.walk(root) for n in ds + fs]:
+            os.utime(path, ns=(int(future * 1e9), path.lstat().st_mtime_ns), follow_symlinks=False)
         config = template.replace('init = "/bin/bash"', 'init = "/bin/fixture"')
         config = config.replace('[storage]\nassignments = []', '[storage]\nassignments = ["memory:/work"]')
         (work / 'instance.toml').write_text(config)

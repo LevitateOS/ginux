@@ -121,6 +121,12 @@ helper_on() {
     "$GINUX_INSTANCE_HELPER" --protocol 1 --state-root "$root" --run-root "$root/run" "$@"
 }
 
+# PID: no such process, or one that only waits to be reaped.
+process_gone() {
+    test -d "/proc/$1" || return 0
+    test "$(awk '{ sub(/.*\) /, ""); print $1 }' "/proc/$1/stat" 2>/dev/null || true)" = Z
+}
+
 instance_mounts() {
     grep -F " $1/" /proc/self/mounts | awk '{ print $2 }' || true
 }
@@ -311,17 +317,97 @@ check '8: the sweep deletes it once the owner is gone' test ! -e "$state/instanc
 check '8: the sweep says so' grep -Fq 'Deleted the instance owned: its owner process is gone.' \
     "$work/sweep-dead.err"
 check '8: no mount left by the sweep' no_mounts_left "$state/instances/owned"
-helper_on "$state" import staged "$work/recipe-256m.toml" >/dev/null 2>&1 &
-importer=$!
-for _ in $(seq 1 100); do
-    test -n "$(grep -F "$state/instances/.create:" /proc/self/mounts || true)" && break
-    sleep 0.1
+# The staging of an import whose helper is killed. The import must be caught
+# between the mount of its staging and its final rename, so the helper is
+# stopped the moment both are seen, then killed. helper_on is a shell
+# function, so the background job is a subshell and not the helper: the
+# process to kill is the one the staging's own importer file names
+# ("PID STARTTIME"), the one the sweep of another helper checks.
+# Only a mount point counts as a staging mount: the options of the overlay of
+# an imported instance keep naming its old .create: directory for good.
+staging_mounted() {
+    awk -v prefix="$1/" 'index($2, prefix) == 1 { found = 1 } END { exit !found }' /proc/self/mounts
+}
+
+# Sets caught_pid and caught_dir to a staging that is mounted and names its importer.
+catch_staging() {
+    caught_pid=
+    caught_dir=
+    for importer_file in "$state"/instances/.create:*/importer; do
+        test -f "$importer_file" || continue
+        candidate=${importer_file%/importer}
+        staging_mounted "$candidate" || continue
+        caught_pid=$(awk '{ print $1 }' "$importer_file" 2>/dev/null || true)
+        caught_dir=$candidate
+    done
+}
+
+descendants() {
+    for child in $(pgrep -P "$1" 2>/dev/null || true); do
+        printf '%s\n' "$child"
+        descendants "$child"
+    done
+}
+
+caught_pid=
+caught_dir=
+caught_mounted=
+for attempt in $(seq 1 20); do
+    helper_on "$state" import staged "$work/recipe-256m.toml" >/dev/null 2>&1 &
+    importer=$!
+    background="$background $importer"
+    polls=0
+    while test "$polls" -lt 20000; do
+        catch_staging
+        test -n "$caught_pid" && break
+        kill -0 "$importer" 2>/dev/null || break
+        polls=$((polls + 1))
+    done
+    if test -n "$caught_pid"; then
+        background="$background $caught_pid"
+        kill -STOP "$caught_pid" 2>/dev/null || true
+        if kill -0 "$caught_pid" 2>/dev/null && test -d "$caught_dir" && staging_mounted "$caught_dir"; then
+            caught_mounted=yes
+            break
+        fi
+        kill -CONT "$caught_pid" 2>/dev/null || true
+    fi
+    # The import got through first: reap it, remove the instance, try again.
+    wait "$importer" 2>/dev/null || true
+    helper_on "$state" delete staged >/dev/null 2>&1 || true
+    caught_pid=
 done
+check '8: the staging of an import is caught, mounted, naming its importer' test -n "$caught_pid"
+check '8: the staging was mounted when its importer died' test "$caught_mounted" = yes
+if test -n "$caught_pid"; then
+    children=$(descendants "$caught_pid")
+    background="$background $children"
+    kill -9 "$caught_pid" 2>/dev/null || true
+    for _ in $(seq 1 100); do
+        process_gone "$caught_pid" && break
+        sleep 0.1
+    done
+    check '8: the killed importer is gone' process_gone "$caught_pid"
+    # Its children (mount, mkfs, the image tools) may outlive it. Wait for
+    # them before the sweep: one that still mounts into the staging after the
+    # sweep would be a weakness of the sweep.
+    for child in $children; do
+        if ! process_gone "$child"; then
+            printf 'NOTE: child %s (%s) of the killed importer outlived it\n' "$child" \
+                "$(cat "/proc/$child/comm" 2>/dev/null || true)"
+        fi
+        for _ in $(seq 1 100); do
+            process_gone "$child" && break
+            sleep 0.1
+        done
+        check "8: child $child of the killed importer finished before the sweep" process_gone "$child"
+    done
+fi
 kill -9 "$importer" 2>/dev/null || true
 wait "$importer" 2>/dev/null || true
 helper_on "$state" list >/dev/null 2>&1
 check '8: the sweep releases the staging of a killed import' \
-    sh -c "! grep -Fq '$state/instances/.create:' /proc/self/mounts && ! ls -d '$state'/instances/.create:* >/dev/null 2>&1"
+    sh -c "! awk -v prefix='$state/instances/.create:' 'index(\$2, prefix) == 1 { found = 1 } END { exit !found }' /proc/self/mounts && ! ls -d '$state'/instances/.create:* >/dev/null 2>&1"
 helper_on "$state" delete staged >/dev/null 2>&1 || true
 
 # 9. prune --keep.
