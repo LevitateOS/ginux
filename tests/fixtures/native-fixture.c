@@ -1935,6 +1935,30 @@ long native_fixture_main(const word *stack)
                      call3(77, allowed, 1, 0));
         print_result("GINUX_FIXTURE: metadata-fallocate-readonly-allowed=",
                      call4(285, allowed, 0, 0, 4096));
+        {
+            /* A memfd has no name a deny entry could cover, so it can be
+             * sized, also with the longest name the kernel takes (249
+             * bytes). The other calls on it stay refused. */
+            static char name[250];
+            for (int i = 0; i < 249; i++) name[i] = 'm';
+            long memory = call3(319 /* memfd_create */, (word)name, 1 /* MFD_CLOEXEC */, 0);
+            print_result("GINUX_FIXTURE: metadata-memfd-create=", memory < 0 ? memory : 1);
+            print_result("GINUX_FIXTURE: metadata-memfd-ftruncate=", call3(77, memory, 100, 0));
+            print_result("GINUX_FIXTURE: metadata-memfd-ftruncate-size=",
+                         call3(8 /* lseek */, memory, 0, 2 /* SEEK_END */));
+            print_result("GINUX_FIXTURE: metadata-memfd-fallocate=",
+                         call4(285, memory, 0, 0, 4096));
+            print_result("GINUX_FIXTURE: metadata-memfd-fallocate-size=",
+                         call3(8, memory, 0, 2));
+            print_result("GINUX_FIXTURE: metadata-memfd-futimens-denied=",
+                         call4(280, memory, 0, (word)stamp, 0));
+            /* Standard input is the unlinked /deny/memfd:x, open for writing:
+             * its name does not make it a memfd. */
+            print_result("GINUX_FIXTURE: metadata-memfd-name-ftruncate-denied=",
+                         call3(77, 0, 0, 0));
+            print_result("GINUX_FIXTURE: metadata-memfd-name-fallocate-denied=",
+                         call4(285, 0, 0, 0, 4096));
+        }
         print_result("GINUX_FIXTURE: metadata-utimensat-empty-allowed=",
                      call4(280, allowed, (word)"", (word)stamp, 0x1000));
         print_result("GINUX_FIXTURE: metadata-utimensat-symlink-itself-allowed=",
@@ -1956,6 +1980,8 @@ long native_fixture_main(const word *stack)
             print_result("GINUX_FIXTURE: metadata-empty-pipe-denied=",
                          call3(293, (word)pipe_fds, 0, 0) < 0
                              ? -1000 : call4(452, pipe_fds[0], (word)"", 0600, 0x1000));
+            print_result("GINUX_FIXTURE: metadata-ftruncate-pipe-denied=",
+                         call3(77, pipe_fds[1], 0, 0));
         }
         /* AT_FDCWD with an empty path acts on the working directory. */
         print_result("GINUX_FIXTURE: metadata-cwd-chdir-allowed=", call3(80, (word)"/allowdir", 0, 0));

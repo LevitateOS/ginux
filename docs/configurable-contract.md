@@ -359,7 +359,9 @@ and `fremovexattr`, and AT_EMPTY_PATH forms of `fchmodat2`, `linkat` and
 with `AT_FDCWD` and an empty path, by the working directory. While a deny list
 is set, a descriptor that has no instance path (a pipe, a socket, a file
 outside the root) cannot be judged and these calls on it are refused, except
-on the console. Every `ioctl` except known queries (terminal queries,
+on the console. `ftruncate` and `fallocate` are judged the same way, but also
+reach the kernel on a memfd, which has no name a deny entry could cover (a
+huge page memfd is refused). Every `ioctl` except known queries (terminal queries,
 `FIONREAD`, `FIONBIO`, `FIOCLEX`, `FIONCLEX`, `FIOQSIZE`, and the inode and
 extent queries `FS_IOC_GETFLAGS`, `FS_IOC_FSGETXATTR`, `FS_IOC_GETVERSION`,
 `FIGETBSZ`, `FS_IOC_FIEMAP`, `FS_IOC_MEASURE_VERITY`) is judged the same way,

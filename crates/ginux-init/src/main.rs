@@ -9406,7 +9406,13 @@ fn supervise_native(
                 // fsetxattr, fremovexattr, ftruncate and fallocate act on the
                 // descriptor's file. An O_RDONLY open passes the open-time
                 // write judgment, so the descriptor's target is judged here.
-                190 | 199 | 77 | 285 => native_fd_write_denied(
+                190 | 199 => native_fd_write_denied(
+                    instance.config(),
+                    host_pid,
+                    registers.rdi,
+                    console_descriptor(registers.rdi),
+                ),
+                77 | 285 => native_fd_resize_denied(
                     instance.config(),
                     host_pid,
                     registers.rdi,
@@ -15393,17 +15399,22 @@ fn native_ioctl_write_denied(
 }
 
 /// Whether the tracee's descriptor `fd` is open on a regular file or a
-/// directory, from `/proc/HOST/fd/N` of the calling task. A descriptor whose
-/// file cannot be examined counts as one, so it is judged (fail closed).
+/// directory. A descriptor whose file cannot be examined counts as one, so
+/// it is judged (fail closed).
 fn native_fd_names_file(host_pid: usize, fd: usize) -> bool {
-    const SYS_NEWFSTATAT_HOST: usize = 262;
     const S_IFMT: u32 = 0o170000;
+    native_fd_stat(host_pid, fd)
+        .is_none_or(|stat| matches!(stat[3] as u32 & S_IFMT, 0o100000 | 0o040000))
+}
+
+/// The host `struct stat` of the file the tracee's descriptor `fd` is open
+/// on, from `/proc/HOST/fd/N` of the calling task.
+fn native_fd_stat(host_pid: usize, fd: usize) -> Option<[u64; 18]> {
+    const SYS_NEWFSTATAT_HOST: usize = 262;
     let mut path = [0u8; 64];
-    if native_task_fd_path(&mut path, host_pid, b"/fd/", fd).is_none() {
-        return true;
-    }
+    native_task_fd_path(&mut path, host_pid, b"/fd/", fd)?;
     let mut stat = [0u64; 18];
-    if unsafe {
+    let result = unsafe {
         syscall4(
             SYS_NEWFSTATAT_HOST,
             AT_FDCWD,
@@ -15411,11 +15422,56 @@ fn native_fd_names_file(host_pid: usize, fd: usize) -> bool {
             stat.as_mut_ptr() as usize,
             0,
         )
-    } < 0
-    {
-        return true;
+    };
+    (result >= 0).then_some(stat)
+}
+
+/// Whether ftruncate or fallocate on descriptor `fd` is refused by the deny
+/// list: judged as native_fd_write_denied judges it, except that a memfd,
+/// which has no name a deny entry could cover, reaches the kernel. A file
+/// with an instance path is judged by it whatever it is called. With no deny
+/// entries this returns at once.
+fn native_fd_resize_denied(
+    config: &InstanceConfig,
+    host_pid: usize,
+    fd: u64,
+    console: bool,
+) -> bool {
+    if config.filesystem_write_deny.as_slice().is_empty() {
+        return false;
     }
-    matches!(stat[3] as u32 & S_IFMT, 0o100000 | 0o040000)
+    let exempt = console || native_fd_is_memfd(host_pid, fd as u32 as usize);
+    native_fd_resolved_write_denied(config, host_pid, Some(fd as u32), exempt)
+}
+
+/// Whether the tracee's descriptor `fd` is open on a memfd: an unlinked file
+/// on the device of a memfd made here. That device is the kernel's internal
+/// shared memory mount, where no path leads, so unlike the `/memfd:` link
+/// text no named file can imitate it. A huge page memfd is on another device
+/// and does not count, nor does a file that cannot be examined (fail closed).
+fn native_fd_is_memfd(host_pid: usize, fd: usize) -> bool {
+    const MFD_CLOEXEC: usize = 1;
+    let Some(stat) = native_fd_stat(host_pid, fd) else {
+        return false;
+    };
+    let [device, _, links, ..] = stat;
+    if links != 0 {
+        return false;
+    }
+    let own = unsafe {
+        syscall2(
+            ginux_core::SYS_MEMFD_CREATE as usize,
+            c"ginux-device".as_ptr() as usize,
+            MFD_CLOEXEC,
+        )
+    };
+    if own < 0 {
+        return false;
+    }
+    let mut own_stat = [0u64; 18];
+    let result = unsafe { syscall2(SYS_FSTAT, own as usize, own_stat.as_mut_ptr() as usize) };
+    let _ = unsafe { syscall1(SYS_CLOSE_HOST, own as usize) };
+    result == 0 && own_stat[0] == device
 }
 
 /// A write through `dirfd` and a path (native_write_path_denied). With

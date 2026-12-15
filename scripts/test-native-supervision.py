@@ -1058,7 +1058,9 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # fremovexattr), a path, a directory descriptor and a followed
         # symlink; the same calls on an allowed file, and utimensat on the
         # symlink itself, still work. AT_EMPTY_PATH (also with AT_FDCWD) is judged
-        # by the file or directory it acts on; a pipe is refused.
+        # by the file or directory it acts on; a pipe is refused. ftruncate
+        # and fallocate work on a memfd, but not on an unlinked denied file
+        # that is called like one (stdin here, open for writing).
         metadata_config = work / "metadata-deny.toml"
         metadata_config.write_text(configured.read_text().replace(
             'create = ["/"]\n', 'create = ["/"]\ndeny = ["/deny"]\n', 1))
@@ -1084,7 +1086,14 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             # No user xattrs on this filesystem: Ginux must still answer
             # EPERM, which the fixture lines below prove.
             xattrs_kept = lambda: True
-        code, out = run("5-metadata-deny", metadata_config, configured_launch=True)
+        memfd_name = root / "deny/memfd:x"
+        with open(memfd_name, "w+b", buffering=0) as stream:
+            stream.write(b"keep")
+            memfd_name.unlink()
+            os.utime(root / "deny", (1500000000, 1500000000))
+            code, out = run("5-metadata-deny", metadata_config, stdin=stream,
+                            configured_launch=True)
+            memfd_name_size = os.fstat(stream.fileno()).st_size
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("write-deny covers utimensat, fsetxattr and fremovexattr", code == 0 and fixture == [
             "GINUX_FIXTURE: metadata-futimens-denied=-1",
@@ -1102,6 +1111,14 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             "GINUX_FIXTURE: metadata-fallocate-allowed=0",
             "GINUX_FIXTURE: metadata-ftruncate-readonly-allowed=-22",
             "GINUX_FIXTURE: metadata-fallocate-readonly-allowed=-9",
+            "GINUX_FIXTURE: metadata-memfd-create=1",
+            "GINUX_FIXTURE: metadata-memfd-ftruncate=0",
+            "GINUX_FIXTURE: metadata-memfd-ftruncate-size=100",
+            "GINUX_FIXTURE: metadata-memfd-fallocate=0",
+            "GINUX_FIXTURE: metadata-memfd-fallocate-size=4096",
+            "GINUX_FIXTURE: metadata-memfd-futimens-denied=-1",
+            "GINUX_FIXTURE: metadata-memfd-name-ftruncate-denied=-1",
+            "GINUX_FIXTURE: metadata-memfd-name-fallocate-denied=-1",
             "GINUX_FIXTURE: metadata-utimensat-empty-allowed=0",
             "GINUX_FIXTURE: metadata-utimensat-symlink-itself-allowed=0",
             "GINUX_FIXTURE: metadata-fchmodat-dirty-r10-allowed=0",
@@ -1109,10 +1126,12 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             "GINUX_FIXTURE: metadata-fchmodat2-empty-denied=-1",
             "GINUX_FIXTURE: metadata-fchmodat2-empty-allowed=0",
             "GINUX_FIXTURE: metadata-empty-pipe-denied=-1",
+            "GINUX_FIXTURE: metadata-ftruncate-pipe-denied=-1",
             "GINUX_FIXTURE: metadata-cwd-chdir-allowed=0",
             "GINUX_FIXTURE: metadata-cwd-empty-allowed=0",
             "GINUX_FIXTURE: metadata-cwd-chdir-denied=0",
             "GINUX_FIXTURE: metadata-cwd-empty-denied=-1"]
+            and memfd_name_size == 4
             and (os.stat(denied_file).st_mode & 0o777) == 0o644
             and (os.stat(allowed_file).st_mode & 0o777) == 0o600
             and os.stat(root / "allowdir").st_mtime == 1000000000
