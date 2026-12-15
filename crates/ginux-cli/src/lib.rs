@@ -495,15 +495,23 @@ impl Helper {
         Self { roots }
     }
 
-    /// The helper invocation for `verb`: through `sudo` when `privileged`,
-    /// otherwise the helper itself (the unprivileged attach transport).
+    /// The helper invocation for `verb`: directly when already root or for
+    /// the unprivileged attach transport, otherwise through `sudo` when it is
+    /// installed or `doas` (OpenDoas, non-interactive) on systems without
+    /// sudo.
     fn helper_command(&self, privileged: bool, verb: &str) -> Command {
-        let mut command = if privileged {
+        let mut command = if !privileged || caller_is_root() {
+            Command::new(helper_path())
+        } else if has_command("sudo") {
             let mut command = Command::new("sudo");
             command.arg(helper_path());
             command
+        } else if has_command("doas") {
+            let mut command = Command::new("doas");
+            command.arg("-n").arg(helper_path());
+            command
         } else {
-            Command::new(helper_path())
+            Command::new("sudo")
         };
         command
             .args(["--protocol", HELPER_PROTOCOL])
@@ -511,6 +519,21 @@ impl Helper {
             .arg(verb);
         command
     }
+}
+
+fn caller_is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+fn has_command(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    env::var_os("PATH").is_some_and(|path| {
+        env::split_paths(&path).any(|dir| {
+            std::fs::metadata(dir.join(name))
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+    })
 }
 
 /// Map a helper usage failure (64) for a command or option that older helpers
