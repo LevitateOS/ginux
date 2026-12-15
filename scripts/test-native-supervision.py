@@ -441,7 +441,7 @@ sys_read = ["/"]
                   for call, result in (("set", -95), ("get", -61), ("list", 0), ("remove", -95))
                   for prefix in ("", "l", "f")]
         for name, instance in (("catalog 1002", catalog), ("the Recipe build base", recipe_contract)):
-            code, out = run("%xattr", instance, configured_launch=True)
+            code, out = run("~xattr", instance, configured_launch=True)
             fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
             check(f"{name} xattr calls find no attributes",
                   code == 0 and fixture == absent + [
@@ -480,7 +480,7 @@ sys_read = ["/"]
                     raise RuntimeError(f"{call} audit missing:\n{out}")
         # The calls keep their answers and the caller's registers while
         # signals arrive at any stage and a sibling thread issues them too.
-        code, out = run("%signals", catalog, configured_launch=True, timeout=120)
+        code, out = run("~signals", catalog, configured_launch=True, timeout=120)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("xattr calls survive signals and a sibling thread",
               code == 0 and fixture == absent + [
@@ -513,7 +513,7 @@ sys_read = ["/"]
                 call = line.removeprefix("GINUX_FIXTURE: ").split("xattr=")[0]
                 expected.append(f"GINUX_FIXTURE: {call}xattr={answers[call]}"
                                 if call in answers else line)
-            code, out = run("%denied", instance, configured_launch=instance != config)
+            code, out = run("~denied", instance, configured_launch=instance != config)
             fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
             check(f"{name} decides xattr calls first",
                   code == 0 and fixture == expected and host_xattrs() == labels, code, out)
@@ -711,7 +711,7 @@ sys_read = ["/"]
         # tid in the clone CLONE_PARENT_SETTID cell) makes that wait hang.
         # tkill/tgkill are catalog-1002 additions; catalog 2 default-denies
         # them, so the signal fallback needs the configured build base.
-        code, out = run("@thread-signal", catalog, configured_launch=True)
+        code, out = run("=thread-signal", catalog, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("thread-directed signals reach virtual siblings", code == 0 and fixture == [
             "GINUX_FIXTURE: thread-signal-tkill0=0",
@@ -764,6 +764,39 @@ sys_read = ["/"]
             "GINUX_FIXTURE: pidfd-open-ok=1", "GINUX_FIXTURE: pidfd-selector-preserved=1",
             "GINUX_FIXTURE: restarted-wait=1", "GINUX_FIXTURE: child-status=7",
             "GINUX_FIXTURE: signal-handled=1", "GINUX_FIXTURE: helper-wait=1"], code, out)
+        # A child's exit interrupts each timed call (under ptrace its SIGCHLD,
+        # ignored by default, stops the task). poll, relative clock_nanosleep
+        # and a timed futex wait return ERESTART_RESTARTBLOCK and continue as
+        # restart_syscall, admitted as the continuation of the call under the
+        # operation that admitted it; ppoll restarts as itself. Each runs to
+        # its timeout, a poll interrupted twice too. With a SIGCHLD handler the poll returns
+        # EINTR; restart_syscall on its own, also right after the handler
+        # ran, stays unknown to the contract (ENOSYS).
+        code, out = run("%-restart", configured)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        operations = {"7": "syscall.poll", "230": "syscall.clock_nanosleep",
+                      "202": "syscall.futex"}
+        continuations = [(line.split(" restart-of=", 1)[1].split()[0],
+                          line.split(" operation=", 1)[1].split()[0])
+                         for line in out.splitlines()
+                         if "surface=restart-continuation" in line]
+        check("interrupted timed calls continue through restart_syscall", code == 0
+              and fixture == ["GINUX_FIXTURE: restart-bare=-38",
+                              "GINUX_FIXTURE: restart-poll=0",
+                              "GINUX_FIXTURE: restart-ppoll=0",
+                              "GINUX_FIXTURE: restart-clock-nanosleep=0",
+                              "GINUX_FIXTURE: restart-futex=-110",
+                              "GINUX_FIXTURE: restart-poll-twice=0",
+                              "GINUX_FIXTURE: restart-handler-installed=0",
+                              "GINUX_FIXTURE: restart-handled-poll=-4",
+                              "GINUX_FIXTURE: restart-handled-bare=-38",
+                              "GINUX_FIXTURE: restart-handler-ran=1",
+                              "GINUX_FIXTURE: restart-bare-after=-38"]
+              and set(operations) <= {number for number, _ in continuations}
+              # One poll interrupted once and one twice: at least three.
+              and sum(number == "7" for number, _ in continuations) >= 3
+              and all(operations.get(number) == operation
+                      for number, operation in continuations), code, out)
         credential_config = work / "credential.toml"
         credential_config.write_text(configured.read_text().replace(
             '[network]\nbackend = "none"', '[network]\nbackend = "shared"'))
@@ -854,6 +887,54 @@ backend = "shared"'''))
             "GINUX_FIXTURE: link-owned-names-gone=1",
             "GINUX_FIXTURE: link-owned=PASS"] and not work_left, code,
             f"{out}work left: {work_left}")
+        # The supervisor makes systemd's propagation link itself. Neither
+        # `..` nor a symlink the workload plants on /run/systemd/propagate or
+        # below it may send that link to a host directory outside the
+        # instance root, and a descriptor of a host file (stdin here) may
+        # not get a name inside the instance.
+        propagate_outside = work / "propagate-outside"
+        propagate_outside.mkdir()
+        propagate_outside.chmod(0o1777)
+        propagate_host = work / "propagate-host"
+        propagate_host.write_bytes(b"host")
+        propagate_host.chmod(0o666)
+        (root / "run/systemd").mkdir(parents=True)
+        for directory in (root / "run", root / "run/systemd"):
+            directory.chmod(0o777)
+        (root / "propagate-outside").write_text(str(propagate_outside))
+        with propagate_host.open("rb") as stream:
+            code, out = run("+-propagate-link", configured, stdin=stream)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        escaped = sorted(path.name for path in propagate_outside.iterdir())
+        propagate_file = root / "tmp/propagate-file"
+        propagated_directory = root / "run/systemd/propagated"
+        staged = propagated_directory / ".os-release-stage/os-release"
+        tmpfile = propagated_directory / ".os-release-stage/tmpfile"
+        long_staged = propagated_directory / ("d" * 200) / ("l" * 200)
+        propagated = (propagate_file.exists() and staged.exists() and long_staged.exists()
+                      and os.path.samefile(propagate_file, staged)
+                      and os.path.samefile(propagate_file, long_staged)
+                      and staged.read_bytes() == b"propagated"
+                      and tmpfile.exists() and tmpfile.read_bytes() == b"tmpfile")
+        refused = [name for name in ("dot", "host") if (propagated_directory / name).exists()]
+        host_links = propagate_host.stat().st_nlink
+        shutil.rmtree(root / "run")
+        propagate_file.unlink(missing_ok=True)
+        (root / "propagate-outside").unlink()
+        check("propagation link stays inside the instance root", code == 0 and fixture == [
+            "GINUX_FIXTURE: propagate-create=1", "GINUX_FIXTURE: propagate-write=10",
+            "GINUX_FIXTURE: propagate-mkdir=0", "GINUX_FIXTURE: propagate-stage-mkdir=0",
+            "GINUX_FIXTURE: propagate-tmpfile=1", "GINUX_FIXTURE: propagate-tmpfile-write=7",
+            "GINUX_FIXTURE: propagate-link=0", "GINUX_FIXTURE: propagate-tmpfile-link=0",
+            "GINUX_FIXTURE: propagate-long-mkdir=0", "GINUX_FIXTURE: propagate-long-link=0",
+            "GINUX_FIXTURE: propagate-dotdot-link=-1", "GINUX_FIXTURE: propagate-dot-link=-1",
+            "GINUX_FIXTURE: propagate-host-link=-18",
+            "GINUX_FIXTURE: propagate-inner-symlink=0",
+            "GINUX_FIXTURE: propagate-inner-link=-40", "GINUX_FIXTURE: propagate-rename=0",
+            "GINUX_FIXTURE: propagate-symlink=0", "GINUX_FIXTURE: propagate-escape-link=-40"]
+              and not escaped and propagated and not refused and host_links == 1, code,
+              f"{out}outside directory: {escaped} propagated: {propagated} "
+              f"created: {refused} host file links: {host_links}")
         alias_config = work / "network-alias.toml"
         alias_config.write_text(network_config.read_text().replace(
             'backend = "shared"', '''backend = "shared"
@@ -1013,8 +1094,14 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             "GINUX_FIXTURE: metadata-utimensat-empty-denied=-1",
             "GINUX_FIXTURE: metadata-fsetxattr-denied=-1",
             "GINUX_FIXTURE: metadata-fremovexattr-denied=-1",
+            "GINUX_FIXTURE: metadata-ftruncate-denied=-1",
+            "GINUX_FIXTURE: metadata-fallocate-denied=-1",
             "GINUX_FIXTURE: metadata-utimensat-allowed=0",
             "GINUX_FIXTURE: metadata-futimens-allowed=0",
+            "GINUX_FIXTURE: metadata-ftruncate-allowed=0",
+            "GINUX_FIXTURE: metadata-fallocate-allowed=0",
+            "GINUX_FIXTURE: metadata-ftruncate-readonly-allowed=-22",
+            "GINUX_FIXTURE: metadata-fallocate-readonly-allowed=-9",
             "GINUX_FIXTURE: metadata-utimensat-empty-allowed=0",
             "GINUX_FIXTURE: metadata-utimensat-symlink-itself-allowed=0",
             "GINUX_FIXTURE: metadata-fchmodat-dirty-r10-allowed=0",
@@ -1195,13 +1282,6 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # Ginux makes systemd's propagation links into /run/systemd/propagate.
         (root / "run/systemd/propagate").mkdir(parents=True, exist_ok=True)
         (root / "run/systemd/propagate").chmod(0o777)
-        # A host directory any user may write to, outside the root: the
-        # workload links /run/systemd/propagate/escape to it and asks for a
-        # propagation link through it, which must not land there.
-        escape_scratch = work / "escape-scratch"
-        escape_scratch.mkdir()
-        escape_scratch.chmod(0o1777)
-        (root / "escape-target").write_text(str(escape_scratch))
         # Earlier scenarios may leave their own files in /denied; this one
         # must add nothing there.
         denied_names = sorted(p.name for p in (root / "denied").iterdir())
@@ -1258,9 +1338,6 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: cwd-utimens-allowed=0",
                               "GINUX_FIXTURE: proc-fd-link-allowed=0",
                               "GINUX_FIXTURE: propagate-link-allowed=0",
-                              "GINUX_FIXTURE: propagate-link-escape=-40",
-                              "GINUX_FIXTURE: propagate-link-dotdot=-1",
-                              "GINUX_FIXTURE: propagate-link-tmpfile=0",
                               "GINUX_FIXTURE: linkat-o-tmpfile-allowed=0",
                               "GINUX_FIXTURE: unix-bind-denied=-1",
                               "GINUX_FIXTURE: unix-bind-relative-denied=-1",
@@ -1293,8 +1370,6 @@ port_forwards = ["udp/lo/18083/18081"]'''))
               == (root / "tmp/allowed").stat().st_ino
               and (root / "run/systemd/propagate/allowed-link").stat().st_ino
               == (root / "tmp/allowed").stat().st_ino
-              and not any(escape_scratch.iterdir())
-              and (root / "run/systemd/propagate/tmpfile-link").is_file()
               and (root / "tmp/o-tmpfile-link").is_file()
               and stat.S_ISSOCK((root / "tmp/allowed.sock").lstat().st_mode)
               and stat.S_ISSOCK((root / "tmp/pair.sock").lstat().st_mode), code, out)
@@ -1346,77 +1421,6 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                               "GINUX_FIXTURE: propagate-link-host-file=-18"]
               and (root / "tmp/fchmod-stdout").stat().st_mode & 0o7777 == 0o600
               and not os.path.lexists(root / "run/systemd/propagate/host-stdin"), code, out)
-
-        # The workload runs as host uid and gid 65534. Through fstat,
-        # newfstatat of the descriptor with AT_EMPTY_PATH, stat, lstat (as
-        # glibc's newfstatat with AT_SYMLINK_NOFOLLOW), newfstatat and statx
-        # (git compares lstat's owner with geteuid) a file of that host
-        # identity reads as the virtual identity, [access] uid = 1000 and
-        # gid = 1000 or root without it; any other owner reads as 65534, uid
-        # and gid separately, so root's /scenario and a file of another user
-        # never read as the workload's own. A statx with a NULL buffer does
-        # not disturb the next fstat.
-        identity_config = work / "identity.toml"
-        identity_config.write_text(configured.read_text() + "\n[access]\nuid = 1000\ngid = 1000\n")
-        (root / "other-owned").write_text("other\n")
-        os.chown(root / "other-owned", 4242, 4243)
-        (root / "mixed-uid").write_text("mixed\n")
-        os.chown(root / "mixed-uid", 65534, 4243)
-        (root / "mixed-gid").write_text("mixed\n")
-        os.chown(root / "mixed-gid", 4242, 65534)
-        methods = ("fstat", "fstatat-empty", "stat", "lstat", "fstatat", "statx")
-        for name, instance, virtual_uid, virtual_gid in (
-                ("[access] 1000:1000", identity_config, 1000, 1000),
-                ("root without [access]", configured, 0, 0)):
-            code, out = run("1-owner", instance, configured_launch=True)
-            fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
-            owners = (("own", virtual_uid, virtual_gid), ("root", 65534, 65534),
-                      ("other", 65534, 65534), ("mixed-uid", virtual_uid, 65534),
-                      ("mixed-gid", 65534, virtual_gid))
-            check(f"stat-family owners follow the virtual identity ({name})", code == 0
-                  and fixture == [f"GINUX_FIXTURE: process-geteuid={virtual_uid}:{virtual_gid}"]
-                  + [f"GINUX_FIXTURE: {file}-{method}={uid}:{gid}"
-                     for file, uid, gid in owners for method in methods]
-                  + ["GINUX_FIXTURE: statx-null-buffer=-14",
-                     f"GINUX_FIXTURE: own-fstat-after-null-statx={virtual_uid}:{virtual_gid}",
-                     "GINUX_FIXTURE: own-mode-after-null-statx=32768"]
-                  and (root / "tmp/owner-probe").stat().st_uid == 65534, code, out)
-        for name in ("other-owned", "mixed-uid", "mixed-gid"):
-            os.unlink(root / name)
-
-        # A child's exit interrupts each timed call (its SIGCHLD, ignored by
-        # default, stops a traced task). poll, relative clock_nanosleep and a
-        # timed futex wait return ERESTART_RESTARTBLOCK and continue as
-        # restart_syscall, admitted as the continuation of the call under the
-        # operation that admitted it; ppoll restarts as itself. Each runs to
-        # its timeout, a poll interrupted twice too. With a SIGCHLD handler
-        # the poll returns EINTR. restart_syscall on its own, also right
-        # after a handler ran, stays unknown to the contract (ENOSYS).
-        code, out = run("1-restart", configured)
-        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
-        operations = {"7": "syscall.poll", "230": "syscall.clock_nanosleep",
-                      "202": "syscall.futex"}
-        continuations = [(line.split(" restart-of=", 1)[1].split()[0],
-                          line.split(" operation=", 1)[1].split()[0])
-                         for line in out.splitlines()
-                         if "surface=restart-continuation" in line]
-        check("interrupted timed calls continue through restart_syscall", code == 0
-              and fixture == ["GINUX_FIXTURE: restart-bare=-38",
-                              "GINUX_FIXTURE: restart-poll=0",
-                              "GINUX_FIXTURE: restart-ppoll=0",
-                              "GINUX_FIXTURE: restart-clock-nanosleep=0",
-                              "GINUX_FIXTURE: restart-futex=-110",
-                              "GINUX_FIXTURE: restart-poll-twice=0",
-                              "GINUX_FIXTURE: restart-handler-installed=0",
-                              "GINUX_FIXTURE: restart-handled-poll=-4",
-                              "GINUX_FIXTURE: restart-handled-bare=-38",
-                              "GINUX_FIXTURE: restart-handler-ran=1",
-                              "GINUX_FIXTURE: restart-bare-after=-38"]
-              and set(operations) <= {number for number, _ in continuations}
-              # One poll interrupted once and one twice: at least three.
-              and sum(number == "7" for number, _ in continuations) >= 3
-              and all(operations.get(number) == operation
-                      for number, operation in continuations), code, out)
 
         # A sibling thread dup2s a read-only file onto the number an O_TRUNC
         # reopen returns, in a loop: only the checked open file is truncated.
@@ -1541,6 +1545,43 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                                   "GINUX_FIXTURE: readlink-console=1",
                                   "GINUX_FIXTURE: readlink-pipe-not-console=1",
                                   "GINUX_FIXTURE: child-std-streams=7"], code, out)
+
+        # The workload runs as host uid and gid 65534. Through fstat,
+        # newfstatat of the descriptor with AT_EMPTY_PATH, stat, lstat (as
+        # glibc's newfstatat with AT_SYMLINK_NOFOLLOW), newfstatat and statx
+        # (git compares lstat's owner with geteuid) a file of that host
+        # identity reads as the virtual identity, [access] uid = 1000 and
+        # gid = 1000 or root without it; any other owner reads as 65534, uid
+        # and gid separately, so root's /scenario and a file of another user
+        # never read as the workload's own. A statx with a NULL buffer does
+        # not disturb the next fstat.
+        identity_config = work / "identity.toml"
+        identity_config.write_text(configured.read_text() + "\n[access]\nuid = 1000\ngid = 1000\n")
+        (root / "other-owned").write_text("other\n")
+        os.chown(root / "other-owned", 4242, 4243)
+        (root / "mixed-uid").write_text("mixed\n")
+        os.chown(root / "mixed-uid", 65534, 4243)
+        (root / "mixed-gid").write_text("mixed\n")
+        os.chown(root / "mixed-gid", 4242, 65534)
+        methods = ("fstat", "fstatat-empty", "stat", "lstat", "fstatat", "statx")
+        for name, instance, virtual_uid, virtual_gid in (
+                ("[access] 1000:1000", identity_config, 1000, 1000),
+                ("root without [access]", configured, 0, 0)):
+            code, out = run("@", instance, configured_launch=True)
+            fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+            owners = (("own", virtual_uid, virtual_gid), ("root", 65534, 65534),
+                      ("other", 65534, 65534), ("mixed-uid", virtual_uid, 65534),
+                      ("mixed-gid", 65534, virtual_gid))
+            check(f"stat-family owners follow the virtual identity ({name})", code == 0
+                  and fixture == [f"GINUX_FIXTURE: process-geteuid={virtual_uid}:{virtual_gid}"]
+                  + [f"GINUX_FIXTURE: {file}-{method}={uid}:{gid}"
+                     for file, uid, gid in owners for method in methods]
+                  + ["GINUX_FIXTURE: statx-null-buffer=-14",
+                     f"GINUX_FIXTURE: own-fstat-after-null-statx={virtual_uid}:{virtual_gid}",
+                     "GINUX_FIXTURE: own-mode-after-null-statx=32768"]
+                  and (root / "tmp/owner-probe").stat().st_uid == 65534, code, out)
+        for name in ("other-owned", "mixed-uid", "mixed-gid"):
+            os.unlink(root / name)
 
         # The protected null (240) and console (241) descriptors survive every
         # call that would close, replace or mark them close-on-exec, with

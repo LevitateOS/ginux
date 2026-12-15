@@ -239,6 +239,27 @@ static void restart_handler(int signal)
     ++restart_signals;
 }
 
+/* Run NUMBER while CHILDREN children exit, 50 ms and 300 ms into it. Under
+ * ptrace a child's SIGCHLD, ignored by default, still interrupts the call; a
+ * timed poll, relative clock_nanosleep or timed futex wait then returns
+ * ERESTART_RESTARTBLOCK and Linux continues it as restart_syscall. */
+static long while_children_exit(int children, long number, word a, word b, word c, word d)
+{
+    static const word delays[2][2] = {{0, 50000000}, {0, 300000000}};
+    long pids[2] = {0, 0};
+    int status = 0;
+    for (int at = 0; at < children; ++at) {
+        pids[at] = call3(57, 0, 0, 0);
+        if (pids[at] == 0) {
+            call4(230, 1 /* CLOCK_MONOTONIC */, 0, (word)delays[at], 0);
+            call3(231, 0, 0, 0);
+        }
+    }
+    long result = call4(number, a, b, c, d);
+    for (int at = 0; at < children; ++at) call4(61, pids[at], (word)&status, 0, 0);
+    return result;
+}
+
 /* What a SIGUSR1 handler saw in its ucontext: count, rip, rax, rdi, rsi.
  * scripts/test-native-replay-signal.py reads it from the fixture's memory. */
 static volatile word replay_signal_context[5];
@@ -744,9 +765,10 @@ static void print_owner(const char *file, const char *method, long result,
 /* The owner of PATH through every stat-family call: fstat of an open
  * descriptor and newfstatat of it with AT_EMPTY_PATH, stat, lstat as glibc
  * issues it (newfstatat with AT_SYMLINK_NOFOLLOW; lstat(2) itself is not in
- * catalog 2), newfstatat and statx. x86-64 struct stat has st_uid and st_gid at 32-bit
- * words 7 and 8; struct statx has stx_mask at word 0 and stx_uid and stx_gid
- * at words 5 and 6, valid with STATX_UID and STATX_GID (0x18) in the mask. */
+ * catalog 2), newfstatat and statx. x86-64 struct stat has st_uid and st_gid
+ * at 32-bit words 7 and 8; struct statx has stx_mask at word 0 and stx_uid
+ * and stx_gid at words 5 and 6, valid with STATX_UID and STATX_GID (0x18) in
+ * the mask. */
 static void report_owners(const char *file, const char *path)
 {
     unsigned int st[36], sx[64];
@@ -772,43 +794,6 @@ static void report_owners(const char *file, const char *path)
     if (result == 0 && (sx[0] & 0x18) != 0x18) result = -1000;
     print_owner(file, "statx", result, sx[5], sx[6]);
 }
-
-/* Run NUMBER while CHILDREN children exit, 20 ms and 120 ms into it. Under
- * ptrace a child's SIGCHLD, ignored by default, still interrupts the call; a
- * timed poll, relative clock_nanosleep or timed futex wait then returns
- * ERESTART_RESTARTBLOCK and Linux continues it as restart_syscall. */
-static long while_child_exits(int children, long number, word a, word b, word c, word d)
-{
-    static const word delays[2][2] = {{0, 20000000}, {0, 120000000}};
-    long pids[2] = {0, 0};
-    int status = 0;
-    for (int at = 0; at < children; ++at) {
-        pids[at] = call3(57, 0, 0, 0);
-        if (pids[at] == 0) {
-            call4(230, 1 /* CLOCK_MONOTONIC */, 0, (word)delays[at], 0);
-            call3(231, 0, 0, 0);
-        }
-    }
-    long result = call4(number, a, b, c, d);
-    for (int at = 0; at < children; ++at) call4(61, pids[at], (word)&status, 0, 0);
-    return result;
-}
-
-static volatile int caught_signals;
-
-static void count_signal(int number)
-{
-    (void)number;
-    ++caught_signals;
-}
-
-/* The SA_RESTORER trampoline: rt_sigreturn. */
-void fixture_signal_return(void);
-__asm__(".global fixture_signal_return\n"
-        "fixture_signal_return:\n"
-        "mov $15, %eax\n"
-        "syscall\n"
-        "ud2\n");
 
 long native_fixture_main(const word *stack)
 {
@@ -1213,7 +1198,7 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: int80-fork=", pid);
         return 0;
     }
-    case '@': {
+    case '=': {
         /* Thread-directed signals name virtual tids, and musl's
          * `__membarrier` fallback sends SIGSYNCCALL to every sibling and
          * waits for each handler. A native lane that denies tkill leaves
@@ -1448,6 +1433,93 @@ long native_fixture_main(const word *stack)
         if (call3(0, result, (word)content, sizeof content) != 8) matches = 0;
         for (word i = 0; i < 8; ++i) matches &= content[i] == original[i];
         print_result("GINUX_FIXTURE: locked-read-content=", matches);
+        return 0;
+    }
+    case '+': {
+        /* The supervisor makes systemd's propagation link, a linkat of
+         * /proc/self/fd/N to a name under /run/systemd/propagate, itself.
+         * /propagate-outside names a host directory the test owns, next to
+         * the instance root. Neither `..` nor a symlink the workload plants
+         * inside or in place of the propagation directory may take the link
+         * there, and fd 0, a host file outside the instance root, may not
+         * get a name. Links into real directories still work: of a file, of
+         * an O_TMPFILE file as systemd makes them, and with a name longer
+         * than 384 bytes. */
+        char outside[256], sources[2][32], long_path[448];
+        const char *prefix;
+        long fds[2], read;
+        word length;
+        long fd = call3(2, (word)"/propagate-outside", 0, 0);
+        if (fd < 0) return 90;
+        read = call3(0, fd, (word)outside, sizeof outside - 1);
+        call3(3, fd, 0, 0);
+        if (read <= 0) return 91;
+        outside[read] = 0;
+        fds[0] = call3(2, (word)"/tmp/propagate-file", 01101 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
+        print_result("GINUX_FIXTURE: propagate-create=", fds[0] >= 0);
+        if (fds[0] < 0) return 92;
+        print_result("GINUX_FIXTURE: propagate-write=", call3(1, fds[0], (word)"propagated", 10));
+        print_result("GINUX_FIXTURE: propagate-mkdir=",
+                     call3(83, (word)"/run/systemd/propagate", 0755, 0));
+        print_result("GINUX_FIXTURE: propagate-stage-mkdir=",
+                     call3(83, (word)"/run/systemd/propagate/.os-release-stage", 0755, 0));
+        fds[1] = call3(2, (word)"/run/systemd/propagate/.os-release-stage",
+                       020200001 /* O_TMPFILE|O_WRONLY */, 0644);
+        print_result("GINUX_FIXTURE: propagate-tmpfile=", fds[1] >= 0);
+        if (fds[1] < 0) return 93;
+        print_result("GINUX_FIXTURE: propagate-tmpfile-write=",
+                     call3(1, fds[1], (word)"tmpfile", 7));
+        for (word i = 0; i < 2; ++i) {
+            char digits[8];
+            word count = 0, value = fds[i];
+            length = 0;
+            prefix = "/proc/self/fd/";
+            while (*prefix) sources[i][length++] = *prefix++;
+            do digits[count++] = '0' + value % 10; while (value /= 10);
+            while (count) sources[i][length++] = digits[--count];
+            sources[i][length] = 0;
+        }
+        print_result("GINUX_FIXTURE: propagate-link=",
+                     call5(265, -100, (word)sources[0], -100,
+                           (word)"/run/systemd/propagate/.os-release-stage/os-release",
+                           0x400 /* AT_SYMLINK_FOLLOW */));
+        print_result("GINUX_FIXTURE: propagate-tmpfile-link=",
+                     call5(265, -100, (word)sources[1], -100,
+                           (word)"/run/systemd/propagate/.os-release-stage/tmpfile", 0x400));
+        length = 0;
+        prefix = "/run/systemd/propagate/";
+        while (*prefix) long_path[length++] = *prefix++;
+        while (length < 223) long_path[length++] = 'd';
+        long_path[length] = 0;
+        print_result("GINUX_FIXTURE: propagate-long-mkdir=", call3(83, (word)long_path, 0755, 0));
+        long_path[length++] = '/';
+        while (length < 424) long_path[length++] = 'l';
+        long_path[length] = 0;
+        print_result("GINUX_FIXTURE: propagate-long-link=",
+                     call5(265, -100, (word)sources[0], -100, (word)long_path, 0x400));
+        /* Four `..` from the propagation directory leave the instance root. */
+        print_result("GINUX_FIXTURE: propagate-dotdot-link=",
+                     call5(265, -100, (word)sources[0], -100,
+                           (word)"/run/systemd/propagate/../../../../propagate-outside/dotdot",
+                           0x400));
+        print_result("GINUX_FIXTURE: propagate-dot-link=",
+                     call5(265, -100, (word)sources[0], -100,
+                           (word)"/run/systemd/propagate/./dot", 0x400));
+        print_result("GINUX_FIXTURE: propagate-host-link=",
+                     call5(265, -100, (word)"/proc/self/fd/0", -100,
+                           (word)"/run/systemd/propagate/host", 0x400));
+        print_result("GINUX_FIXTURE: propagate-inner-symlink=",
+                     call3(88, (word)outside, (word)"/run/systemd/propagate/outside", 0));
+        print_result("GINUX_FIXTURE: propagate-inner-link=",
+                     call5(265, -100, (word)sources[0], -100,
+                           (word)"/run/systemd/propagate/outside/inner", 0x400));
+        print_result("GINUX_FIXTURE: propagate-rename=",
+                     call3(82, (word)"/run/systemd/propagate", (word)"/run/systemd/propagated", 0));
+        print_result("GINUX_FIXTURE: propagate-symlink=",
+                     call3(88, (word)outside, (word)"/run/systemd/propagate", 0));
+        print_result("GINUX_FIXTURE: propagate-escape-link=",
+                     call5(265, -100, (word)sources[0], -100,
+                           (word)"/run/systemd/propagate/escaped", 0x400));
         return 0;
     }
     case 'N': {
@@ -1831,10 +1903,38 @@ long native_fixture_main(const word *stack)
                      call5(190, denied, (word)"user.ginux", (word)"x", 1, 0));
         print_result("GINUX_FIXTURE: metadata-fremovexattr-denied=",
                      call3(199, denied, (word)"user.ginux", 0));
+        /* ftruncate and fallocate mutate the file through the descriptor.
+         * On this O_RDONLY descriptor the kernel itself would fail them
+         * (EINVAL / EBADF, FMODE_WRITE required); the supervisor write-deny
+         * judgment must win first and return EPERM, exactly as futimens and
+         * fsetxattr do on the same descriptor above. A write-open descriptor
+         * to a denied path cannot be obtained inside the guest (open-time
+         * judgment denies it); an inherited or pre-policy write descriptor
+         * is the real-world bypass this guard closes. */
+        print_result("GINUX_FIXTURE: metadata-ftruncate-denied=",
+                     call3(77, denied, 0, 0));
+        print_result("GINUX_FIXTURE: metadata-fallocate-denied=",
+                     call4(285, denied, 0, 0, 4096));
         print_result("GINUX_FIXTURE: metadata-utimensat-allowed=",
                      call4(280, -100, (word)"/allowed", (word)stamp, 0));
         print_result("GINUX_FIXTURE: metadata-futimens-allowed=",
                      call4(280, allowed, 0, (word)stamp, 0));
+        {
+            /* ftruncate/fallocate need a write-open descriptor; /allowed is
+             * outside the deny list so the open-time judgment admits it. */
+            long writable = call3(2, (word)"/allowed", 1 /* O_WRONLY */, 0);
+            print_result("GINUX_FIXTURE: metadata-ftruncate-allowed=",
+                         call3(77, writable, 1, 0));
+            print_result("GINUX_FIXTURE: metadata-fallocate-allowed=",
+                         call4(285, writable, 0, 0, 4096));
+        }
+        /* Same syscalls on the O_RDONLY *allowed* descriptor: no policy deny,
+         * so the kernel FMODE_WRITE check shows through (EINVAL / EBADF).
+         * This proves the -1 on the denied descriptor above is the policy. */
+        print_result("GINUX_FIXTURE: metadata-ftruncate-readonly-allowed=",
+                     call3(77, allowed, 1, 0));
+        print_result("GINUX_FIXTURE: metadata-fallocate-readonly-allowed=",
+                     call4(285, allowed, 0, 0, 4096));
         print_result("GINUX_FIXTURE: metadata-utimensat-empty-allowed=",
                      call4(280, allowed, (word)"", (word)stamp, 0x1000));
         print_result("GINUX_FIXTURE: metadata-utimensat-symlink-itself-allowed=",
@@ -2304,6 +2404,35 @@ long native_fixture_main(const word *stack)
                      call3(435, (word)&args, sizeof args, 0));
         return 0;
     }
+    case '@': {
+        /* scripts/test-native-supervision.py runs this with [access] uid =
+         * 1000 and gid = 1000 while the workload runs as another host uid. A
+         * file the workload made reads as owned by geteuid and getegid
+         * through every stat-family call; any other owner (/scenario is
+         * root's, /other-owned is 4242:4243) reads as 65534, uid and gid
+         * separately: /mixed-uid has the workload's host uid and another
+         * gid, /mixed-gid the reverse. */
+        unsigned int euid = (unsigned int)call3(107, 0, 0, 0);
+        print_owner("process", "geteuid", 0, euid, (unsigned int)call3(108, 0, 0, 0));
+        call3(3, call4(2, (word)"/tmp/owner-probe", 0x241 /* O_WRONLY|O_CREAT|O_TRUNC */,
+                       0644, 0), 0, 0);
+        report_owners("own", "/tmp/owner-probe");
+        report_owners("root", "/scenario");
+        report_owners("other", "/other-owned");
+        report_owners("mixed-uid", "/mixed-uid");
+        report_owners("mixed-gid", "/mixed-gid");
+        /* A statx with a NULL buffer fails with EFAULT and must not make the
+         * next fstat be read as a struct statx. */
+        unsigned int st[36];
+        long null_statx = call5(332, (word)-100, (word)"/tmp/owner-probe", 0,
+                                0x7ff /* STATX_BASIC_STATS */, 0);
+        long probe = call3(2, (word)"/tmp/owner-probe", 0 /* O_RDONLY */, 0);
+        long probed = call3(5, probe, (word)st, 0);
+        print_result("GINUX_FIXTURE: statx-null-buffer=", null_statx);
+        print_owner("own", "fstat-after-null-statx", probed, st[7], st[8]);
+        print_result("GINUX_FIXTURE: own-mode-after-null-statx=", st[6] & 0170000);
+        return 0;
+    }
     case '6': {
         /* A low descriptor is an ordinary descriptor: after close(0), a
          * read-only open lands on 0 and fchmod on it is judged by its file. */
@@ -2738,6 +2867,55 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: child-status=", (status >> 8) & 0xff);
         print_result("GINUX_FIXTURE: signal-handled=", restart_signals > 0);
         print_result("GINUX_FIXTURE: helper-wait=", call4(61, helper, (word)&status, 0, 0) == helper);
+        return 0;
+    }
+    case '%': {
+        /* Each timed call below is interrupted by a child's exit and
+         * continues to its timeout: poll, ppoll (which Linux restarts as
+         * itself) and clock_nanosleep return 0 and the futex wait
+         * ETIMEDOUT; a poll interrupted twice still times
+         * out. With a SIGCHLD handler the interrupted poll returns EINTR
+         * instead, and restart_syscall right after it, like restart_syscall
+         * on its own, stays unknown to the contract: ENOSYS. */
+        static const word sleep_for[2] = {1, 0};
+        static const word futex_timeout[2] = {1, 0};
+        static int futex_word = 0;
+        int fds[2] = {-1, -1}, status = 0;
+        print_result("GINUX_FIXTURE: restart-bare=", call3(219, 0, 0, 0));
+        if (call3(293, (word)fds, 0, 0) != 0) return 82;
+        int pollfd[2] = {fds[0], 1 /* events POLLIN, revents 0 */};
+        print_result("GINUX_FIXTURE: restart-poll=",
+                     while_children_exit(1, 7, (word)pollfd, 1, 1000, 0));
+        word ppoll_timeout[2] = {1, 0};
+        print_result("GINUX_FIXTURE: restart-ppoll=",
+                     while_children_exit(1, 271, (word)pollfd, 1, (word)ppoll_timeout, 0));
+        print_result("GINUX_FIXTURE: restart-clock-nanosleep=",
+                     while_children_exit(1, 230, 1 /* CLOCK_MONOTONIC */, 0, (word)sleep_for, 0));
+        print_result("GINUX_FIXTURE: restart-futex=",
+                     while_children_exit(1, 202, (word)&futex_word, 128 /* FUTEX_WAIT_PRIVATE */,
+                                         0, (word)futex_timeout));
+        print_result("GINUX_FIXTURE: restart-poll-twice=",
+                     while_children_exit(2, 7, (word)pollfd, 1, 1000, 0));
+        struct { word handler, flags, restorer, mask; } action = {
+            (word)restart_handler, 0x04000000 /* SA_RESTORER */, (word)sigchld_restorer, 0};
+        print_result("GINUX_FIXTURE: restart-handler-installed=",
+                     call4(13, 17 /* SIGCHLD */, (word)&action, 0, 8));
+        /* restart_syscall right after the handled interruption, with no
+         * other call between: the handler's rt_sigreturn ended any
+         * continuation (Linux itself answers EINTR). */
+        long child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            static const word delay[2] = {0, 50000000};
+            call4(230, 1 /* CLOCK_MONOTONIC */, 0, (word)delay, 0);
+            call3(231, 0, 0, 0);
+        }
+        long handled_poll = call4(7, (word)pollfd, 1, 1000, 0);
+        long handled_bare = call3(219, 0, 0, 0);
+        call4(61, child, (word)&status, 0, 0);
+        print_result("GINUX_FIXTURE: restart-handled-poll=", handled_poll);
+        print_result("GINUX_FIXTURE: restart-handled-bare=", handled_bare);
+        print_result("GINUX_FIXTURE: restart-handler-ran=", restart_signals > 0);
+        print_result("GINUX_FIXTURE: restart-bare-after=", call3(219, 0, 0, 0));
         return 0;
     }
     case 'e': {
@@ -3480,42 +3658,10 @@ long native_fixture_main(const word *stack)
                      call5(265, tmp_directory, (word)fd_path(path, "/proc/self/fd/", allowed),
                            (word)-100, (word)"/tmp/allowed-alias", 0));
         /* Ginux makes the systemd propagation link beneath the instance root:
-         * a real directory there gets the new name, but a link at
-         * /run/systemd/propagate/escape to a host directory (named in
-         * /escape-target) cannot take it out of the root. */
+         * a real directory there gets the new name. */
         print_result("GINUX_FIXTURE: propagate-link-allowed=",
                      call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", allowed),
                            (word)-100, (word)"/run/systemd/propagate/allowed-link", 0x400));
-        char escape[256];
-        long escape_length = -1, escape_file = call3(2, (word)"/escape-target", 0, 0);
-        if (escape_file >= 0) escape_length = call3(0, escape_file, (word)escape, sizeof escape - 1);
-        escape[escape_length > 0 ? escape_length : 0] = 0;
-        call3(88, (word)escape, (word)"/run/systemd/propagate/escape", 0);
-        print_result("GINUX_FIXTURE: propagate-link-escape=",
-                     call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", allowed),
-                           (word)-100, (word)"/run/systemd/propagate/escape/escaped", 0x400));
-        /* `..` in the destination is refused like a destination outside
-         * /run/systemd/propagate/, however far it climbs (here towards the
-         * host directory); an O_TMPFILE file still gets its name. */
-        char dotdot[512];
-        word dotdot_at = 0;
-        const char *dotdot_prefix = "/run/systemd/propagate";
-        while (*dotdot_prefix) dotdot[dotdot_at++] = *dotdot_prefix++;
-        for (int level = 0; level < 16; ++level) {
-            dotdot[dotdot_at++] = '/';
-            dotdot[dotdot_at++] = '.';
-            dotdot[dotdot_at++] = '.';
-        }
-        for (const char *part = escape; *part && dotdot_at < sizeof dotdot - 16;) dotdot[dotdot_at++] = *part++;
-        for (const char *part = "/dotdot"; *part;) dotdot[dotdot_at++] = *part++;
-        dotdot[dotdot_at] = 0;
-        print_result("GINUX_FIXTURE: propagate-link-dotdot=",
-                     call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", allowed),
-                           (word)-100, (word)dotdot, 0x400));
-        long tmpfile = call4(2, (word)"/tmp", 020200002 /* O_TMPFILE|O_RDWR */, 0600, 0);
-        print_result("GINUX_FIXTURE: propagate-link-tmpfile=",
-                     call5(265, (word)-100, (word)fd_path(path, "/proc/self/fd/", tmpfile),
-                           (word)-100, (word)"/run/systemd/propagate/tmpfile-link", 0x400));
         /* An unnamed descriptor has no instance path to rewrite the
          * /proc/self/fd/N source to; Ginux links the descriptor's own inode
          * into the destination directory the call named. */
@@ -3652,90 +3798,6 @@ long native_fixture_main(const word *stack)
         return 0;
     }
     case '1': {
-        /* scripts/test-native-supervision.py runs "1-owner" with [access]
-         * uid = 1000 and gid = 1000 while the workload runs as host uid
-         * 65534. A file the workload made reads as owned by geteuid and
-         * getegid through every stat-family call; any other owner
-         * (/scenario is root's, /other-owned is 4242:4243) reads as 65534,
-         * uid and gid separately: /mixed-uid has the workload's host uid and
-         * another gid, /mixed-gid the reverse. */
-        if (scenario[2] == 'o') {
-            unsigned int euid = (unsigned int)call3(107, 0, 0, 0);
-            print_owner("process", "geteuid", 0, euid, (unsigned int)call3(108, 0, 0, 0));
-            call3(3, call4(2, (word)"/tmp/owner-probe", 0x241 /* O_WRONLY|O_CREAT|O_TRUNC */,
-                           0644, 0), 0, 0);
-            report_owners("own", "/tmp/owner-probe");
-            report_owners("root", "/scenario");
-            report_owners("other", "/other-owned");
-            report_owners("mixed-uid", "/mixed-uid");
-            report_owners("mixed-gid", "/mixed-gid");
-            /* A statx with a NULL buffer fails with EFAULT and must not make
-             * the next fstat be read as a struct statx. */
-            unsigned int st[36];
-            long null_statx = call5(332, (word)-100, (word)"/tmp/owner-probe", 0,
-                                    0x7ff /* STATX_BASIC_STATS */, 0);
-            long probe = call3(2, (word)"/tmp/owner-probe", 0 /* O_RDONLY */, 0);
-            long probed = call3(5, probe, (word)st, 0);
-            print_result("GINUX_FIXTURE: statx-null-buffer=", null_statx);
-            print_owner("own", "fstat-after-null-statx", probed, st[7], st[8]);
-            print_result("GINUX_FIXTURE: own-mode-after-null-statx=", st[6] & 0170000);
-            return 0;
-        }
-        /* "1-restart": each timed call below is interrupted by a child's
-         * exit and continues to its timeout: poll, ppoll (which Linux
-         * restarts as itself) and clock_nanosleep return 0 and the futex
-         * wait ETIMEDOUT; a poll interrupted twice still times out. With a
-         * SIGCHLD handler the interrupted poll returns EINTR instead, and
-         * restart_syscall after the handler, like restart_syscall on its
-         * own, stays unknown to the contract: ENOSYS. */
-        if (scenario[2] == 'r') {
-            static const word sleep_for[2] = {0, 300000000};
-            static int futex_word = 0;
-            int pipe[2] = {-1, -1};
-            int pollfd[2];
-            word timeout[2] = {0, 300000000};
-            print_result("GINUX_FIXTURE: restart-bare=", call3(219, 0, 0, 0));
-            if (call3(293, (word)pipe, 0, 0) != 0) return 82;
-            pollfd[0] = pipe[0];
-            pollfd[1] = 1 /* events POLLIN, revents 0 */;
-            print_result("GINUX_FIXTURE: restart-poll=",
-                         while_child_exits(1, 7, (word)pollfd, 1, 300, 0));
-            print_result("GINUX_FIXTURE: restart-ppoll=",
-                         while_child_exits(1, 271, (word)pollfd, 1, (word)timeout, 0));
-            print_result("GINUX_FIXTURE: restart-clock-nanosleep=",
-                         while_child_exits(1, 230, 1 /* CLOCK_MONOTONIC */, 0, (word)sleep_for, 0));
-            timeout[0] = 0;
-            timeout[1] = 300000000;
-            print_result("GINUX_FIXTURE: restart-futex=",
-                         while_child_exits(1, 202, (word)&futex_word, 128 /* FUTEX_WAIT_PRIVATE */,
-                                           0, (word)timeout));
-            print_result("GINUX_FIXTURE: restart-poll-twice=",
-                         while_child_exits(2, 7, (word)pollfd, 1, 300, 0));
-            word action[4] = {(word)count_signal, 0x04000000 /* SA_RESTORER */,
-                              (word)fixture_signal_return, 0};
-            print_result("GINUX_FIXTURE: restart-handler-installed=",
-                         call4(13, 17 /* SIGCHLD */, (word)action, 0, 8));
-            /* restart_syscall right after the handled interruption, with
-             * no other call between: the handler's rt_sigreturn ended any
-             * continuation (Linux itself would answer EINTR). */
-            static const word handled_delay[2] = {0, 20000000};
-            int handled_status = 0;
-            long handled_child = call3(57, 0, 0, 0);
-            if (handled_child == 0) {
-                call4(230, 1 /* CLOCK_MONOTONIC */, 0, (word)handled_delay, 0);
-                call3(231, 0, 0, 0);
-            }
-            long handled_poll = call4(7, (word)pollfd, 1, 300, 0);
-            long handled_bare = call3(219, 0, 0, 0);
-            call4(61, handled_child, (word)&handled_status, 0, 0);
-            print_result("GINUX_FIXTURE: restart-handled-poll=", handled_poll);
-            print_result("GINUX_FIXTURE: restart-handled-bare=", handled_bare);
-            print_result("GINUX_FIXTURE: restart-handler-ran=", caught_signals > 0);
-            action[0] = 0 /* SIG_DFL */;
-            call4(13, 17, (word)action, 0, 8);
-            print_result("GINUX_FIXTURE: restart-bare-after=", call3(219, 0, 0, 0));
-            return 0;
-        }
         /* git upload-pack runs pack-objects as a fork child with a pipe on
          * its standard output; pack-objects closes that descriptor when the
          * pack is written, and git then checks fstat(1) before closing
@@ -3968,7 +4030,7 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: getcwd-null=", call3(79, 0, 4096, 0));
         return 0;
     }
-    case '%': {
+    case '~': {
         /* The confined filesystem has no extended attributes: once its
          * arguments are valid and its path or descriptor resolves, a read
          * finds none, a list is empty and a change is not supported. */

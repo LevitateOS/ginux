@@ -2770,6 +2770,25 @@ policy = "stop"
     }
 
     #[test]
+    fn override_root_and_balanced_profile_apply_exactly() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        assert!(c
+            .apply_override(b"instance.root", b"\"rocky-10.2\"")
+            .is_ok());
+        assert_eq!(c.root.as_bytes(), b"rocky-10.2");
+        assert!(c.apply_override(b"instance.root", b"bare").is_err());
+        // Balanced pairs only with ptrace-native; reach it via an atomic recipe
+        let native = VALID
+            .replace("profile = \"security\"", "profile = \"balanced\"")
+            .replace("backend = \"interpreter\"", "backend = \"ptrace-native\"");
+        let mut b = InstanceConfig::parse(native.as_bytes()).unwrap();
+        assert!(b
+            .apply_override(b"execution.profile", b"\"balanced\"")
+            .is_ok());
+        assert_eq!(b.execution_profile, ExecutionProfile::Balanced);
+    }
+
+    #[test]
     fn parses_readable_multiline_pre_boot_hooks() {
         let recipe = VALID.replace(
             "[audit]",
@@ -3674,6 +3693,25 @@ failure = "stop"
     }
 
     #[test]
+    fn derive_contract_grants_device_read_and_write_yield_device_rules() {
+        let source = VALID.replace(
+            "[storage]",
+            "[contract.devices]\ndefault = \"deny\"\nread = [\"/dev/null\"]\nwrite = [\"/dev/zero\"]\ncreate = []\n\n[storage]",
+        );
+        let c = InstanceConfig::parse(source.as_bytes()).unwrap();
+        assert!(c
+            .contract_read
+            .as_slice()
+            .iter()
+            .any(|t| t.as_bytes() == b"device.**"));
+        assert!(c
+            .contract_write
+            .as_slice()
+            .iter()
+            .any(|t| t.as_bytes() == b"device.**"));
+    }
+
+    #[test]
     fn finish_preserves_explicit_workdir_and_rejects_partial_recipe() {
         let src = VALID.replace("id = \"demo\"", "id = \"demo\"\nworkdir = \"/custom\"");
         let c = InstanceConfig::parse(src.as_bytes()).unwrap();
@@ -3744,5 +3782,24 @@ failure = "stop"
             .unwrap();
         assert_eq!(c.kernel_proc_read.as_slice().len(), 1);
         assert_eq!(c.kernel_proc_read.as_slice()[0].as_bytes(), b"/proc/**");
+    }
+
+    #[test]
+    fn port_forward_conflicts_requires_attachment_and_external_pair() {
+        // same protocol+attachment but different external AND different internal:
+        // the (attachment && external) clause must stay false; only internal equality conflicts.
+        assert!(!port_forward_conflicts(
+            b"tcp/lo/8080/80",
+            b"tcp/lo/9090/81"
+        ));
+        // same attachment+external pair conflicts even with different internal
+        assert!(port_forward_conflicts(b"tcp/lo/8080/80", b"tcp/lo/8080/81"));
+        // same internal conflicts even with different external
+        assert!(port_forward_conflicts(b"tcp/lo/8080/80", b"tcp/lo/9090/80"));
+        // different protocol never conflicts
+        assert!(!port_forward_conflicts(
+            b"tcp/lo/8080/80",
+            b"udp/lo/8080/80"
+        ));
     }
 }

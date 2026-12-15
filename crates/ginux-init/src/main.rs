@@ -3510,6 +3510,11 @@ struct NativeSupervisorTask {
     awaiting_exit: bool,
     override_exit: bool,
     override_result: i64,
+    // The admitted call now running on the host and the rule that admitted
+    // it, and the call the kernel left a restart block for (see
+    // NativeRestartBlock).
+    entry_call: Option<NativeRestartBlock>,
+    restart_block: Option<NativeRestartBlock>,
     pending_console_open: bool,
     pending_console_duplicate: i8,
     pending_console_cloexec: bool,
@@ -3553,11 +3558,6 @@ struct NativeSupervisorTask {
     // pending_statx, otherwise a struct stat.
     pending_stat: usize,
     pending_statx: bool,
-    // The admitted call now running on the host and the rule that admitted
-    // it, and the call the kernel left a restart block for (see
-    // NativeRestartBlock).
-    entry_call: Option<NativeRestartBlock>,
-    restart_block: Option<NativeRestartBlock>,
     close_range_first: i64,
     close_range_last: i64,
     close_range_split: NativeCloseRangeSplit,
@@ -6011,7 +6011,12 @@ fn native_yield_broker(
         .filter(|_| matches!(decide_systemd(24, false).action, Action::Mediate))
         .unwrap_or_else(|| exit_process(130));
     let mut budget = AuditBudget::new(AUDIT_EVENT_LIMIT);
+    let adaptive_spin = native_broker_online_cpus() > 1;
+    let mut active_burst = false;
     loop {
+        if adaptive_spin && active_burst {
+            active_burst = native_listener_wait_briefly(listener);
+        }
         let mut notification = SeccompNotification {
             id: 0,
             pid: 0,
@@ -6128,7 +6133,50 @@ fn native_yield_broker(
         if sent < 0 && sent != -ENOENT {
             exit_process(132);
         }
+        active_burst = true;
     }
+}
+
+fn native_broker_online_cpus() -> u32 {
+    const SYS_SCHED_GETAFFINITY: usize = 204;
+    let mut mask = [0u64; 16];
+    let bytes = unsafe {
+        syscall3(
+            SYS_SCHED_GETAFFINITY,
+            0,
+            core::mem::size_of_val(&mask),
+            mask.as_mut_ptr() as usize,
+        )
+    };
+    if bytes <= 0 {
+        return 1;
+    }
+    let words = ((bytes as usize) / core::mem::size_of::<u64>()).min(mask.len());
+    mask[..words].iter().map(|w| w.count_ones()).sum()
+}
+
+fn native_listener_wait_briefly(listener: usize) -> bool {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    for _ in 0..256 {
+        let mut descriptor = PollFd {
+            fd: listener as i32,
+            events: 1,
+            revents: 0,
+        };
+        let ready = unsafe { syscall3(7, &mut descriptor as *mut _ as usize, 1, 0) };
+        if ready != 0 {
+            return true;
+        }
+        for _ in 0..16 {
+            core::hint::spin_loop();
+        }
+    }
+    false
 }
 
 fn native_listener_hung_up(listener: usize) -> bool {
@@ -6413,6 +6461,8 @@ fn supervise_native(
         awaiting_exit: false,
         override_exit: false,
         override_result: 0,
+        entry_call: None,
+        restart_block: None,
         pending_console_open: false,
         pending_console_duplicate: 0,
         pending_console_cloexec: false,
@@ -6441,8 +6491,6 @@ fn supervise_native(
         pending_peercred: 0,
         pending_stat: 0,
         pending_statx: false,
-        entry_call: None,
-        restart_block: None,
         close_range_first: -1,
         close_range_last: -1,
         close_range_split: NativeCloseRangeSplit::IDLE,
@@ -6860,6 +6908,8 @@ fn supervise_native(
                 awaiting_exit: false,
                 override_exit: false,
                 override_result: 0,
+                entry_call: None,
+                restart_block: None,
                 pending_console_open: false,
                 pending_console_duplicate: 0,
                 pending_console_cloexec: false,
@@ -6892,8 +6942,6 @@ fn supervise_native(
                 pending_peercred: 0,
                 pending_stat: 0,
                 pending_statx: false,
-                entry_call: None,
-                restart_block: None,
                 close_range_first: -1,
                 close_range_last: -1,
                 close_range_split: NativeCloseRangeSplit::IDLE,
@@ -7207,8 +7255,10 @@ fn supervise_native(
         // continues it (handled below).
         let restart_block = if seccomp_entry {
             if let Some(stored) = tasks[task_index].as_mut() {
+                stored.entry_call = None;
                 stored.restart_block = None;
             }
+            task.entry_call = None;
             task.restart_block.take()
         } else {
             None
@@ -9353,7 +9403,10 @@ fn supervise_native(
                     registers.rdi,
                     console_descriptor(registers.rdi),
                 ),
-                190 | 199 => native_fd_write_denied(
+                // fsetxattr, fremovexattr, ftruncate and fallocate act on the
+                // descriptor's file. An O_RDONLY open passes the open-time
+                // write judgment, so the descriptor's target is judged here.
+                190 | 199 | 77 | 285 => native_fd_write_denied(
                     instance.config(),
                     host_pid,
                     registers.rdi,
@@ -15512,21 +15565,12 @@ fn native_device_create_denied(
     config.device_create_denied(&resolved[..resolved_len])
 }
 
-/// The link a systemd propagation call asks for: `linkat(AT_FDCWD,
-/// "/proc/self/fd/N", AT_FDCWD, "/run/systemd/propagate/...",
-/// AT_SYMLINK_FOLLOW)` gives the file descriptor N names a new name in the
-/// instance. The root has no /proc, so the supervisor links N's file itself.
-///
-/// The destination is resolved beneath the instance root
-/// (`root_descriptor`), never through `/proc/<pid>/root`, whose walk resolves
-/// an absolute link against the supervisor's own root: a link the workload
-/// planted at `/run/systemd/propagate` would otherwise send the new name to a
-/// host directory. Its parent is opened with openat2 and RESOLVE_IN_ROOT,
-/// RESOLVE_NO_SYMLINKS and RESOLVE_NO_MAGICLINKS, so no link at all is
-/// followed on the way (ELOOP), and the last component is created in that
-/// directory, as linkat creates it: a link already there is EEXIST. A `.` or
-/// `..` component is refused (EPERM), as is a destination outside
-/// /run/systemd/propagate/. Every failure is an errno for the workload.
+/// Emulates systemd's propagation link, linkat(AT_FDCWD, "/proc/self/fd/N",
+/// AT_FDCWD, "/run/systemd/propagate/...", AT_SYMLINK_FOLLOW). The parent of
+/// the new name is opened from the instance root without following any
+/// symlink. A walk of /proc/<pid>/root/... keeps the supervisor's root, so
+/// `..` at the instance root, or an absolute symlink the workload planted
+/// on the path, would leave the instance.
 #[inline(never)]
 fn native_link_tracee_fd_into_instance(
     host_pid: usize,
@@ -15534,13 +15578,13 @@ fn native_link_tracee_fd_into_instance(
     source_fd: usize,
     destination_address: usize,
 ) -> i64 {
-    const PREFIX: &[u8] = b"/run/systemd/propagate/";
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
+    const O_PATH: u64 = 0o10_000_000;
+    const O_CLOEXEC: u64 = 0o2_000_000;
+    // RESOLVE_NO_SYMLINKS also refuses magic links.
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_IN_ROOT: u64 = 0x10;
+    const AT_SYMLINK_FOLLOW: usize = 0x400;
+
     let mut source = [0u8; 96];
     let mut source_len = 0usize;
     if native_buffer_append(&mut source, &mut source_len, b"/proc/").is_none()
@@ -15563,40 +15607,38 @@ fn native_link_tracee_fd_into_instance(
     }
     source[source_len] = 0;
 
-    // The path argument is replayed from the path snapshot, which holds at
-    // most PATH_MAX bytes with its NUL.
-    let mut destination = [0u8; NATIVE_PATH_MAX];
-    let Some(destination_len) =
-        read_tracee_c_string(host_pid, destination_address, &mut destination)
+    let mut instance_path = [0u8; NATIVE_PATH_MAX];
+    let Some(instance_path_len) =
+        read_tracee_c_string(host_pid, destination_address, &mut instance_path)
     else {
         return -EFAULT;
     };
     // `.` and `..` would let the name leave the propagation directory.
-    if !destination[..destination_len].starts_with(PREFIX)
-        || destination[..destination_len]
+    if instance_path_len == 0
+        || instance_path[0] != b'/'
+        || !instance_path[..instance_path_len].starts_with(b"/run/systemd/propagate/")
+        || instance_path[..instance_path_len]
             .split(|byte| *byte == b'/')
             .any(|component| component == b"." || component == b"..")
     {
         return -EPERM;
     }
-    // `run/systemd/propagate[/subdirectories]` NUL `leaf` NUL, in place.
-    let Some(separator) = destination[..destination_len]
+    // The new name follows the last slash; the read left it NUL-terminated.
+    // Ending the parent at that slash leaves it relative to the root.
+    let slash = instance_path[..instance_path_len]
         .iter()
         .rposition(|byte| *byte == b'/')
-    else {
-        return -EPERM;
-    };
-    if separator + 1 == destination_len {
+        .unwrap_or(0);
+    if slash + 1 == instance_path_len {
         return -2;
     }
-    destination[separator] = 0;
-    let how = OpenHow {
-        // O_PATH | O_DIRECTORY | O_CLOEXEC
-        flags: 0x29_0000,
-        mode: 0,
-        // RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_IN_ROOT
-        resolve: 0x02 | 0x04 | 0x10,
-    };
+    instance_path[slash] = 0;
+
+    let how = [
+        O_PATH | O_DIRECTORY_HOST as u64 | O_CLOEXEC,
+        0,
+        RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS,
+    ];
     // RESOLVE_IN_ROOT answers EAGAIN when a rename or mount raced the walk;
     // it is tried again, and a walk that keeps racing is refused (EPERM). A
     // kernel without openat2 (ENOSYS, before Linux 5.6) cannot confine the
@@ -15608,9 +15650,9 @@ fn native_link_tracee_fd_into_instance(
             syscall4(
                 SYS_OPENAT2_HOST,
                 root_descriptor,
-                destination[1..].as_ptr() as usize,
-                &how as *const OpenHow as usize,
-                core::mem::size_of::<OpenHow>(),
+                instance_path[1..].as_ptr() as usize,
+                how.as_ptr() as usize,
+                core::mem::size_of_val(&how),
             )
         };
         if parent != -11 {
@@ -15629,8 +15671,8 @@ fn native_link_tracee_fd_into_instance(
             AT_FDCWD,
             source.as_ptr() as usize,
             parent as usize,
-            destination[separator + 1..].as_ptr() as usize,
-            0x400,
+            instance_path[slash + 1..].as_ptr() as usize,
+            AT_SYMLINK_FOLLOW,
         ) as i64
     };
     let _ = unsafe { syscall1(SYS_CLOSE_HOST, parent as usize) };

@@ -2192,6 +2192,64 @@ mod tests {
     }
 
     #[test]
+    fn setpgid_group_exists_requires_occupied_same_session_member() {
+        let mut table: ProcessTable<8> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let shell = table.fork(init).unwrap();
+        let job = table.fork(shell).unwrap();
+        // A group id from another session must not be joinable, even if occupied.
+        let outsider = table.fork(init).unwrap();
+        let other_session = table.create_session(outsider).unwrap();
+        assert_ne!(other_session, shell.pid);
+        assert_eq!(
+            table.set_process_group_for(shell, job.pid, other_session),
+            Err(ProcessError::PermissionDenied)
+        );
+        // An unoccupied pid is never a valid group, regardless of session.
+        assert_eq!(
+            table.set_process_group_for(shell, job.pid, 999),
+            Err(ProcessError::PermissionDenied)
+        );
+        // Own-pid group remains valid (control).
+        assert_eq!(
+            table.set_process_group_for(shell, job.pid, job.pid),
+            Ok(job)
+        );
+    }
+
+    #[test]
+    fn signal_action_rejects_zero_and_out_of_range_admits_max() {
+        let mut table: ProcessTable<8> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        assert_eq!(
+            table.set_signal_action(init, 0, SignalAction::Ignore),
+            Err(ProcessError::InvalidSignal)
+        );
+        assert_eq!(
+            table.set_signal_action(init, 65, SignalAction::Ignore),
+            Err(ProcessError::InvalidSignal)
+        );
+        assert_eq!(
+            table.set_signal_action(init, 64, SignalAction::Ignore),
+            Ok(())
+        );
+        assert_eq!(
+            table.set_signal_action(init, 9, SignalAction::Ignore),
+            Err(ProcessError::InvalidSignal)
+        );
+    }
+
+    #[test]
+    fn eventfd_semaphore_read_decrements_exactly_one() {
+        let mut e = EventFd::new(3, true);
+        assert_eq!(e.read(), Ok(1));
+        assert_eq!(e.read(), Ok(1));
+        assert_eq!(e.read(), Ok(1));
+        // counter must now be zero; += or /= would leave it nonzero
+        assert_eq!(e.read(), Err(ProcessError::WouldBlock));
+    }
+
+    #[test]
     fn parent_establishes_child_job_control_group() {
         let mut table: ProcessTable<8> = ProcessTable::new();
         let init = table.create_init(Credentials::root()).unwrap();
@@ -2740,5 +2798,37 @@ mod tests {
         assert_eq!(timers.read(early), Err(ProcessError::WouldBlock));
         timers.update(150);
         assert_eq!(timers.read(early), Ok(1));
+    }
+
+    #[test]
+    fn retain_increments_live_pipe_and_ignores_out_of_range() {
+        let mut pipes: PipeSpace<2, 8, 2> = PipeSpace::new();
+        let id = pipes.create_pipe(1, 5, 6, false).unwrap();
+        let before = pipes.pipe_ends(id);
+        pipes.retain(id);
+        assert_eq!(pipes.pipe_ends(id), before + 1);
+        // out-of-range pipe id must be a safe no-op (guard short-circuits before indexing)
+        pipes.retain(3);
+        assert_eq!(pipes.pipe_ends(id), before + 1);
+    }
+
+    #[test]
+    fn set_cloexec_targets_only_the_named_fd() {
+        let mut pipes: PipeSpace<2, 8, 2> = PipeSpace::new();
+        pipes.duplicate(1, 0, 5, false).unwrap();
+        pipes.duplicate(1, 0, 6, false).unwrap();
+        pipes.set_cloexec(1, 5, true).unwrap();
+        assert!(pipes.lookup(1, 5).unwrap().cloexec);
+        assert!(!pipes.lookup(1, 6).unwrap().cloexec);
+    }
+
+    #[test]
+    fn rename_task_moves_only_the_matching_member() {
+        let mut pipes: PipeSpace<2, 8, 2> = PipeSpace::new();
+        pipes.duplicate(7, 0, 5, false).unwrap();
+        assert!(pipes.lookup(7, 5).is_some());
+        pipes.rename_task(7, 9);
+        assert!(pipes.lookup(7, 5).is_none());
+        assert!(pipes.lookup(9, 5).is_some());
     }
 }
