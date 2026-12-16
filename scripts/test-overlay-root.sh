@@ -192,6 +192,10 @@ check '1: the work image is mounted' mountpoint -q "$one/scratch"
 check '1: the storage record names the digest, the cap and the requested cap' \
     test "$(cat "$one/storage")" = "overlay $manifest 1073741824 1073741824"
 check '1: the prepared base exists' test -d "$state/cache/prepared/sha256/$manifest"
+check '1: import leaves cache open to other users' \
+    test "$(stat -c '%a' "$state/cache")" = 755
+check '1: the prepared bases are root-only' \
+    test "$(stat -c '%a' "$state/cache/prepared")" = 700
 check '1: the work image is sparse and root-only' \
     test "$(stat -c '%a %u' "$one/work.img")" = '600 0'
 mkdir -p "$work/inject/sub"

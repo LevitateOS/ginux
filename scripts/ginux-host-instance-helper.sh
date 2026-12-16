@@ -832,7 +832,8 @@ prepared_base() {
     base_reference=$1
     base_hex=$2
     base_parent=$state_root/cache/prepared
-    install -d -m 700 "$state_root/cache" "$base_parent" "$base_parent/sha256"
+    # cache itself stays 0755: other users look for imported images below cache/oci.
+    install -d -m 700 "$base_parent" "$base_parent/sha256"
     base_tree=$base_parent/sha256/$base_hex
     exec 5>>"$state_root/work/root.$base_hex.lock"
     flock -x 5
