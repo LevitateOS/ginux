@@ -517,6 +517,8 @@ build-launch-fixture:
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/native-fixture.c -o .artifacts/launch/native-fixture
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/launch-contract-fixture.c -o .artifacts/launch/launch-contract-fixture
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror -DCLONE_SNAPSHOT_COLLISION -Wl,--section-start=.ginux_clone_collision=0x600000000000 tests/fixtures/native-fixture.c -o .artifacts/launch/native-clone-collision-fixture
+	rustc --edition 2021 -O --target x86_64-unknown-linux-gnu tests/fixtures/native-libc-fixture.rs -o .artifacts/launch/native-libc-fixture-gnu
+	rustc --edition 2021 -O --target x86_64-unknown-linux-musl tests/fixtures/native-libc-fixture.rs -o .artifacts/launch/native-libc-fixture-musl
 
 .PHONY: test-launch-contract
 test-launch-contract:
@@ -536,6 +538,7 @@ test-native-supervision:
 	python3 scripts/test-native-fs-commit.py $(GINUX) .artifacts/launch/native-fixture
 	python3 scripts/test-native-network-snapshot.py $(GINUX) .artifacts/launch/native-fixture
 	python3 scripts/test-native-unix-send-snapshot.py $(GINUX) .artifacts/launch/native-fixture
+	python3 scripts/test-native-libc.py $(GINUX) .artifacts/launch/native-libc-fixture-gnu .artifacts/launch/native-libc-fixture-musl
 
 .PHONY: test-native-result build-public-lifecycle test-public-lifecycle build-overlay-fixture test-overlay-root test-inject-tree-overlay test-prepare-root-symlinks
 HOST_TOOLS_DIR := .artifacts/host
