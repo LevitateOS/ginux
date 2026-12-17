@@ -522,6 +522,10 @@ impl<const TASKS: usize> ProcessTable<TASKS> {
         let leader = self.tasks[leader_index];
         replacement.id = leader.id;
         replacement.parent = leader.parent;
+        // The process keeps its group and session. A change the leader made
+        // after the caller started is in the leader's record only.
+        replacement.process_group = leader.process_group;
+        replacement.session = leader.session;
         replacement.state = TaskState::Running;
         replacement.exec_epoch = leader.exec_epoch;
         for task in &mut self.tasks {
@@ -2525,6 +2529,8 @@ mod tests {
         // a second independent task must survive the group exec
         let bystander = table.fork(init).unwrap();
         let before_b = table.view(bystander).unwrap();
+        // the threads' own records keep the group and session they started in
+        table.create_session(leader).unwrap();
         let (id, epoch) = table.exec_group(caller).unwrap();
         assert_eq!(id.pid, leader.pid);
         assert!(epoch >= 1);
@@ -2532,6 +2538,8 @@ mod tests {
         assert_eq!(after.state, TaskState::Running);
         assert_eq!(after.exec_epoch, epoch);
         assert_eq!(after.tgid, leader.pid);
+        assert_eq!(after.process_group, leader.pid);
+        assert_eq!(after.session, leader.pid);
         // exec from a non-leader assumes the leader identity and retires the
         // caller's old tid plus every other thread in the same group.
         assert_eq!(table.view(caller), Err(ProcessError::InvalidTask));

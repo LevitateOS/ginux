@@ -917,6 +917,98 @@ static void session_thread(void)
     session_id = call3(124, 0, 0, 0);
 }
 
+static volatile int thread_exec_leader, thread_exec_idle, thread_exec_moved;
+static const char *thread_exec_argument;
+
+static void thread_exec_sleep(word milliseconds)
+{
+    word pause[2] = {0, milliseconds * 1000000};
+    call4(230, 1 /* CLOCK_MONOTONIC */, 0, (word)pause, 0);
+}
+
+/* Wait, for at most ten seconds, until a thread is blocked in FUTEX_WAIT on
+ * CELL. Only a blocked thread can be moved to another futex, and moving it
+ * does not wake it. */
+static int thread_exec_blocked(volatile int *cell)
+{
+    for (int at = 0; at < 1000; ++at) {
+        if (call6(202, (word)cell, 4 /* FUTEX_CMP_REQUEUE */, 0, 1,
+                  (word)&thread_exec_moved, 0) == 1)
+            return 1;
+        thread_exec_sleep(10);
+    }
+    return 0;
+}
+
+static void thread_exec_run(void)
+{
+    const char *argv[] = {"/usr/bin/bash", thread_exec_argument, 0};
+    if (!thread_exec_blocked(&thread_exec_leader)) return;
+    /* A virtual descriptor of this thread only, the first it opens. */
+    call3(2, (word)"/proc/version", 0, 0);
+    call3(59, (word)argv[0], (word)argv, 0);
+}
+
+/* Run the fixture again with ARGUMENT from a second thread while this one,
+ * the leader, waits. Returns only when that failed. */
+static long thread_exec_from_thread(word stack_top, const char *argument)
+{
+    static const word limit[2] = {10, 0};
+    thread_exec_argument = argument;
+    if (native_thread_run(0x50f00, stack_top, 0, thread_exec_run) > 0)
+        call6(202, (word)&thread_exec_leader, 0 /* FUTEX_WAIT */, 0, (word)limit, 0, 0);
+    return 99;
+}
+
+static void thread_exec_again(void)
+{
+    const char *argv[] = {"/usr/bin/bash", "held", 0};
+    call3(59, (word)argv[0], (word)argv, 0);
+}
+
+static void thread_exec_busy(void)
+{
+    for (;;) call3(39, 0, 0, 0);
+}
+
+/* Programs of four threads, ROUNDS times: the main thread waits, one makes
+ * calls all the time, one sleeps, and one execs. FLAGS says what they share.
+ * Returns how often the exec's program ended as it should and a directory
+ * could be made and removed here afterwards. */
+static long thread_exec_rounds(word flags, long rounds)
+{
+    /* Thread N starts at the end of stack N - 1. */
+    static char stacks[4][8192] __attribute__((aligned(16)));
+    static volatile long unused;
+    long good = 0;
+    for (long round = 0; round < rounds; ++round) {
+        int status = 0;
+        long child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            native_thread_run(flags, (word)stacks[1], 0, thread_exec_busy);
+            native_thread_call(flags, (word)stacks[2], 34 /* pause */, 0, 0, &unused);
+            native_thread_run(flags, (word)stacks[3], 0, thread_exec_again);
+            for (;;) call3(34, 0, 0, 0);
+        }
+        if (call4(61, child, (word)&status, 0, 0) != child) break;
+        good += status == 9 << 8 && call3(83, (word)"/tmp/thread-exec-free", 0755, 0) == 0
+                && call3(84, (word)"/tmp/thread-exec-free", 0, 0) == 0;
+    }
+    return good;
+}
+
+/* The exit status of child PID, or -1 if it has none after ten seconds. */
+static long thread_exec_wait(long pid)
+{
+    int status = 0;
+    for (int at = 0; pid > 0 && at < 1000; ++at) {
+        long waited = call4(61, pid, (word)&status, 1 /* WNOHANG */, 0);
+        if (waited != 0) return waited == pid && (status & 0x7f) == 0 ? status >> 8 : -1;
+        thread_exec_sleep(10);
+    }
+    return -1;
+}
+
 long native_fixture_main(const word *stack)
 {
     /* A posix-spawn-loop child execs this fixture as /usr/bin/bash with this
@@ -4430,6 +4522,76 @@ long native_fixture_main(const word *stack)
         }
         print_result("GINUX_FIXTURE: xattr-buffer-untouched=", xattr_buffer_untouched());
         return 0;
+    }
+    case '>': {
+        /* A thread that is not its group's leader execs: Linux kills the
+         * other threads and the new program goes on as the leader. A child
+         * process does it first, so that its parent can give up waiting. The
+         * exec runs this scenario again with "held" or "after-exec". */
+        const char *argument = stack[0] > 1 ? (const char *)stack[2] : "";
+        if (*argument == 'h') return 9;
+        if (scenario[1] == 'r') {
+            print_result("GINUX_FIXTURE: thread-exec-shared-table=",
+                         thread_exec_rounds(0x50f00, 140));
+            print_result("GINUX_FIXTURE: thread-exec-own-table=",
+                         thread_exec_rounds(0x50b00, 140));
+            return 0;
+        }
+        if (*argument == 'a') {
+            char version[8];
+            long self = call3(39, 0, 0, 0);
+            print_result("GINUX_FIXTURE: thread-exec-pid=", self);
+            print_result("GINUX_FIXTURE: thread-exec-tid=", call3(186, 0, 0, 0));
+            print_result("GINUX_FIXTURE: thread-exec-ppid=", call3(110, 0, 0, 0));
+            print_result("GINUX_FIXTURE: thread-exec-virtual-read=",
+                         call3(0, 10000, (word)version, sizeof version));
+            print_result("GINUX_FIXTURE: thread-exec-open=",
+                         call3(2, (word)"/scenario", 0, 0) >= 0);
+            print_result("GINUX_FIXTURE: thread-exec-mkdir=",
+                         call3(83, (word)(self == 1 ? "/tmp/thread-exec-init"
+                                                    : "/tmp/thread-exec-child"), 0755, 0));
+            return self == 1 ? 0 : 7;
+        }
+        const word thread = 0x50f00; /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM */
+        word stacks = call6(9, 0, 32768, 3, 0x22, -1, 0);
+        static volatile long unused;
+
+        long child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            native_thread_call(thread, stacks + 16384, 202, (word)&thread_exec_idle,
+                               0 /* FUTEX_WAIT */, &unused);
+            print_result("GINUX_FIXTURE: thread-exec-idle=",
+                         thread_exec_blocked(&thread_exec_idle));
+            return thread_exec_from_thread(stacks + 32768, "after-exec");
+        }
+        long status = thread_exec_wait(child);
+        print_result("GINUX_FIXTURE: thread-exec-child-status=", status);
+        if (status != 7) return 1;
+
+        /* The exec also ends a thread whose call waits in the supervisor: the
+         * open of a FIFO holds the filesystem read lease and a mkdir is
+         * deferred behind it. */
+        call3(133, (word)"/tmp/thread-exec-gate", 0010600, 0);
+        long holder = call3(57, 0, 0, 0);
+        if (holder == 0) call3(231, call3(2, (word)"/tmp/thread-exec-gate", 0, 0) < 0, 0, 0);
+        /* Bounded sleeps stand in for knowing that the holder is blocked in
+         * its open and the thread is waiting in its mkdir. */
+        thread_exec_sleep(200);
+        child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            native_thread_call(thread, stacks + 16384, 83, (word)"/tmp/thread-exec-deferred",
+                               0755, &unused);
+            thread_exec_sleep(200);
+            return thread_exec_from_thread(stacks + 32768, "held");
+        }
+        status = thread_exec_wait(child);
+        print_result("GINUX_FIXTURE: thread-exec-deferred-status=", status);
+        if (status != 9) return 1;
+        call3(2, (word)"/tmp/thread-exec-gate", 1 /* O_WRONLY */, 0);
+        print_result("GINUX_FIXTURE: thread-exec-holder-status=", thread_exec_wait(holder));
+
+        /* The same from the instance's first process. */
+        return thread_exec_from_thread(stacks + 32768, "after-exec");
     }
     default:
         return 81;

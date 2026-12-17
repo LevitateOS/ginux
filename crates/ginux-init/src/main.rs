@@ -3981,6 +3981,18 @@ fn native_virtual_kernel_clear_owner(
     }
 }
 
+/// Give `successor` the descriptors of `owner` in place of its own.
+fn native_virtual_kernel_rename_owner(
+    entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
+    owner: usize,
+    successor: usize,
+) {
+    native_virtual_kernel_clear_owner(entries, successor);
+    for entry in entries.iter_mut().filter(|entry| entry.owner == owner) {
+        entry.owner = successor;
+    }
+}
+
 fn native_virtual_kernel_clear_range(
     entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
     owner: usize,
@@ -6611,9 +6623,49 @@ fn supervise_native(
         if control_broker_pid > 0 && host_pid == control_broker_pid as usize {
             native_fail(instance, pid, b"native console control broker exited");
         }
-        let task_index = tasks
+        let mut task_index = tasks
             .iter()
             .position(|task| task.is_some_and(|task| task.host_pid == host_pid));
+        // A thread that execs takes its leader's host PID, and the exec event
+        // is reported under that PID. Linux reports the end of every other
+        // thread before it, but never the old leader's. So the one thread
+        // still recorded beside the leader is the caller. It goes on as the
+        // leader: same PID, parent and children.
+        if let Some((leader_slot, caller_slot)) = task_index
+            .filter(|_| stopped(status) && (status as usize) >> 16 == PTRACE_EVENT_EXEC)
+            .and_then(|slot| Some((slot, native_group_thread(&tasks, &processes, slot)?)))
+        {
+            let mut leader = tasks[leader_slot].unwrap();
+            let mut caller = tasks[caller_slot].unwrap();
+            let former_tid = caller.host_pid;
+            if !native_release_task(
+                leader_slot,
+                &mut leader,
+                &tasks,
+                &mut deferred_stops,
+                &mut filesystem_barrier,
+                &mut descriptor_tables,
+                &mut socket_objects,
+            ) || !filesystem_barrier.release(caller_slot, former_tid, caller.filesystem_lease)
+            {
+                native_fail(instance, pid, b"native exec filesystem barrier lost");
+            }
+            tasks[leader_slot] = None;
+            pid_map.remove(former_tid);
+            native_virtual_kernel_rename_owner(&mut virtual_kernel_fds, former_tid, host_pid);
+            if caller.descriptor_barrier != usize::MAX {
+                descriptor_tables[caller.descriptor_barrier].mutation_owner = host_pid;
+            }
+            (caller.virtual_id, _) = processes
+                .exec_group(caller.virtual_id)
+                .unwrap_or_else(|_| native_fail(instance, pid, b"native virtual exec failed"));
+            caller.filesystem_lease = ginux_fs_policy::namespace_commit::Lease::None;
+            caller.host_pid = host_pid;
+            caller.lifetime_pidfd = leader.lifetime_pidfd;
+            caller.start_ticks = leader.start_ticks;
+            tasks[caller_slot] = Some(caller);
+            task_index = Some(caller_slot);
+        }
         let Some(task_index) = task_index else {
             let initial_child_stop = stopped(status) && ((status >> 8) & 0xff) as u8 == 19;
             let Some(pending_slot) = pending_child_stops.iter_mut().find(|child| **child == 0)
@@ -6638,7 +6690,34 @@ fn supervise_native(
             }
         }
         if !stopped(status) {
-            if task.clone_call.phase != native_clone::Phase::Idle {
+            // A thread killed between the point where its exec took the
+            // leader's PID and the exec event ends under that PID. Nothing
+            // else reports its end; a leader's own comes after that of every
+            // other thread.
+            while let Some(slot) = native_group_thread(&tasks, &processes, task_index) {
+                let mut thread = tasks[slot].unwrap();
+                if !native_release_task(
+                    slot,
+                    &mut thread,
+                    &tasks,
+                    &mut deferred_stops,
+                    &mut filesystem_barrier,
+                    &mut descriptor_tables,
+                    &mut socket_objects,
+                ) || processes.exit(thread.virtual_id, 0).is_err()
+                    || processes.reap_thread(thread.virtual_id).is_err()
+                {
+                    native_fail(instance, pid, b"native exec thread release failed");
+                }
+                pid_map.remove(thread.host_pid);
+                native_virtual_kernel_clear_owner(&mut virtual_kernel_fds, thread.host_pid);
+                tasks[slot] = None;
+            }
+            // An exec kills the other threads of its group in the middle of
+            // whatever they were doing, and the address space that holds
+            // their private mappings goes with them.
+            let exec_killed = native_group_exec_pending(&tasks, &processes, task.virtual_id);
+            if task.clone_call.phase != native_clone::Phase::Idle && !exec_killed {
                 // A dead caller cannot finish its private protocol. Terminate
                 // the instance rather than leave a shared-VM snapshot behind.
                 native_fail(
@@ -6647,7 +6726,7 @@ fn supervise_native(
                     b"native clone interrupted during private setup",
                 );
             }
-            if task.path_call.phase != native_path::Phase::Idle && task.shared_vm {
+            if task.path_call.phase != native_path::Phase::Idle && task.shared_vm && !exec_killed {
                 native_fail(
                     instance,
                     pid,
@@ -6658,13 +6737,17 @@ fn supervise_native(
             // is destroyed with the task, so no tracee cleanup syscall is
             // required before releasing the task-owned lease.
             task.path_call = native_path::Pending::empty();
-            if task.filesystem_lease != ginux_fs_policy::namespace_commit::Lease::None
-                && !filesystem_barrier.release(task_index, task.host_pid, task.filesystem_lease)
-            {
+            if !native_release_task(
+                task_index,
+                &mut task,
+                &tasks,
+                &mut deferred_stops,
+                &mut filesystem_barrier,
+                &mut descriptor_tables,
+                &mut socket_objects,
+            ) {
                 native_fail(instance, pid, b"native filesystem barrier release failed");
             }
-            task.filesystem_lease = ginux_fs_policy::namespace_commit::Lease::None;
-            task.filesystem_wait = ginux_fs_policy::namespace_commit::Lease::None;
             let exit_status = if status & 0x7f == 0 {
                 status >> 8
             } else {
@@ -6691,32 +6774,12 @@ fn supervise_native(
             task.close_range_split = NativeCloseRangeSplit::IDLE;
             task.pending_protected_duplicate = false;
             task.pending_device_arguments = None;
-            if task.descriptor_barrier != usize::MAX {
-                let barrier = task.descriptor_barrier;
-                if descriptor_tables[barrier].mutation_owner == task.host_pid {
-                    descriptor_tables[barrier].mutation_owner = 0;
-                }
-                task.descriptor_barrier = usize::MAX;
-            }
             if is_thread {
                 // A dead thread has no wait4 to retire its host-side slot;
-                // the managed entry removed above is already gone. A stop
-                // still deferred for it died with it too: replaying that
-                // status onto whichever task reuses the slot would apply it
-                // to a task that never stopped (see native_stop_retired).
-                deferred_stops[task_index] = 0;
+                // the managed entry removed above is already gone.
                 tasks[task_index] = None;
             } else {
                 tasks[task_index] = Some(task);
-            }
-            if !tasks.iter().flatten().any(|candidate| {
-                candidate.tracing && candidate.descriptor_table == task.descriptor_table
-            }) {
-                native_socket_release_table(
-                    &descriptor_tables[task.descriptor_table],
-                    &mut socket_objects,
-                );
-                descriptor_tables[task.descriptor_table] = EMPTY_NATIVE_DESCRIPTOR_TABLE;
             }
             // Linux may report the parent's SIGCHLD delivery stop before the
             // tracer receives the child's final exit status. That early
@@ -13274,6 +13337,88 @@ fn supervise_native(
         }
         tasks[task_index] = Some(task);
     }
+}
+
+/// The slot of a live thread recorded beside the leader of its group in
+/// `leader_slot`; none if the task there is not a leader.
+fn native_group_thread(
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    processes: &ProcessTable<128>,
+    leader_slot: usize,
+) -> Option<usize> {
+    let leader = tasks[leader_slot]?.virtual_id;
+    tasks.iter().position(|candidate| {
+        candidate.is_some_and(|candidate| {
+            candidate.tracing
+                && candidate.virtual_id != leader
+                && processes
+                    .view(candidate.virtual_id)
+                    .is_ok_and(|view| view.tgid == leader.pid)
+        })
+    })
+}
+
+/// Whether another thread in the group of `thread` is inside an exec. Linux
+/// kills the rest of the group only once that exec can no longer return. The
+/// host runs an exec as the call phase of its path replay; in the phases
+/// around it `syscall` can still name an earlier, failed exec.
+fn native_group_exec_pending(
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    processes: &ProcessTable<128>,
+    thread: TaskId,
+) -> bool {
+    let Ok(view) = processes.view(thread) else {
+        return false;
+    };
+    tasks.iter().flatten().any(|other| {
+        other.virtual_id != thread
+            && other.tracing
+            && other.awaiting_exit
+            && other.syscall == 59
+            && other.path_call.phase == native_path::Phase::Call
+            && processes
+                .view(other.virtual_id)
+                .is_ok_and(|other_view| other_view.tgid == view.tgid)
+    })
+}
+
+/// Release what a task that never runs again still holds: its filesystem
+/// lease, its descriptor barrier, its deferred stop and, unless another task
+/// uses it, its descriptor table. Returns false when the lease was lost.
+fn native_release_task(
+    slot: usize,
+    task: &mut NativeSupervisorTask,
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    deferred_stops: &mut [i32; 128],
+    filesystem_barrier: &mut ginux_fs_policy::namespace_commit::Barrier,
+    descriptor_tables: &mut [NativeDescriptorTable; 128],
+    socket_objects: &mut [NativeSocketObject; NATIVE_SOCKET_OBJECT_LIMIT],
+) -> bool {
+    if !filesystem_barrier.release(slot, task.host_pid, task.filesystem_lease) {
+        return false;
+    }
+    task.filesystem_lease = ginux_fs_policy::namespace_commit::Lease::None;
+    task.filesystem_wait = ginux_fs_policy::namespace_commit::Lease::None;
+    if task.descriptor_barrier != usize::MAX {
+        let barrier = task.descriptor_barrier;
+        if descriptor_tables[barrier].mutation_owner == task.host_pid {
+            descriptor_tables[barrier].mutation_owner = 0;
+        }
+        task.descriptor_barrier = usize::MAX;
+    }
+    // A stop deferred for this task must never be replayed: not on the dead
+    // task, and not on the next task in its slot.
+    deferred_stops[slot] = 0;
+    if !tasks.iter().enumerate().any(|(index, candidate)| {
+        index != slot
+            && candidate.is_some_and(|candidate| {
+                candidate.tracing && candidate.descriptor_table == task.descriptor_table
+            })
+    }) {
+        native_socket_release_table(&descriptor_tables[task.descriptor_table], socket_objects);
+        descriptor_tables[task.descriptor_table] = EMPTY_NATIVE_DESCRIPTOR_TABLE;
+    }
+    true
 }
 
 fn native_clone_start_child(task: &mut NativeSupervisorTask) -> Option<()> {
