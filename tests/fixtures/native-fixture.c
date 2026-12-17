@@ -4243,6 +4243,61 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: helper-wait=", call4(61, helper, (word)&status, 0, 0) == helper);
         return 0;
     }
+    case '(': {
+        /* nanosleep, which musl's sleep uses: it lasts as long as asked, a
+         * handled signal ends it with the time that is left, and an ignored
+         * one, which still stops a traced task, does not. */
+        struct { word handler, flags, restorer, mask; } action = {
+            (word)restart_handler, 0x04000000 /* SA_RESTORER */, (word)sigchld_restorer, 0},
+            ignore = {1 /* SIG_IGN */, 0x04000000, (word)sigchld_restorer, 0};
+        const word moment[2] = {0, 50000000};
+        word before[2], after[2], rest[2] = {0, 0};
+        word request[2] = {0, 200000000};
+        int status = 0;
+        call3(228, 1, (word)before, 0);
+        long result = call3(35, (word)request, 0, 0);
+        call3(228, 1, (word)after, 0);
+        long slept = (long)(after[0] - before[0]) * 1000
+                   + ((long)after[1] - (long)before[1]) / 1000000;
+        print_result("GINUX_FIXTURE: nanosleep=", result);
+        print_result("GINUX_FIXTURE: nanosleep-lasted=", slept >= 199 && slept < 5000);
+        if (call4(13, 10, (word)&action, 0, 8) != 0 || call4(13, 12, (word)&ignore, 0, 8) != 0)
+            return 84;
+        long me = call3(39, 0, 0, 0), child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            call4(230, 1, 0, (word)moment, 0);
+            call3(62, me, 10, 0);
+            return 0;
+        }
+        request[0] = 3;
+        request[1] = 0;
+        result = call3(35, (word)request, (word)rest, 0);
+        print_result("GINUX_FIXTURE: nanosleep-handled=", result);
+        print_result("GINUX_FIXTURE: nanosleep-handler-ran=", restart_signals);
+        print_result("GINUX_FIXTURE: nanosleep-rest=", rest[0] < 3 && (rest[0] || rest[1]));
+        call4(61, child, (word)&status, 0, 0);
+        /* Two interruptions: an ignored SIGUSR2 and the child's SIGCHLD. */
+        child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            call4(230, 1, 0, (word)moment, 0);
+            call3(62, me, 12, 0);
+            call4(230, 1, 0, (word)moment, 0);
+            return 0;
+        }
+        request[0] = 0;
+        request[1] = 500000000;
+        call3(228, 1, (word)before, 0);
+        result = call3(35, (word)request, (word)rest, 0);
+        call3(228, 1, (word)after, 0);
+        slept = (long)(after[0] - before[0]) * 1000 + ((long)after[1] - (long)before[1]) / 1000000;
+        print_result("GINUX_FIXTURE: nanosleep-ignored=", result);
+        print_result("GINUX_FIXTURE: nanosleep-continued=", slept >= 499 && slept < 5000);
+        call4(61, child, (word)&status, 0, 0);
+        request[1] = 1000000000;
+        print_result("GINUX_FIXTURE: nanosleep-invalid=", call3(35, (word)request, 0, 0));
+        print_result("GINUX_FIXTURE: nanosleep-pointer=", call3(35, 8, 0, 0));
+        return 0;
+    }
     case '%': {
         /* Each timed call below is interrupted by a child's exit and
          * continues to its timeout: poll, ppoll (which Linux restarts as

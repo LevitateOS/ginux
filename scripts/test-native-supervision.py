@@ -918,6 +918,23 @@ sys_read = ["/"]
               and sum(number == "7" for number, _ in continuations) >= 3
               and all(operations.get(number) == operation
                       for number, operation in continuations), code, out)
+        # musl's sleep is nanosleep, which catalog 1002 allows. It sleeps,
+        # reports the time left after a handler, and continues after an
+        # ignored signal as clock_nanosleep does above.
+        code, out = run("(-nanosleep", catalog, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("nanosleep sleeps and continues through restart_syscall", code == 0
+              and fixture == ["GINUX_FIXTURE: nanosleep=0",
+                              "GINUX_FIXTURE: nanosleep-lasted=1",
+                              "GINUX_FIXTURE: nanosleep-handled=-4",
+                              "GINUX_FIXTURE: nanosleep-handler-ran=1",
+                              "GINUX_FIXTURE: nanosleep-rest=1",
+                              "GINUX_FIXTURE: nanosleep-ignored=0",
+                              "GINUX_FIXTURE: nanosleep-continued=1",
+                              "GINUX_FIXTURE: nanosleep-invalid=-22",
+                              "GINUX_FIXTURE: nanosleep-pointer=-14"]
+              and out.count(" operation=syscall.nanosleep ") >= 6
+              and " restart-of=35 action=mediate surface=restart-continuation" in out, code, out)
         credential_config = work / "credential.toml"
         credential_config.write_text(configured.read_text().replace(
             '[network]\nbackend = "none"', '[network]\nbackend = "shared"'))

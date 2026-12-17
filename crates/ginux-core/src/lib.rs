@@ -137,6 +137,7 @@ pub const fn decide_systemd(syscall: u64, shared_network: bool) -> Decision {
         | 25
         | 32
         | 33
+        | 35
         | 45
         | 53
         | 56
@@ -288,6 +289,7 @@ pub const fn systemd_surface(syscall: u64, shared_network: bool) -> BalancedSurf
             | 24
             | 32
             | 33
+            | 35
             | 45
             | 53
             | 56
@@ -2175,6 +2177,27 @@ mod tests {
         // The balanced contract still has no thread-signal surface and keeps
         // its existing denial.
         for syscall in [SYS_TKILL, SYS_TGKILL] {
+            assert_eq!(decide_balanced(syscall).action, Action::Deny(38));
+        }
+    }
+
+    #[test]
+    fn configured_nanosleep_is_mediated_natively() {
+        // Catalog 1002 exact-allows `nanosleep`, which is the sleep of musl
+        // programs, but the mode-3 table had no arm and answered ENOSYS, so
+        // they did not sleep at all. It is `clock_nanosleep` on one clock.
+        for syscall in [35, 230] {
+            for shared_network in [false, true] {
+                assert_eq!(
+                    decide_systemd(syscall, shared_network).action,
+                    Action::Mediate
+                );
+                assert_eq!(
+                    systemd_surface(syscall, shared_network),
+                    BalancedSurface::Task
+                );
+            }
+            // The balanced contract has no sleep surface and still denies.
             assert_eq!(decide_balanced(syscall).action, Action::Deny(38));
         }
     }
