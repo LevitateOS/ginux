@@ -79,7 +79,9 @@ use crate::supervisor::{
     SYS_READ_HOST, SYS_RT_SIGPROCMASK, SYS_SETGID, SYS_SETGROUPS, SYS_SETUID, SYS_SIGNALFD4,
     SYS_WAIT4, SYS_WRITE_HOST, VIRTUAL_PID,
 };
-use crate::supervisor::{fault_errno, write_tracee_bytes as write_tracee_bytes_result, EFAULT};
+use crate::supervisor::{
+    fault_errno, tracee_memory_in_reach, write_tracee_bytes as write_tracee_bytes_result, EFAULT,
+};
 use crate::supervisor::{PTRACE_EVENT_EXIT, PTRACE_O_TRACEEXIT};
 use ginux_devices::{
     BlockBackend, DeviceError, DeviceKind, DeviceName, DeviceRegistry, DeviceView, IsolatedNetwork,
@@ -2744,6 +2746,28 @@ fn store_tracee_tid(host_pid: usize, user_tid: usize, tid: u32) -> Result<bool, 
             Ok(false)
         }
         Err(_) => Err(()),
+    }
+}
+
+/// Publish a virtual tid for the configured lane and record it. A cell that
+/// cannot be written concerns one program only: a refused or unmapped one is a
+/// fault, and a task killed meanwhile reports its own end. Both are audited and
+/// the instance goes on, as the kernel ignores its own failed store.
+fn native_publish_tid(host_pid: usize, user_tid: usize, tid: u32, cell: &[u8]) {
+    match store_tracee_tid(host_pid, user_tid, tid) {
+        Ok(true) => {
+            write_all(b"GINUX_NATIVE: ");
+            write_all(cell);
+            write_all(b"-tid virtual-tid=");
+            write_u64(tid as u64);
+            write_all(b"\n");
+        }
+        Ok(false) => {}
+        Err(()) => {
+            write_all(b"GINUX_NATIVE_PROCESS_AUDIT: tid store failed virtual-tid=");
+            write_u64(tid as u64);
+            write_all(b"\n");
+        }
     }
 }
 
@@ -5760,6 +5784,24 @@ fn native_virtual_kernel_link(
     Some(length)
 }
 
+/// The answer for a virtual path with no link to read: EINVAL, as for any
+/// file that is no link, but EACCES for the caller's own executable when the
+/// kernel hides it (see `read_tracee_memory`).
+fn native_no_link_error(
+    path: &[u8],
+    current: TaskId,
+    host_pid: usize,
+    processes: &ProcessTable<128>,
+) -> i64 {
+    if native_proc_self_exe_path(path, current, processes)
+        && crate::tracee_io::image_link(host_pid, b"/exe") == Err(-EACCES)
+    {
+        -EACCES
+    } else {
+        -EINVAL
+    }
+}
+
 /// The descriptor number a `/proc` link path names for the calling task:
 /// `/proc/self/fd/N`, `/proc/<own pid>/fd/N`, `/proc/thread-self/fd/N` and
 /// `/proc/{self,<own pid>}/task/<own tid>/fd/N`. Another task's descriptor
@@ -5798,13 +5840,25 @@ fn native_virtual_proc_fd_number(
     usize::try_from(native_parse_u64(digits)?).ok()
 }
 
+/// The answer for a descriptor of the tracee whose `/proc/HOST/fd` entry the
+/// supervisor could not look up: EACCES when the kernel hides the whole
+/// directory (see `read_tracee_memory`), since the descriptor may well be open,
+/// and otherwise ENOENT for a closed one.
+fn native_tracee_fd_error(error: isize) -> i64 {
+    if error as i64 == -EACCES {
+        -EACCES
+    } else {
+        -2
+    }
+}
+
 /// What readlink of `/proc/self/fd/N` answers for the caller's descriptor N
 /// when it is no virtual kernel descriptor: its instance path; /dev/console
 /// for a console descriptor (`console`); the kernel's own name for a pipe, a
 /// socket or an anonymous inode (`pipe:[ino]`, `socket:[ino]`,
 /// `anon_inode:[eventfd]`); `/memfd:ginux-instance` for any other file,
 /// which lies outside the root and whose host name is not shown; ENOENT for
-/// a descriptor that is not open.
+/// a descriptor that is not open, EACCES when the program hides them all.
 #[inline(never)]
 fn native_fd_link_answer(
     host_pid: usize,
@@ -5831,7 +5885,7 @@ fn native_fd_link_answer(
             )
         };
         if count < 0 {
-            return Err(-2);
+            return Err(native_tracee_fd_error(count));
         }
         let name = &host[..count as usize];
         if (name.starts_with(b"pipe:[")
@@ -7080,26 +7134,10 @@ fn supervise_native(
             // reads the parent's cell; a forked child's private copy is
             // rewritten at its initial stop.
             if parent_tid != 0 {
-                match store_tracee_tid(host_pid, parent_tid, child_virtual.pid) {
-                    Err(()) => native_fail(instance, pid, b"native parent tid store failed"),
-                    Ok(true) => {
-                        write_all(b"GINUX_NATIVE: parent-tid virtual-tid=");
-                        write_u64(child_virtual.pid as u64);
-                        write_all(b"\n");
-                    }
-                    Ok(false) => {}
-                }
+                native_publish_tid(host_pid, parent_tid, child_virtual.pid, b"parent");
             }
             if child_tid != 0 && clone_flags & crate::process_hooks::CLONE_VM != 0 {
-                match store_tracee_tid(host_pid, child_tid, child_virtual.pid) {
-                    Err(()) => native_fail(instance, pid, b"native child tid store failed"),
-                    Ok(true) => {
-                        write_all(b"GINUX_NATIVE: child-tid virtual-tid=");
-                        write_u64(child_virtual.pid as u64);
-                        write_all(b"\n");
-                    }
-                    Ok(false) => {}
-                }
+                native_publish_tid(host_pid, child_tid, child_virtual.pid, b"child");
             }
             let child_view = processes.view(child_virtual).unwrap_or_else(|_| {
                 native_fail(instance, pid, b"native virtual child view failed")
@@ -7237,19 +7275,12 @@ fn supervise_native(
                         native_fail(instance, pid, b"native child clone cleanup failed")
                     });
                     if child.child_tid != 0 {
-                        match store_tracee_tid(
+                        native_publish_tid(
                             child_host_pid,
                             child.child_tid,
                             child.virtual_id.pid,
-                        ) {
-                            Err(()) => native_fail(instance, pid, b"native child tid store failed"),
-                            Ok(true) => {
-                                write_all(b"GINUX_NATIVE: child-tid virtual-tid=");
-                                write_u64(child.virtual_id.pid as u64);
-                                write_all(b"\n");
-                            }
-                            Ok(false) => {}
-                        }
+                            b"child",
+                        );
                         child.child_tid = 0;
                     }
                 }
@@ -7387,15 +7418,7 @@ fn supervise_native(
                 native_fail(instance, pid, b"native child clone cleanup failed")
             });
             if task.child_tid != 0 {
-                match store_tracee_tid(host_pid, task.child_tid, task.virtual_id.pid) {
-                    Err(()) => native_fail(instance, pid, b"native child tid store failed"),
-                    Ok(true) => {
-                        write_all(b"GINUX_NATIVE: child-tid virtual-tid=");
-                        write_u64(task.virtual_id.pid as u64);
-                        write_all(b"\n");
-                    }
-                    Ok(false) => {}
-                }
+                native_publish_tid(host_pid, task.child_tid, task.virtual_id.pid, b"child");
                 task.child_tid = 0;
             }
             tasks[task_index] = Some(task);
@@ -9037,6 +9060,33 @@ fn supervise_native(
         }
         if syscall == 247 {
             task.waitid_selector = registers.rsi;
+        }
+        // The results of these calls are read or translated in the program's
+        // memory after they ran, and a message is judged by what it carries.
+        // A program that hides its memory is out of reach altogether when the
+        // trace was set up without CAP_SYS_PTRACE (see read_tracee_memory).
+        // Its call fails here, before it has an effect nobody could follow.
+        // The call's own instruction is mapped, so only a refusal fails.
+        if matches!(
+            syscall,
+            5 | SYS_PIPE | SYS_PIPE2 | 46 | 47 | 51 | 55 | 61 | 247 | 299 | 307
+        ) && !(syscall == 61 && registers.rsi == 0)
+            && !tracee_memory_in_reach(host_pid, registers.rip as usize - 2)
+        {
+            write_all(b"emulate surface=hidden-tracee-memory result=-");
+            write_u64(EFAULT as u64);
+            write_all(b"\n");
+            registers.orig_rax = u64::MAX;
+            task.awaiting_exit = true;
+            task.override_exit = true;
+            task.override_result = -EFAULT;
+            tasks[task_index] = Some(task);
+            if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+            {
+                native_fail(instance, pid, b"native hidden-memory refusal failed");
+            }
+            continue;
         }
         let shared_network =
             mode == 3 && instance.config().network_backend == NetworkBackend::Shared;
@@ -11239,7 +11289,9 @@ fn supervise_native(
                         &processes,
                         &mut target,
                     )
-                    .ok_or(-22)
+                    .ok_or_else(|| {
+                        native_no_link_error(path, task.virtual_id, host_pid, &processes)
+                    })
                 };
                 let (address, capacity) = if syscall == 89 {
                     (registers.rsi as usize, registers.rdx as usize)
@@ -16978,7 +17030,7 @@ fn native_reopen_copy(host_pid: usize, reopen: &NativeReopen, console: bool) -> 
     let mut path = [0u8; 64];
     native_task_fd_path(&mut path, host_pid, b"/fd/", fd).ok_or(-2)?;
     let mut stat = [0u64; 18];
-    if unsafe {
+    let found = unsafe {
         syscall4(
             SYS_NEWFSTATAT_HOST,
             AT_FDCWD,
@@ -16986,9 +17038,9 @@ fn native_reopen_copy(host_pid: usize, reopen: &NativeReopen, console: bool) -> 
             stat.as_mut_ptr() as usize,
             0,
         )
-    } < 0
-    {
-        return Err(-2);
+    };
+    if found < 0 {
+        return Err(native_tracee_fd_error(found));
     }
     let status = native_task_fd_flags(host_pid, fd).ok_or(-2)?;
     let kind = stat[3] as u32 & S_IFMT;

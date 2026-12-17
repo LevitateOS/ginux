@@ -360,55 +360,140 @@ pub fn read_tracee_word(pid: usize, address: usize) -> bool {
     ptrace(PTRACE_PEEKDATA, pid, address, &mut word as *mut _ as usize) >= 0
 }
 
-/// Whether `process_vm_writev` works for this supervisor: unknown until the
-/// first answer, then cached. Kernels built without
-/// `CONFIG_CROSS_MEMORY_ATTACH` return `ENOSYS`; a custom seccomp profile can
-/// return `EPERM`.
+/// Copy tracee memory at `address` into `output` the way the kernel's own copy
+/// from user memory would. Returns the number of bytes copied, which is short
+/// when a later page cannot be read, or the negative errno when the first
+/// byte cannot be.
+///
+/// `process_vm_readv` does this, except for a program that hides its memory:
+/// one that cleared its dumpable flag (`PR_SET_DUMPABLE`, as ssh-agent does) or
+/// that runs a file it may not read (mode 0111). The kernel refuses that call
+/// for such a program with `EPERM`, because the supervisor gave up its
+/// privileges; only this one copy then goes through ptrace, which the kernel
+/// judges by the credentials the trace was set up with. The program stays
+/// hidden and every other program keeps the normal way.
+///
+/// Ptrace ignores the program's own page protections, so for a hidden program:
+/// - a page it made unreadable (`PROT_NONE`) is read where the normal copy
+///   answers `EFAULT`;
+/// - a read-only page of a private mapping is written where the normal copy
+///   answers `EFAULT`. The program gets its own copy of that page, and a
+///   mapped file never changes;
+/// - a read-only page of a shared mapping cannot be written: `EFAULT`.
+///
+/// The address is always one of the program's own address space, so this
+/// reaches no memory of another program, of a file or of the kernel beyond
+/// what the program has mapped. It only lets a program that passes such an
+/// address do to itself what it could do after an `mprotect` (which it may
+/// have given up, by `mseal` or a filter of its own).
+///
+/// If the trace was set up without `CAP_SYS_PTRACE`, ptrace is refused too.
+/// The kernel answers that like an unmapped address, so it is `EFAULT` here.
+pub fn read_tracee_memory(pid: usize, address: usize, output: &mut [u8]) -> i64 {
+    let read = process_vm(
+        SYS_PROCESS_VM_READV,
+        pid,
+        address,
+        output.as_mut_ptr() as usize,
+        output.len(),
+    );
+    if memory_refused(read) {
+        peek_tracee_bytes(pid, address, output)
+    } else {
+        read
+    }
+}
+
+/// Copy `input` into tracee memory at `address` the way the kernel's own copy
+/// to user memory would; the counterpart of [`read_tracee_memory`], with the
+/// same result and the same way around a program that hides its memory.
+pub fn write_tracee_memory(pid: usize, address: usize, input: &[u8]) -> i64 {
+    let written = process_vm_write_bytes(pid, address, input);
+    if memory_refused(written) {
+        copied(poke_tracee_prefix(pid, address, input))
+    } else {
+        written
+    }
+}
+
+/// Whether the supervisor can reach this program's memory at all, tried at
+/// `address`, which must be mapped.
+pub fn tracee_memory_in_reach(pid: usize, address: usize) -> bool {
+    peek_tracee_bytes(pid, address, &mut [0]) == 1
+}
+
+/// Whether the kernel refused a cross-memory copy for this program, as
+/// opposed to a bad address (`EFAULT`) or a missing call (`ENOSYS`).
+pub fn memory_refused(result: i64) -> bool {
+    matches!(-result, EPERM | EACCES)
+}
+
+/// The result of a ptrace copy as the cross-memory calls report it: the bytes
+/// before the first failure, or its errno when there are none.
+fn copied((count, error): (usize, i64)) -> i64 {
+    if count == 0 {
+        fault_errno(error)
+    } else {
+        count as i64
+    }
+}
+
+/// What is known of `process_vm_writev` on this host. Kernels built without
+/// `CONFIG_CROSS_MEMORY_ATTACH` return `ENOSYS` for every program.
 static VM_WRITE: AtomicU8 = AtomicU8::new(VM_WRITE_UNKNOWN);
 const VM_WRITE_UNKNOWN: u8 = 0;
-const VM_WRITE_AVAILABLE: u8 = 1;
-const VM_WRITE_DENIED: u8 = 2;
+const VM_WRITE_TRIED: u8 = 1;
+const VM_WRITE_MISSING: u8 = 2;
 
 /// Copy `bytes` into tracee memory at `address` the way the kernel's own copy
 /// to user memory would: a read-only or unmapped range fails with `-EFAULT`,
 /// and the bytes before the first unwritable one are written. This uses
 /// `process_vm_writev`, which honors the tracee's page protections.
 ///
-/// If that call is unavailable (`ENOSYS`, `EPERM` or `EACCES` on its first
-/// use), every later copy falls back to [`poke_tracee_bytes`] with reduced
-/// fidelity: an unmapped range still fails with `-EFAULT`, but read-only
-/// memory is written, because ptrace writes ignore page protections.
-/// Returns the negative errno on failure.
+/// A refused copy (`EPERM` or `EACCES`) goes through ptrace with the reduced
+/// fidelity [`read_tracee_memory`] describes. It says nothing about the next
+/// program, so the normal way is tried again every time. Only a missing call
+/// (`ENOSYS`) sends every later copy through ptrace. A first copy that takes
+/// the ptrace way is recorded, since a seccomp profile around the supervisor
+/// can also refuse the call for everyone. Returns the negative errno on
+/// failure.
 pub fn write_tracee_bytes(pid: usize, address: usize, bytes: &[u8]) -> Result<(), i64> {
     let state = VM_WRITE.load(Ordering::Relaxed);
-    if state != VM_WRITE_DENIED {
+    if state != VM_WRITE_MISSING {
         let written = process_vm_write_bytes(pid, address, bytes);
-        let unavailable = matches!(-written, ENOSYS | EPERM | EACCES);
-        if !unavailable || state == VM_WRITE_AVAILABLE {
+        if written != -ENOSYS && !memory_refused(written) {
             if written >= 0 {
-                VM_WRITE.store(VM_WRITE_AVAILABLE, Ordering::Relaxed);
+                VM_WRITE.store(VM_WRITE_TRIED, Ordering::Relaxed);
             }
-            return if written == bytes.len() as i64 {
-                Ok(())
-            } else if written < 0 {
-                Err(written)
-            } else {
-                Err(-EFAULT)
-            };
+            return complete_write(written, bytes.len());
         }
-        VM_WRITE.store(VM_WRITE_DENIED, Ordering::Relaxed);
-        write_all(b"GINUX_SUPERVISOR_AUDIT: tracee-write=ptrace-fallback process_vm_writev=");
-        write_i64(written);
-        write_all(b"\n");
+        VM_WRITE.store(
+            if written == -ENOSYS {
+                VM_WRITE_MISSING
+            } else {
+                VM_WRITE_TRIED
+            },
+            Ordering::Relaxed,
+        );
+        if state == VM_WRITE_UNKNOWN {
+            write_all(b"GINUX_SUPERVISOR_AUDIT: tracee-write=ptrace-fallback process_vm_writev=");
+            write_i64(written);
+            write_all(b"\n");
+        }
     }
     poke_tracee_bytes(pid, address, bytes).map_err(fault_errno)
 }
 
-/// Copy without ptrace fallback: guest page protections remain authoritative.
+/// Copy with the guest's page protections authoritative: there is no ptrace
+/// write where `process_vm_writev` is missing, only for a program the kernel
+/// refuses it for ([`write_tracee_memory`]).
 pub fn write_tracee_bytes_strict(pid: usize, address: usize, bytes: &[u8]) -> Result<(), i64> {
     address.checked_add(bytes.len()).ok_or(-EFAULT)?;
-    let written = process_vm_write_bytes(pid, address, bytes);
-    if written == bytes.len() as i64 {
+    complete_write(write_tracee_memory(pid, address, bytes), bytes.len())
+}
+
+fn complete_write(written: i64, length: usize) -> Result<(), i64> {
+    if written == length as i64 {
         Ok(())
     } else if written < 0 {
         Err(written)
@@ -418,11 +503,21 @@ pub fn write_tracee_bytes_strict(pid: usize, address: usize, bytes: &[u8]) -> Re
 }
 
 fn process_vm_write_bytes(pid: usize, address: usize, bytes: &[u8]) -> i64 {
-    let local = [bytes.as_ptr() as usize, bytes.len()];
-    let remote = [address, bytes.len()];
+    process_vm(
+        SYS_PROCESS_VM_WRITEV,
+        pid,
+        address,
+        bytes.as_ptr() as usize,
+        bytes.len(),
+    )
+}
+
+fn process_vm(call: usize, pid: usize, address: usize, buffer: usize, length: usize) -> i64 {
+    let local = [buffer, length];
+    let remote = [address, length];
     (unsafe {
         syscall6(
-            SYS_PROCESS_VM_WRITEV,
+            call,
             pid,
             local.as_ptr() as usize,
             1,
@@ -455,33 +550,81 @@ pub fn fault_errno(error: i64) -> i64 {
     }
 }
 
-/// Merge `bytes` into the tracee's aligned words with `PTRACE_PEEKDATA` and
-/// `PTRACE_POKEDATA`, preserving every neighboring byte. Ptrace writes ignore
+/// The word ptrace uses for the bytes from `address` on: the 8 bytes that
+/// start there, or the last 8 of its page. A word that crossed into the next
+/// page would fail when only that page is missing.
+fn ptrace_word(address: usize) -> usize {
+    address.min((address | 4095) - 7)
+}
+
+/// Read `output.len()` bytes of tracee memory with `PTRACE_PEEKDATA`, which
+/// ignores page protections. The result is that of [`read_tracee_memory`].
+fn peek_tracee_bytes(pid: usize, address: usize, output: &mut [u8]) -> i64 {
+    let mut index = 0;
+    while index < output.len() {
+        let Some(current) = address.checked_add(index) else {
+            return copied((index, -EFAULT));
+        };
+        let start = ptrace_word(current);
+        let mut word = 0usize;
+        let result = ptrace(PTRACE_PEEKDATA, pid, start, &mut word as *mut _ as usize);
+        if result < 0 {
+            return copied((index, result as i64));
+        }
+        let lanes = &word.to_ne_bytes()[current - start..];
+        let count = lanes.len().min(output.len() - index);
+        output[index..index + count].copy_from_slice(&lanes[..count]);
+        index += count;
+    }
+    index as i64
+}
+
+/// Write `bytes` into tracee memory with `PTRACE_PEEKDATA` and
+/// `PTRACE_POKETEXT`, preserving every neighboring byte. Ptrace writes ignore
 /// page protections. Returns the raw negative errno of the first failed
 /// access; the words before it are written.
 pub fn poke_tracee_bytes(pid: usize, address: usize, bytes: &[u8]) -> Result<(), i64> {
+    match poke_tracee_prefix(pid, address, bytes) {
+        (_, 0) => Ok(()),
+        (_, error) => Err(error),
+    }
+}
+
+/// [`poke_tracee_bytes`] with the number of bytes written before the first
+/// failure, and its errno or 0.
+///
+/// Ptrace writes 8 bytes at a time. A shorter piece, such as a 4-byte tid
+/// cell, is merged into a word read just before, so a thread that changes a
+/// neighboring byte between that read and the write loses its change. The
+/// neighbors are therefore the bytes after the piece, never those before it
+/// (except in the last 8 bytes of a page): the thread libraries keep the rest
+/// of the new thread's own record there, which nothing uses yet, and in an
+/// array of cells filled in order the cell after belongs to a thread that does
+/// not exist yet, while the one before may be cleared at any moment by the
+/// exit of a running thread.
+fn poke_tracee_prefix(pid: usize, address: usize, bytes: &[u8]) -> (usize, i64) {
     let mut index = 0;
     while index < bytes.len() {
-        let current = address.checked_add(index).ok_or(-EFAULT)?;
-        let aligned = current & !0x7;
+        let Some(current) = address.checked_add(index) else {
+            return (index, -EFAULT);
+        };
+        let start = ptrace_word(current);
+        let lane = current - start;
+        let count = (8 - lane).min(bytes.len() - index);
         let mut word = 0usize;
-        let result = ptrace(PTRACE_PEEKDATA, pid, aligned, &mut word as *mut _ as usize);
+        let result = ptrace(PTRACE_PEEKDATA, pid, start, &mut word as *mut _ as usize);
         if result < 0 {
-            return Err(result as i64);
+            return (index, result as i64);
         }
-        let mut lanes = word.to_le_bytes();
-        let mut lane = current - aligned;
-        while lane < 8 && index < bytes.len() {
-            lanes[lane] = bytes[index];
-            lane += 1;
-            index += 1;
-        }
-        let result = ptrace(PTRACE_POKETEXT, pid, aligned, usize::from_le_bytes(lanes));
+        let mut lanes = word.to_ne_bytes();
+        lanes[lane..lane + count].copy_from_slice(&bytes[index..index + count]);
+        let result = ptrace(PTRACE_POKETEXT, pid, start, usize::from_ne_bytes(lanes));
         if result < 0 {
-            return Err(result as i64);
+            return (index, result as i64);
         }
+        index += count;
     }
-    Ok(())
+    (index, 0)
 }
 
 /// Why a chrooted workload cannot start with its standard streams, if it

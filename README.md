@@ -1185,8 +1185,10 @@ allocation errors propagate. Death during the private protocol fails the
 instance closed so a shared address space cannot retain a stale snapshot,
 except when an exec in the same thread group caused it, since that address
 space goes with it.
-Snapshot capture requires host `process_vm_readv`; it fails closed if the host
-cannot provide it.
+Ginux copies the caller's structure with the host's `process_vm_readv`, and
+through ptrace where the kernel refuses that call, as it does for a program that
+cleared its dumpable flag or runs a file it may not read. If the structure
+cannot be read, clone3 returns the error and creates nothing.
 
 Configured native waitid supports a null siginfo pointer without retaining
 reaped child slots. Ginux pins each waitable host child with a private pidfd

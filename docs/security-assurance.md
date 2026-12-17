@@ -95,7 +95,7 @@ The approved unsafe/FFI/assembly owners are:
 
 | Source | Reason it is trusted |
 |---|---|
-| `ginux-init/src/main.rs`, `launch.rs`, `native_clone.rs`, `native_network.rs`, and `supervisor.rs` | Freestanding entry, raw Linux syscalls, ptrace register and tracee-memory transfer, and fixed-buffer supervision |
+| `ginux-init/src/main.rs`, `launch.rs`, `robust_list.rs`, and `supervisor.rs` | Freestanding entry, raw Linux syscalls, ptrace register and tracee-memory transfer, and fixed-buffer supervision |
 | `ginux-allocator/src/lib.rs` | C ABI exports, raw allocation pointers, atomics, and Linux virtual-memory calls |
 | `ginux-cli/src/wait.rs` and `ginux-cli/src/sys.rs` | Signal masking, `sigwait` and signal relay for a foreground start; `O_TMPFILE` and `linkat` publication of an extracted archive |
 | `ginux-oci/src/export.rs` | `openat2` beneath-root resolution, `fstatat`, `readlinkat` and directory streams for the tree exporter, which reads as the identity it started with (root included) because a mixed-owner build output cannot be exported by one unprivileged identity, and best-effort `prctl` hardening when root; `setres[ug]id`, `setgroups`, `capget` and `prctl` for the tree injector's identity drop, shared with `inject.rs` |

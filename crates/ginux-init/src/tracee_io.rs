@@ -1,44 +1,25 @@
 //! Controlled copies and x86-64 metadata serialization for native tracees.
-use crate::supervisor::{syscall4, syscall6, UserRegs};
+use crate::supervisor::{read_tracee_memory, syscall4, write_tracee_memory, UserRegs};
 use ginux_instance::Text;
 use ginux_vfs::MAX_PATH;
 type Path = Text<MAX_PATH>;
 
-#[repr(C)]
-struct IoVec {
-    address: usize,
-    length: usize,
-}
-
-// Parent-only calls honor guest page protections. No PTRACE forced copyout.
+// Guest page protections are honored, except for a program that hides its
+// memory from the supervisor (see read_tracee_memory).
 pub fn copy_memory(pid: usize, address: u64, buffer: &mut [u8], output: bool) -> Result<i64, i64> {
     if buffer.is_empty() {
         return Ok(0);
     }
     address.checked_add(buffer.len() as u64).ok_or(-14)?;
-    let local = IoVec {
-        address: buffer.as_mut_ptr() as usize,
-        length: buffer.len(),
-    };
-    let remote = IoVec {
-        address: address as usize,
-        length: buffer.len(),
-    };
-    let result = unsafe {
-        syscall6(
-            if output { 311 } else { 310 },
-            pid,
-            &local as *const _ as usize,
-            1,
-            &remote as *const _ as usize,
-            1,
-            0,
-        )
+    let result = if output {
+        write_tracee_memory(pid, address as usize, buffer)
+    } else {
+        read_tracee_memory(pid, address as usize, buffer)
     };
     if result <= 0 {
         Err(-14)
     } else {
-        Ok(result as i64)
+        Ok(result)
     }
 }
 

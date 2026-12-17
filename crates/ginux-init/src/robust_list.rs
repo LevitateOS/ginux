@@ -12,7 +12,10 @@
 //! its list is followed in parts of [`PART`] locks, with the stops of other
 //! tasks in between. An execve makes no stop it could be held in; there only
 //! the first part is handled.
-use crate::supervisor::{syscall6, SYS_PROCESS_VM_READV, SYS_PROCESS_VM_WRITEV};
+use crate::supervisor::{
+    memory_refused, ptrace, syscall6, PTRACE_PEEKDATA, PTRACE_POKEDATA, SYS_PROCESS_VM_READV,
+    SYS_PROCESS_VM_WRITEV,
+};
 use crate::tracee_io::copy_memory;
 use ginux_process::robust_list::{Walk, HEAD_BYTES, OWNER_MASK, WAITERS};
 
@@ -170,6 +173,13 @@ fn store_owner(host_pid: usize, words: &Words, tid: u32) -> bool {
         &local[..count],
         &remote[..count],
     );
+    if memory_refused(written as i64) {
+        return words.as_slice().iter().all(|&address| {
+            parts
+                .into_iter()
+                .all(|(at, bytes)| poke_part(host_pid, address as usize + at, bytes))
+        });
+    }
     written == words.count as isize * 5
 }
 
@@ -186,4 +196,34 @@ fn process_vm(call: usize, host_pid: usize, local: &[[usize; 2]], remote: &[[usi
             0,
         )
     }
+}
+
+/// Write one part of a lock word of a program that hides its memory, through
+/// ptrace (see `read_tracee_memory`).
+///
+/// Ptrace writes 8 bytes, so four neighboring bytes are read just before and
+/// written back, and a change another thread makes to them in between is lost.
+/// These are the bytes that share the lock word's aligned 8: in glibc's mutex
+/// the recursion count, which only the owner changes, and in musl's the type,
+/// which never changes. Every other byte of the 8 gets the value it has, so
+/// the order of the parts holds also where the kernel copies byte by byte.
+fn poke_part(host_pid: usize, address: usize, bytes: &[u8]) -> bool {
+    let start = address & !7;
+    let at = address - start;
+    let mut window = 0usize;
+    let read = ptrace(
+        PTRACE_PEEKDATA,
+        host_pid,
+        start,
+        &mut window as *mut _ as usize,
+    );
+    let mut lanes = window.to_ne_bytes();
+    lanes[at..at + bytes.len()].copy_from_slice(bytes);
+    read >= 0
+        && ptrace(
+            PTRACE_POKEDATA,
+            host_pid,
+            start,
+            usize::from_ne_bytes(lanes),
+        ) >= 0
 }
