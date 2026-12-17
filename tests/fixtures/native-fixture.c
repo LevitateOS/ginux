@@ -1440,6 +1440,17 @@ static void hidden_calls(const char *path)
     print_result("GINUX_FIXTURE: hidden-robust-thread=", hidden_robust_round(1, 0));
     print_result("GINUX_FIXTURE: hidden-robust-child=", hidden_robust_round(0, 0));
     print_result("GINUX_FIXTURE: hidden-robust-killed=", hidden_robust_round(0, 1));
+    /* A waited signal: its sender is named, or the signal is not taken. */
+    word user = 1UL << 9, mask = 0;
+    const word soon[2] = {0, 0};
+    call4(14, 0 /* SIG_BLOCK */, (word)&user, (word)&mask, 8);
+    call3(62, call3(39, 0, 0, 0), 10, 0);
+    long taken = call4(128 /* rt_sigtimedwait */, (word)&user, (word)information, (word)soon, 8);
+    print_result("GINUX_FIXTURE: hidden-sigtimedwait=",
+                 taken == 10 && information[4] != call3(39, 0, 0, 0) ? -1000 : taken);
+    print_result("GINUX_FIXTURE: hidden-signal-left=",
+                 call4(128, (word)&user, 0, (word)soon, 8));
+    call4(14, 2 /* SIG_SETMASK */, (word)&mask, 0, 8);
 
     long fd = call3(2, (word)"/large", 0, 0);
     print_result("GINUX_FIXTURE: hidden-open=", fd < 0 ? fd : call3(0, fd, (word)&byte, 1));
@@ -3678,6 +3689,48 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: clone3-ok=", pid > 0);
         print_result("GINUX_FIXTURE: wait-ok=", pid > 0 && call4(61, pid, (word)&status, 0, 0) == pid);
         print_result("GINUX_FIXTURE: child-status=", (status >> 8) & 0xff);
+        return 0;
+    }
+    case ')': {
+        /* rt_sigtimedwait takes a blocked signal without a delivery stop, so
+         * the record it returns must name the sender by virtual ids too: the
+         * caller itself, a child that is already gone, and an exited child.
+         * A null record is allowed, and a bad one is this call's EFAULT. */
+        const word user = 1UL << 9, realtime = 1UL << 33, child_exit = 1UL << 16;
+        word mask = user | realtime | child_exit;
+        const word limit[2] = {2, 0};
+        int info[32], status = 0;
+        long me = call3(39, 0, 0, 0), uid = call3(102, 0, 0, 0);
+        if (call4(14, 0, (word)&mask, 0, 8) != 0) return 84;
+        for (int at = 0; at < 32; ++at) info[at] = 0x5a5a5a5a;
+        call3(62, me, 10, 0);
+        long taken = call4(128, (word)&user, (word)info, (word)limit, 8);
+        print_result("GINUX_FIXTURE: waited-kill=", taken == 10 && info[0] == 10 && info[2] == 0);
+        print_result("GINUX_FIXTURE: waited-kill-pid=", info[4] == me);
+        print_result("GINUX_FIXTURE: waited-kill-uid=", info[5] == uid);
+        call3(234, me, me, 34);
+        taken = call4(128, (word)&realtime, (word)info, (word)limit, 8);
+        print_result("GINUX_FIXTURE: waited-tgkill=", taken == 34 && info[2] == -6
+                                                          && info[4] == me && info[5] == uid);
+        long child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            call3(62, me, 34, 0);
+            call3(231, 7, 0, 0);
+        }
+        taken = call4(128, (word)&child_exit, (word)info, (word)limit, 8);
+        print_result("GINUX_FIXTURE: waited-sigchld=", taken == 17 && info[2] == 1
+                                                           && info[6] == 7);
+        print_result("GINUX_FIXTURE: waited-sigchld-pid=", info[4] == child && info[5] == uid);
+        long reaped = call4(61, child, (word)&status, 0, 0);
+        taken = call4(128, (word)&realtime, (word)info, (word)limit, 8);
+        print_result("GINUX_FIXTURE: waited-reaped-sender=", reaped == child && taken == 34
+                                                                 && info[4] == child);
+        call3(62, me, 10, 0);
+        print_result("GINUX_FIXTURE: waited-null=",
+                     call4(128, (word)&user, 0, (word)limit, 8));
+        call3(62, me, 10, 0);
+        print_result("GINUX_FIXTURE: waited-bad=",
+                     call4(128, (word)&user, 8, (word)limit, 8));
         return 0;
     }
     case 'C': {

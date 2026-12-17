@@ -460,6 +460,17 @@ sys_read = ["/"]
         if "operation=syscall.readv policy-source=exact-allow" not in out:
             raise RuntimeError(f"readv audit missing:\n{out}")
 
+        # A signal taken with rt_sigtimedwait has no delivery stop; its record
+        # names the sender by virtual pid and uid all the same.
+        code, out = run(")waited-sender", catalog, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("rt_sigtimedwait names senders by virtual ids", code == 0 and fixture == [
+            "GINUX_FIXTURE: waited-kill=1", "GINUX_FIXTURE: waited-kill-pid=1",
+            "GINUX_FIXTURE: waited-kill-uid=1", "GINUX_FIXTURE: waited-tgkill=1",
+            "GINUX_FIXTURE: waited-sigchld=1", "GINUX_FIXTURE: waited-sigchld-pid=1",
+            "GINUX_FIXTURE: waited-reaped-sender=1", "GINUX_FIXTURE: waited-null=10",
+            "GINUX_FIXTURE: waited-bad=-14"], code, out)
+
         # Catalog 1002 exact-allows the path xattr calls as well, and the same
         # gap answered ENOSYS, which Python's shutil.copystat does not
         # tolerate: `meson install` died. The descriptor forms had an arm, but
@@ -1841,7 +1852,7 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         hidden_calls = [
             ("fork", 1), ("clone-thread", 15), ("clone3-thread", 15), ("waitid", 0),
             ("waitid-pid", 1), ("robust-thread", 1), ("robust-child", 1), ("robust-killed", 1),
-            ("open", 1), ("fstat", 0), ("exe-link", -13), ("fd-link", -13),
+            ("sigtimedwait", 10), ("signal-left", -11), ("open", 1), ("fstat", 0), ("exe-link", -13), ("fd-link", -13),
             ("fd-reopen", -13), ("proc-stat", 1), ("pipe", 0), ("unix-bind", 0),
             ("unix-bind-denied", -1), ("unix-listen", 0), ("unix-connect", 0), ("unix-byte", 1),
             ("peercred", 0), ("peercred-pid", 1), ("sendmsg", 1), ("recvmsg", 1),
@@ -1927,7 +1938,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         code, out = run_unprivileged()
         fixture_lines = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         refused = {"fork": 0, "clone-thread": 13, "waitid-pid": 0, "robust-thread": 0,
-                   "robust-child": 0, "robust-killed": 0, "pipe": 0, "unix-listen": -22}
+                   "robust-child": 0, "robust-killed": 0, "signal-left": 10, "pipe": 0,
+                   "unix-listen": -22}
         check("a hidden program out of reach gets errors and the instance lives", code == 0
               and fixture_lines == first + hidden_lines(
                   ("prctl", 0), ("dumpable", 0),

@@ -7623,22 +7623,7 @@ fn supervise_native(
             continue;
         }
         if signal == 17 {
-            let exited_child = tasks.iter().flatten().find_map(|candidate| {
-                if candidate.tracing {
-                    return None;
-                }
-                let view = processes.view(candidate.virtual_id).ok()?;
-                if view.parent != native_task_process(&processes, task.virtual_id) {
-                    return None;
-                }
-                match view.state {
-                    TaskState::Exited(status) => Some((view.tgid, view.credentials.uid, 1, status)),
-                    TaskState::Signaled(number) => {
-                        Some((view.tgid, view.credentials.uid, 2, i32::from(number)))
-                    }
-                    TaskState::Running => None,
-                }
-            });
+            let exited_child = native_exited_child(task, &tasks, &processes);
             let reportable_child = exited_child.is_some();
             // Suppress a host notification that raced ahead of Ginux's
             // virtual exit record. The exit path queues a replacement after
@@ -8618,6 +8603,25 @@ fn supervise_native(
                 );
                 task.pending_reopen_truncate = -1;
             }
+            if task.syscall == 128
+                && registers.orig_rax == 128
+                && registers.rax as i64 > 0
+                && registers.rsi != 0
+                && !native_project_waited_sender(
+                    host_pid,
+                    registers.rsi as usize,
+                    registers.rax as u8,
+                    &tasks,
+                    &retired_credentials,
+                    task,
+                    &processes,
+                )
+            {
+                // The record the kernel just wrote there is gone, so the
+                // caller gets no signal it could not identify.
+                task.override_exit = true;
+                task.override_result = -EFAULT;
+            }
             if let Some([rdi, rsi, rdx]) = task.pending_device_arguments.take() {
                 // The syscall ABI preserves the arguments, which the copy of
                 // a device open or the bounds of a close_range replaced.
@@ -9320,7 +9324,8 @@ fn supervise_native(
         // trace was set up without CAP_SYS_PTRACE (see read_tracee_memory).
         // Its call fails here, before it has an effect nobody could follow.
         // The call's own instruction is mapped, so only a refusal fails.
-        if matches!(syscall, 5 | 46 | 47 | 51 | 55 | 247 | 299 | 307)
+        if (matches!(syscall, 5 | 46 | 47 | 51 | 55 | 247 | 299 | 307)
+            || syscall == 128 && registers.rsi != 0)
             && !tracee_memory_in_reach(host_pid, registers.rip as usize - 2)
         {
             write_all(b"emulate surface=hidden-tracee-memory result=-");
@@ -17017,19 +17022,38 @@ fn native_virtual_ucred(
     Some(encoded)
 }
 
+/// A child of the caller's process whose exit is recorded but not yet
+/// collected, as SIGCHLD names it: virtual pid, uid, si_code and si_status.
+fn native_exited_child(
+    current: NativeSupervisorTask,
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    processes: &ProcessTable<128>,
+) -> Option<(u32, u32, i32, i32)> {
+    let process = native_task_process(processes, current.virtual_id);
+    tasks.iter().flatten().find_map(|candidate| {
+        if candidate.tracing {
+            return None;
+        }
+        let view = processes.view(candidate.virtual_id).ok()?;
+        if view.parent != process {
+            return None;
+        }
+        match view.state {
+            TaskState::Exited(status) => Some((view.tgid, view.credentials.uid, 1, status)),
+            TaskState::Signaled(number) => {
+                Some((view.tgid, view.credentials.uid, 2, i32::from(number)))
+            }
+            TaskState::Running => None,
+        }
+    })
+}
+
 /// Rewrites the sender recorded in a signal-delivery stop from host to virtual
 /// identity. The kernel stores the sender's host thread-group id and host uid;
 /// a program that compares `si_pid` with its own `getpid()` (glibc does for
 /// the setuid and cancellation signals) would otherwise ignore the signal.
-/// Only sender-bearing records are touched: SIGCHLD and user, queue and tkill
-/// signals. Faults, timers and every other record keep their union as is.
 /// Stops without a siginfo (group stops) and tasks that just died are left
 /// alone; no failure here may end the instance.
-///
-/// `exited_child` is (virtual pid, uid, si_code, si_status) of a child whose
-/// exit is recorded. A SIGCHLD the supervisor queued itself after recording
-/// that exit comes from no task, so it takes the child's identity and the
-/// child-state code the kernel's own notification would have carried.
 fn native_project_signal_sender(
     host_pid: usize,
     signal: u8,
@@ -17043,14 +17067,71 @@ fn native_project_signal_sender(
     if ptrace(0x4202, host_pid, 0, info.as_mut_ptr() as usize) < 0 {
         return;
     }
-    let bytes = unsafe { core::slice::from_raw_parts_mut(info.as_mut_ptr().cast::<u8>(), 128) };
+    let bytes = unsafe { &mut *info.as_mut_ptr().cast::<[u8; 128]>() };
+    if native_virtual_sender(
+        bytes,
+        signal,
+        exited_child,
+        tasks,
+        retired,
+        current,
+        processes,
+    ) {
+        let _ = ptrace(0x4203, host_pid, 0, info.as_ptr() as usize);
+    }
+}
+
+/// The same translation for a signal taken with rt_sigtimedwait. Such a signal
+/// never has a delivery stop: the kernel writes its record straight to the
+/// caller's buffer. Returns false when the record cannot be read or written.
+fn native_project_waited_sender(
+    host_pid: usize,
+    address: usize,
+    signal: u8,
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    retired: &[NativeRetiredCredential; 128],
+    current: NativeSupervisorTask,
+    processes: &ProcessTable<128>,
+) -> bool {
+    // The fields of every record lie in the first 48 bytes; the kernel clears
+    // the rest of the 128.
+    let mut info = [0u8; 128];
+    read_tracee_bytes(host_pid, address, &mut info[..48])
+        && (!native_virtual_sender(
+            &mut info,
+            signal,
+            native_exited_child(current, tasks, processes),
+            tasks,
+            retired,
+            current,
+            processes,
+        ) || write_tracee_bytes(host_pid, address, &info[..48]))
+}
+
+/// Translates the sender fields of one siginfo record; false leaves the record
+/// as it is. Only sender-bearing records are touched: SIGCHLD and user, queue
+/// and tkill signals. Faults, timers and every other record keep their union.
+///
+/// `exited_child` is (virtual pid, uid, si_code, si_status) of a child whose
+/// exit is recorded. A SIGCHLD the supervisor queued itself after recording
+/// that exit comes from no task, so it takes the child's identity and the
+/// child-state code the kernel's own notification would have carried.
+fn native_virtual_sender(
+    bytes: &mut [u8; 128],
+    signal: u8,
+    exited_child: Option<(u32, u32, i32, i32)>,
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    retired: &[NativeRetiredCredential; 128],
+    current: NativeSupervisorTask,
+    processes: &ProcessTable<128>,
+) -> bool {
     let code = i32::from_ne_bytes(bytes[8..12].try_into().unwrap());
     if signal != SIGCHLD as u8 && !matches!(code, 0 | -1 | -6) {
-        return;
+        return false;
     }
     let source = u32::from_ne_bytes(bytes[16..20].try_into().unwrap()) as usize;
     let Some(identity) = native_virtual_ucred(source, tasks, retired, current, processes) else {
-        return;
+        return false;
     };
     bytes[16..24].copy_from_slice(&identity[..8]);
     if signal == SIGCHLD as u8 && code == 0 && identity[..4] == [0; 4] {
@@ -17062,7 +17143,7 @@ fn native_project_signal_sender(
             bytes[32..48].fill(0);
         }
     }
-    let _ = ptrace(0x4203, host_pid, 0, info.as_ptr() as usize);
+    true
 }
 
 fn native_rewrite_ucred(
