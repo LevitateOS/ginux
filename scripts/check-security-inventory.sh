@@ -30,11 +30,10 @@ crates/ginux-init/src/launch.rs
 crates/ginux-init/src/launch_storage.rs
 crates/ginux-init/src/launch_tasks.rs
 crates/ginux-init/src/main.rs
-crates/ginux-init/src/native_clone.rs
-crates/ginux-init/src/native_network.rs
 crates/ginux-init/src/native_result.rs
 crates/ginux-init/src/network_hooks.rs
 crates/ginux-init/src/path_hooks.rs
+crates/ginux-init/src/robust_list.rs
 crates/ginux-init/src/stack_view.rs
 crates/ginux-init/src/storage_export.rs
 crates/ginux-init/src/storage_memory.rs

@@ -725,6 +725,24 @@ sys_read = ["/"]
             "GINUX_FIXTURE: clone3-cleartid-marker-kept=1",
             "GINUX_FIXTURE: clone3-cleartid-parent-tid=1",
             "GINUX_FIXTURE: clone3-cleartid-cleared=1"], code, out)
+        # The kernel frees a dead owner's robust lock when the lock word holds
+        # the host tid, and the workload writes its virtual one. Without the
+        # exit stop, where the supervisor puts the host tid into the word,
+        # every such lock stays taken for ever and its waiters sleep on.
+        code, out = run("&robust-owner", catalog, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("robust locks of dead owners can be taken", code == 0 and fixture == [
+            "GINUX_FIXTURE: robust-exec-program=1",
+            "GINUX_FIXTURE: robust-thread-exit=1",
+            "GINUX_FIXTURE: robust-thread-killed=1",
+            "GINUX_FIXTURE: robust-forked-child=1",
+            "GINUX_FIXTURE: robust-pending=1",
+            "GINUX_FIXTURE: robust-killed-child=1",
+            "GINUX_FIXTURE: robust-held-at-exec=1",
+            "GINUX_FIXTURE: robust-failed-exec-keeps-owner=1",
+            "GINUX_FIXTURE: robust-waiter-woken=1",
+            "GINUX_FIXTURE: robust-waiter-lock=1",
+            "GINUX_FIXTURE: robust-hostile-lists-ended=6"], code, out)
         # posix_spawn, as Rust's Command uses, creates its child with
         # clone(CLONE_VM|CLONE_VFORK|SIGCHLD), no CLONE_THREAD, then execs.
         # Those children are processes, not threads: each must be waitable
@@ -1672,6 +1690,109 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             and sentinel.read_bytes() == b"preserve"
             and sorted(p.name for p in cgroup_outside.iterdir()) == ["sentinel"]
             and sorted(p.name for p in (root / "sys/fs/cgroup").iterdir()) == ["escape"], code, out)
+
+        # A program that hides its memory: it cleared its dumpable flag, or
+        # runs a file it may not read (mode 0111). The kernel refuses the
+        # supervisor's normal copies for it alone. Its threads, children,
+        # sockets, messages and waits work, its AF_UNIX addresses and the
+        # descriptors in its messages are still judged, and nothing of it under
+        # /proc that the kernel hides is answered as if it did not exist. An
+        # ordinary program beside it keeps the normal copies: its read-only tid
+        # cell keeps its value.
+        shutil.copyfile(root / "sbin/init", root / "usr/bin/unreadable")
+        (root / "usr/bin/unreadable").chmod(0o111)
+        hidden_calls = [
+            ("fork", 1), ("clone-thread", 15), ("clone3-thread", 15), ("waitid", 0),
+            ("waitid-pid", 1), ("open", 1), ("fstat", 0), ("exe-link", -13), ("fd-link", -13),
+            ("fd-reopen", -13), ("proc-stat", 1), ("pipe", 0), ("unix-bind", 0),
+            ("unix-bind-denied", -1), ("unix-listen", 0), ("unix-connect", 0), ("unix-byte", 1),
+            ("peercred", 0), ("peercred-pid", 1), ("sendmsg", 1), ("recvmsg", 1),
+            ("recvmsg-pid", 1), ("scm-rights", -1), ("recvmsg-empty", -11)]
+        first = ["GINUX_FIXTURE: ordinary-fork=1"]
+        ordinary = ["GINUX_FIXTURE: ordinary-read-only-cell=77777",
+                    "GINUX_FIXTURE: ordinary-clone3-thread=15"]
+
+        def hidden_lines(*results):
+            return [f"GINUX_FIXTURE: hidden-{name}={value}" for name, value in results]
+
+        (root / "denied").mkdir(exist_ok=True)
+        for scenario, name, before, after in (
+                ("#d", "a program that cleared its dumpable flag",
+                 first + hidden_lines(("prctl", 0), ("dumpable", 0)),
+                 hidden_lines(("still-dumpable", 0), ("exec-dumpable", 1), ("exec-tid", 1),
+                              ("exec-fork", 1))),
+                ("#x", "a program file that may be run but not read",
+                 ["GINUX_FIXTURE: unreadable-hidden=1"], [])):
+            for path in ("tmp/hidden.sock", "tmp/unreadable.sock"):
+                (root / path).unlink(missing_ok=True)
+            code, out = run(scenario, deny_config, configured_launch=True)
+            fixture_lines = [line for line in out.splitlines()
+                             if line.startswith("GINUX_FIXTURE: ")]
+            check(f"{name} is supervised like any other", code == 0
+                  and fixture_lines == before + hidden_lines(*hidden_calls) + after
+                  + hidden_lines(("end", 0)) + ordinary
+                  and not (root / "denied/hidden").exists()
+                  # Recorded only when the very first copy was refused.
+                  and out.count("tracee-write=ptrace-fallback process_vm_writev=-1\n")
+                  == (scenario == "#x")
+                  and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
+
+        # The source address of an instance is set through a duplicate of the
+        # program's socket, which the kernel refuses as well: the send fails
+        # and nothing leaves without the address.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 18081))
+            receiver.settimeout(0.1)
+            code, out = run("#s", alias_config, configured_launch=True)
+            try:
+                packet = receiver.recv(1)
+            except TimeoutError:
+                packet = b""
+        fixture_lines = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("a hidden program's socket sends nothing without the source address", code == 0
+              and packet == b"" and fixture_lines == first + hidden_lines(
+                  ("prctl", 0), ("dumpable", 0), ("source-send", -1), ("source-connect", -1),
+                  ("end", 0)) + ordinary
+              and "action=source-bind address=127.0.0.1 result=-1\n" in out, code, out)
+
+        # A worker thread's socket gets the source address too, in the thread's
+        # own descriptor table: with a table of its own, the creator's socket of
+        # the same number stays unbound. 16777343 is 127.0.0.1.
+        code, out = run("#t", alias_config, configured_launch=True)
+        fixture_lines = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("a worker thread's own socket gets the source address", code == 0
+              and fixture_lines == [f"GINUX_FIXTURE: {line}" for line in (
+                  "private-thread=15", "private-thread-connect=0",
+                  "private-thread-address=16777343", "creator-address=0", "shared-thread=15",
+                  "shared-thread-connect=0", "shared-thread-address=16777343",
+                  "creator-address=16777343")], code, out)
+
+        # Started without CAP_SYS_PTRACE, the supervisor cannot reach a hidden
+        # program's memory at all. Each call that needs it fails for that
+        # program, a tid store is audited, no address and no descriptor passes
+        # unjudged, and the instance goes on. Only the selective mode starts
+        # this way: the paranoid one duplicates a descriptor of the first
+        # process, which needs the capability.
+        unprivileged = work / "unprivileged.toml"
+        unprivileged.write_text(deny_config.read_text().replace(
+            'control = "paranoid"', 'control = "selective"'))
+        (root / "scenario").write_text("#r")
+        proc = subprocess.run(
+            ["setpriv", "--bounding-set", "-sys_ptrace", "--inh-caps", "-sys_ptrace",
+             str(work / "ginux"), "native", str(unprivileged), str(root), "configured"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        code, out = proc.returncode, (proc.stdout + proc.stderr).decode(errors="replace")
+        fixture_lines = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        refused = {"clone-thread": 13, "waitid-pid": 0, "unix-listen": -22}
+        check("a hidden program out of reach gets errors and the instance lives", code == 0
+              and fixture_lines == first + hidden_lines(
+                  ("prctl", 0), ("dumpable", 0),
+                  *((call, refused.get(call, -14)) for call, _ in hidden_calls
+                    if call not in ("unix-byte", "peercred", "peercred-pid", "sendmsg",
+                                    "recvmsg", "recvmsg-pid")),
+                  ("still-dumpable", 0), ("end", 0)) + ordinary
+              and out.count("GINUX_NATIVE_PROCESS_AUDIT: tid store fault") == 3
+              and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
     print("test-native-supervision: PASS")
 
 

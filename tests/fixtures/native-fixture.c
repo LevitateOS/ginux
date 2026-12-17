@@ -320,6 +320,101 @@ static void thread_signal_handler(int signal)
     __sync_fetch_and_add(&thread_signals, 1);
 }
 
+/* A CLONE_THREAD child that calls function(argument) on its own stack and
+ * exits. */
+long native_thread_run(word flags, word stack, volatile int *parent_tid,
+                       volatile int *child_tid, void (*function)(void *), void *argument);
+__asm__(".global native_thread_run\n"
+        "native_thread_run:\n"
+        "push %r12\n"
+        "push %r13\n"
+        "mov %r8, %r12\n"
+        "mov %r9, %r13\n"
+        "mov %rcx, %r10\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "mov %r13, %rdi\n"
+        "call *%r12\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "1: pop %r13\n"
+        "pop %r12\n"
+        "ret\n");
+
+/* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|PARENT_SETTID|CHILD_CLEARTID */
+#define JOINED_THREAD 0x350f00
+#define PAUSE_MS 1000000
+
+/* Wait at most 3 seconds for *CELL to stop being VALUE. */
+static int wait_changed(volatile int *cell, int value)
+{
+    const word pause[2] = {0, 50 * PAUSE_MS};
+    for (int at = 0; at < 60 && *cell == value; ++at)
+        call4(202, (word)cell, 0 /* FUTEX_WAIT */, (word)value, (word)pause);
+    return *cell != value;
+}
+
+/* struct robust_list_head of linux/futex.h, and a lock whose word is its
+ * owner's tid with bit 31 for waiters. */
+struct robust_list { void *first; long offset; void *pending; };
+struct robust_lock { void *next; volatile int owner; int unused; };
+
+/* What the owner of a robust lock needs, in memory that outlives it. */
+struct robust_owner {
+    struct robust_lock lock;
+    struct robust_list list;
+    volatile int tid, joined, ready;
+};
+
+/* Lock LOCK as TID and put it on LIST, or only name it there as the lock
+ * being taken. */
+static void robust_take(struct robust_list *list, struct robust_lock *lock, int tid, int pending)
+{
+    list->offset = (long)((char *)&lock->owner - (char *)lock);
+    list->pending = pending ? lock : 0;
+    list->first = pending ? (void *)list : lock;
+    lock->next = list;
+    call3(273, (word)list, sizeof *list, 0);
+    lock->owner = tid;
+}
+
+/* Whether the kernel took the lock from a dead owner: FUTEX_OWNER_DIED is set
+ * and no tid is left. */
+static int robust_freed(const struct robust_lock *lock)
+{
+    return (lock->owner & 0x7fffffff) == 0x40000000;
+}
+
+/* The owner's part of a thread that returns, or is held until it is killed. */
+static void robust_thread(void *argument)
+{
+    struct robust_owner *owner = argument;
+    robust_take(&owner->list, &owner->lock, owner->tid, 0);
+    owner->ready = 1;
+}
+
+static void robust_thread_held(void *argument)
+{
+    static volatile int never;
+    robust_thread(argument);
+    wait_changed(&never, 0);
+}
+
+/* Reap PID and report whether its wait status is EXPECTED. */
+static int reaped_with(long pid, int expected)
+{
+    int status = -1;
+    long waited = -1;
+    for (int at = 0; pid > 0 && at < 100 && waited != pid; ++at)
+        waited = call4(61, pid, (word)&status, 0, 0);
+    return waited == pid && status == expected;
+}
+
 /* The list or value buffer of the xattr calls below, which none may write. */
 static unsigned char xattr_buffer[64];
 
@@ -795,6 +890,234 @@ static void report_owners(const char *file, const char *path)
     print_owner(file, "statx", result, sx[5], sx[6]);
 }
 
+/* A process that hides its memory: it cleared its dumpable flag, or runs a
+ * file it may not read. The kernel then refuses the supervisor's
+ * process_vm_readv and process_vm_writev for it, and only for it. */
+
+static struct { volatile int before, tid, after; } hidden_cells;
+static volatile long hidden_thread_tid;
+static void (*volatile hidden_thread_work)(void);
+
+__attribute__((used)) static void hidden_thread(void)
+{
+    if (hidden_thread_work) hidden_thread_work();
+    hidden_thread_tid = call3(186 /* gettid */, 0, 0, 0);
+}
+
+/* Syscall `number` (clone or clone3) with arguments a to e, whose CLONE_THREAD
+ * child runs hidden_thread on its own stack and exits. */
+long native_hidden_clone(long number, word a, word b, word c, word d, word e);
+__asm__(".global native_hidden_clone\n"
+        "native_hidden_clone:\n"
+        "mov %rdi, %rax\n"
+        "mov %rsi, %rdi\n"
+        "mov %rdx, %rsi\n"
+        "mov %rcx, %rdx\n"
+        "mov %r8, %r10\n"
+        "mov %r9, %r8\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "call hidden_thread\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "1: ret\n");
+
+/* A worker thread's first use of an unbound UDP socket, which Ginux binds to
+ * the instance's source address through the thread's own descriptor table. */
+static long source_socket;
+static volatile long source_connect, source_address;
+static const struct { unsigned short family, port; unsigned address, zero[2]; } source_peer = {
+    2, 0xa146 /* 18081 */, 0x0100007f, {0, 0}};
+
+/* The IPv4 address a socket is bound to, 0 when it is unbound. */
+static long source_bound_address(void)
+{
+    unsigned name[4] = {0, 0, 0, 0}, size = sizeof name;
+    long result = call3(51 /* getsockname */, source_socket, (word)name, (word)&size);
+    return result < 0 ? result : (long)name[1];
+}
+
+static void source_work(void)
+{
+    source_connect = call3(42, source_socket, (word)&source_peer, sizeof source_peer);
+    source_address = source_bound_address();
+}
+
+/* The same in a thread with a table of its own, where the number names another
+ * socket than in the creator's table. */
+static void source_private_work(void)
+{
+    call3(3, source_socket, 0, 0);
+    if (call3(41, 2, 2, 0) != source_socket) return;
+    source_work();
+}
+
+/* Create a thread as a thread library does, with its tid published in a cell
+ * that its exit clears, and join it: bit 0, the thread ran and knows itself by
+ * the tid its creator got; bit 1, the cell held that tid or was cleared; bit 2,
+ * the words around the cell kept their values; bit 3, the join ended. */
+static long hidden_thread_round(int clone3)
+{
+    static char stack[8192] __attribute__((aligned(16)));
+    /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|PARENT_SETTID|CHILD_CLEARTID, without
+     * FILES for source_private_work. */
+    const word flags = hidden_thread_work == source_private_work ? 0x350b00 : 0x350f00;
+    const word cell = (word)&hidden_cells.tid;
+    hidden_cells.before = 0x5a5a;
+    hidden_cells.after = 0x6b6b;
+    hidden_cells.tid = -1;
+    hidden_thread_tid = 0;
+    word args[8] = {flags, 0, cell, cell, 0, (word)stack, sizeof stack, 0};
+    long tid = clone3
+        ? native_hidden_clone(435, (word)args, sizeof args, 0, 0, 0)
+        : native_hidden_clone(56, flags, (word)(stack + sizeof stack), cell, cell, 0);
+    if (tid <= 0) return tid;
+    int published = hidden_cells.tid;
+    long result = published == tid || published == 0 ? 2 : 0;
+    const word timeout[2] = {1, 0};
+    for (int tries = 0; (published = hidden_cells.tid) != 0 && tries < 5; ++tries)
+        call4(202, cell, 0 /* FUTEX_WAIT */, (word)published, (word)timeout);
+    if (published == 0) result |= 8;
+    if (hidden_thread_tid == tid) result |= 1;
+    if (hidden_cells.before == 0x5a5a && hidden_cells.after == 0x6b6b) result |= 4;
+    return result;
+}
+
+/* The end of a page with nothing mapped behind it. A copy that reads or writes
+ * whole words must stay before it. */
+static char *hidden_page_end(void)
+{
+    static char *end;
+    if (!end) {
+        end = (char *)call6(9, 0, 8192, 3, 0x22, (word)-1, 0) + 4096;
+        call3(11, (word)end, 4096, 0);
+    }
+    return end;
+}
+
+/* Fork with a child tid cell in the last word of a page, read by the child in
+ * its own copy, and reap: 1 when the cell, gettid and getpid agree in the child,
+ * the word before the cell is untouched and wait4 returns the child. */
+static long hidden_fork_round(void)
+{
+    volatile int *cell = (volatile int *)hidden_page_end() - 1;
+    int status = -1;
+    cell[-1] = 0x5a5a;
+    cell[0] = -1;
+    long child = call5(56, 0x1000011 /* CLONE_CHILD_SETTID|SIGCHLD */, 0, 0,
+                       (word)cell, 0);
+    if (child == 0) {
+        long self = call3(186, 0, 0, 0);
+        call3(231, self == cell[0] && cell[-1] == 0x5a5a && self == call3(39, 0, 0, 0) ? 0 : 3,
+              0, 0);
+    }
+    if (child < 0) return child;
+    long waited = call4(61, child, (word)&status, 0, 0);
+    if (waited < 0) {
+        /* Reap it anyway: wait4 without a status has nothing to copy. */
+        if (call4(61, child, 0, 0, 0) != child) return -1000;
+        return waited;
+    }
+    return waited == child && status == 0;
+}
+
+static long hidden_bind(const char *path, long *fd)
+{
+    struct { unsigned short family; char path[40]; } address = {1 /* AF_UNIX */, {0}};
+    for (int at = 0; path[at]; ++at) address.path[at] = path[at];
+    *fd = call3(41, 1, 1 /* SOCK_STREAM */, 0);
+    return *fd < 0 ? *fd : call3(49, *fd, (word)&address, sizeof address);
+}
+
+/* A message carrying `length` bytes of control data at `control`. */
+static long hidden_message(long number, long fd, void *control, word length, word *received)
+{
+    char byte = 'm';
+    word vector[2] = {(word)&byte, 1};
+    struct { word name; unsigned name_length, pad; word vector, count, control, control_length;
+             int flags; } message = {0, 0, 0, (word)vector, 1, (word)control, length, 0};
+    long result = call3(number, fd, (word)&message, 0x40 /* MSG_DONTWAIT */);
+    if (received) *received = message.control_length;
+    return result;
+}
+
+/* What a hidden process does with the calls whose arguments or results the
+ * supervisor copies itself. It opened nothing before it was hidden. */
+static void hidden_calls(const char *path)
+{
+    struct { unsigned short family; char path[40]; } address = {1, {0}};
+    struct { word length; int level, type, pid, uid, gid, pad; } control;
+    struct { word length; int level, type, fd, pad; } rights = {20, 1, 1 /* SCM_RIGHTS */, 1, 0};
+    int pair[2] = {-1, -1}, peer[3] = {0, 0, 0}, size = sizeof peer, on = 1;
+    int information[32] = {0};
+    long listener = -1, client, server, denied;
+    word stat[18], received = 0;
+    char byte = 0;
+
+    print_result("GINUX_FIXTURE: hidden-fork=", hidden_fork_round());
+    print_result("GINUX_FIXTURE: hidden-clone-thread=", hidden_thread_round(0));
+    print_result("GINUX_FIXTURE: hidden-clone3-thread=", hidden_thread_round(1));
+    long child = call3(57, 0, 0, 0);
+    if (child == 0) call3(231, 0, 0, 0);
+    long waited = call5(247, 1 /* P_PID */, child, (word)information, 4 /* WEXITED */, 0);
+    print_result("GINUX_FIXTURE: hidden-waitid=", waited);
+    print_result("GINUX_FIXTURE: hidden-waitid-pid=", information[4] == child);
+    if (waited < 0) call4(61, child, 0, 0, 0);
+
+    long fd = call3(2, (word)"/large", 0, 0);
+    print_result("GINUX_FIXTURE: hidden-open=", fd < 0 ? fd : call3(0, fd, (word)&byte, 1));
+    print_result("GINUX_FIXTURE: hidden-fstat=", call3(5, fd < 0 ? 0 : fd, (word)stat, 0));
+    /* What the kernel shows of a program only under /proc: refused, as for any
+     * hidden program, never answered as if it did not exist. */
+    char link[64], name[64];
+    const word number = fd < 0 ? 0 : (word)fd;
+    print_result("GINUX_FIXTURE: hidden-exe-link=",
+                 call3(89, (word)"/proc/self/exe", (word)link, sizeof link));
+    print_result("GINUX_FIXTURE: hidden-fd-link=",
+                 call3(89, (word)fd_path(name, "/proc/self/fd/", number), (word)link, sizeof link));
+    print_result("GINUX_FIXTURE: hidden-fd-reopen=",
+                 call3(2, (word)fd_path(name, "/dev/fd/", number), 0, 0));
+    fd = call3(2, (word)"/proc/stat", 0, 0);
+    print_result("GINUX_FIXTURE: hidden-proc-stat=", fd < 0 ? fd : call3(0, fd, (word)&byte, 1));
+    long piped = call3(22, (word)pair, 0, 0);
+    print_result("GINUX_FIXTURE: hidden-pipe=", piped);
+
+    for (int at = 0; path[at]; ++at) address.path[at] = path[at];
+    char *at_end = hidden_page_end() - sizeof address;
+    for (word at = 0; at < sizeof address; ++at) at_end[at] = ((char *)&address)[at];
+    print_result("GINUX_FIXTURE: hidden-unix-bind=", hidden_bind(path, &listener));
+    print_result("GINUX_FIXTURE: hidden-unix-bind-denied=", hidden_bind("/denied/hidden", &denied));
+    print_result("GINUX_FIXTURE: hidden-unix-listen=", call3(50, listener, 1, 0));
+    client = call3(41, 1, 1, 0);
+    long connected = call3(42, client, (word)at_end, sizeof address);
+    print_result("GINUX_FIXTURE: hidden-unix-connect=", connected);
+    if (connected == 0) {
+        server = call3(43, listener, 0, 0);
+        call3(1, client, (word)"u", 1);
+        print_result("GINUX_FIXTURE: hidden-unix-byte=",
+                     call3(0, server, (word)&byte, 1) == 1 && byte == 'u');
+        print_result("GINUX_FIXTURE: hidden-peercred=",
+                     call5(55, server, 1, 17 /* SO_PEERCRED */, (word)peer, (word)&size));
+        print_result("GINUX_FIXTURE: hidden-peercred-pid=", peer[0] == call3(39, 0, 0, 0));
+        call5(54, server, 1, 16 /* SO_PASSCRED */, (word)&on, sizeof on);
+        print_result("GINUX_FIXTURE: hidden-sendmsg=", hidden_message(46, client, 0, 0, 0));
+        print_result("GINUX_FIXTURE: hidden-recvmsg=",
+                     hidden_message(47, server, &control, sizeof control, &received));
+        print_result("GINUX_FIXTURE: hidden-recvmsg-pid=", received != 0 && control.type == 2
+                     && control.pid == call3(39, 0, 0, 0));
+    }
+    /* Ginux does not track the family of a socketpair, so only the content of
+     * the message tells that it passes a descriptor. */
+    pair[0] = pair[1] = -1;
+    call4(53, 1, 1, 0, (word)pair);
+    print_result("GINUX_FIXTURE: hidden-scm-rights=",
+                 hidden_message(46, pair[0], &rights, sizeof rights, 0));
+    print_result("GINUX_FIXTURE: hidden-recvmsg-empty=", hidden_message(47, pair[1], 0, 0, 0));
+}
+
 long native_fixture_main(const word *stack)
 {
     /* A posix-spawn-loop child execs this fixture as /usr/bin/bash with this
@@ -805,6 +1128,18 @@ long native_fixture_main(const word *stack)
         const char *marker = "posix-spawn-true";
         while (*marker && *argument == *marker) ++argument, ++marker;
         if (*marker == 0 && *argument == 0) return 0;
+        /* "robust-exec": take the robust lock in the memory open on
+         * descriptor 200 and end, owning it. */
+        argument = (const char *)stack[2];
+        marker = "robust-exec";
+        while (*marker && *argument == *marker) ++argument, ++marker;
+        if (*marker == 0 && *argument == 0) {
+            struct robust_owner *owner = (void *)call6(9, 0, 4096, 3, 1 /* MAP_SHARED */, 200, 0);
+            if ((word)owner > -4096UL) return 1;
+            robust_take(&owner->list, &owner->lock,
+                        (int)call3(218 /* set_tid_address */, (word)&owner->joined, 0, 0), 0);
+            return 0;
+        }
     }
     char scenario[16] = {0};
     long fd = call3(2, (word)"/scenario", 0, 0);
@@ -1277,6 +1612,135 @@ long native_fixture_main(const word *stack)
                        && parent_tids[1] == child_tids[1]
                    ? 0
                    : 1;
+    }
+    case '&': {
+        /* A robust lock whose owner ends is marked by the kernel, which
+         * compares the owner in the lock word with the host tid; the program
+         * only knows the virtual one. Every way to learn the own tid and
+         * every way to end while owning a lock must leave it takeable. */
+        static char stacks[2][1 << 14] __attribute__((aligned(16)));
+        char *const program[] = {(char *)"/usr/bin/bash", (char *)"robust-exec", 0};
+        char *const nothing[] = {(char *)"/usr/bin/bash", (char *)"posix-spawn-true", 0};
+        char *const environment[] = {0};
+        long memory = call3(319 /* memfd_create */, (word)"robust", 0, 0);
+        if (memory < 0 || call3(77, memory, 4096, 0) != 0 || call3(33, memory, 200, 0) != 200)
+            return 90;
+        struct robust_owner *owners = (void *)call6(9, 0, 4096, 3, 1 /* MAP_SHARED */, 200, 0);
+        if ((word)owners > -4096UL) return 91;
+
+        /* The program after an exec uses the first owner; the kernel gives it
+         * its tid as the result of set_tid_address. */
+        long child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            call3(59, (word)program[0], (word)program, (word)environment);
+            call3(231, 1, 0, 0);
+        }
+        print_result("GINUX_FIXTURE: robust-exec-program=",
+                     reaped_with(child, 0) && robust_freed(&owners[0].lock));
+
+        /* A thread that returns; its tid comes from the clone cell. */
+        struct robust_owner *owner = &owners[1];
+        owner->joined = 1;
+        long thread = native_thread_run(JOINED_THREAD, (word)(stacks[0] + sizeof stacks[0]),
+                                        &owner->tid, &owner->joined, robust_thread, owner);
+        print_result("GINUX_FIXTURE: robust-thread-exit=",
+                     thread > 0 && wait_changed(&owner->joined, 1) && robust_freed(&owner->lock));
+
+        /* A thread that its process's exit kills. */
+        owner = &owners[2];
+        child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            native_thread_run(JOINED_THREAD, (word)(stacks[1] + sizeof stacks[1]), &owner->tid,
+                              &owner->joined, robust_thread_held, owner);
+            call3(231, !wait_changed(&owner->ready, 0), 0, 0);
+        }
+        print_result("GINUX_FIXTURE: robust-thread-killed=",
+                     reaped_with(child, 0) && robust_freed(&owner->lock));
+
+        /* A forked child, which asks gettid, with the lock on its list and
+         * with the lock only named as being taken. */
+        for (int pending = 0; pending < 2; ++pending) {
+            owner = &owners[3 + pending];
+            child = call3(57, 0, 0, 0);
+            if (child == 0) {
+                robust_take(&owner->list, &owner->lock, (int)call3(186, 0, 0, 0), pending);
+                call3(231, 0, 0, 0);
+            }
+            print_result(pending ? "GINUX_FIXTURE: robust-pending="
+                                 : "GINUX_FIXTURE: robust-forked-child=",
+                         reaped_with(child, 0) && robust_freed(&owner->lock));
+        }
+
+        /* A child killed while it sleeps with the lock. */
+        owner = &owners[5];
+        child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            owner->tid = (int)call3(186, 0, 0, 0);
+            robust_thread_held(owner);
+            call3(231, 1, 0, 0);
+        }
+        wait_changed(&owner->ready, 0);
+        if (child > 0) call3(62, child, 9, 0);
+        print_result("GINUX_FIXTURE: robust-killed-child=",
+                     reaped_with(child, 9) && robust_freed(&owner->lock));
+
+        /* An exec with the lock held gives it up, a failed one does not. */
+        owner = &owners[6];
+        child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            int tid = (int)call3(186, 0, 0, 0);
+            robust_take(&owner->list, &owner->lock, tid, 0);
+            long missing = call3(59, (word)"/missing", (word)nothing, (word)environment);
+            owner->ready = missing == -2 && (owner->lock.owner & 0x3fffffff) == tid;
+            call3(59, (word)nothing[0], (word)nothing, (word)environment);
+            call3(231, 1, 0, 0);
+        }
+        print_result("GINUX_FIXTURE: robust-held-at-exec=",
+                     reaped_with(child, 0) && robust_freed(&owner->lock));
+        print_result("GINUX_FIXTURE: robust-failed-exec-keeps-owner=", owner->ready);
+
+        /* A waiter that sleeps on the lock when its owner ends is woken. */
+        owner = &owners[7];
+        child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            const word pause[2] = {0, 200 * PAUSE_MS};
+            static int never;
+            owner->tid = (int)call3(186, 0, 0, 0);
+            robust_thread(owner);
+            call4(202, (word)&never, 0, 0, (word)pause);
+            call3(231, 0, 0, 0);
+        }
+        wait_changed(&owner->ready, 0);
+        int held = __sync_or_and_fetch(&owner->lock.owner, (int)0x80000000);
+        const word limit[2] = {3, 0};
+        long woken = call4(202, (word)&owner->lock.owner, 0, (word)held, (word)limit);
+        print_result("GINUX_FIXTURE: robust-waiter-woken=", woken == 0);
+        print_result("GINUX_FIXTURE: robust-waiter-lock=",
+                     reaped_with(child, 0) && robust_freed(&owner->lock));
+
+        /* Lists no library makes: each owner must still end, and with it
+         * neither the supervisor nor the instance. */
+        long ended = 0;
+        for (int at = 0; at < 6; ++at) {
+            child = call3(57, 0, 0, 0);
+            if (child == 0) {
+                static struct robust_list list;
+                static struct robust_lock first, second;
+                int tid = (int)call3(186, 0, 0, 0);
+                robust_take(&list, &first, tid, 0);
+                second.owner = tid;
+                if (at == 0) first.next = &second, second.next = &first; /* a cycle */
+                if (at == 1) list.first = (void *)16;                    /* unmapped */
+                if (at == 2) list.offset += 1;                           /* misaligned */
+                if (at == 3) list.first = (void *)-8L, list.offset = 24; /* wraps */
+                if (at == 4) list.offset = -(long)&first + 16;
+                if (at == 5) call3(273, 16, sizeof list, 0); /* an unmapped head */
+                call3(231, 0, 0, 0);
+            }
+            ended += reaped_with(child, 0);
+        }
+        print_result("GINUX_FIXTURE: robust-hostile-lists-ended=", ended);
+        return 0;
     }
     case 'v': {
         /* Thread identity: set_tid_address returns the caller's tid, which
@@ -4164,6 +4628,91 @@ long native_fixture_main(const word *stack)
             print_result(descriptors[at].label, as_expected);
         }
         print_result("GINUX_FIXTURE: xattr-buffer-untouched=", xattr_buffer_untouched());
+        return 0;
+    }
+    case '#': {
+        /* Processes that hide their memory from the supervisor. 'd' clears the
+         * dumpable flag, 'r' does so and does not run another program at the
+         * end, 's' does so and sends to the network, 'x' runs a program file of
+         * mode 0111. The process that started them stays ordinary and checks
+         * that it is still treated so. With 't' nothing is hidden: worker
+         * threads send to the network. */
+        if (scenario[1] == 't') {
+            source_socket = call3(41, 2, 2, 0);
+            source_connect = source_address = -1000;
+            hidden_thread_work = source_private_work;
+            print_result("GINUX_FIXTURE: private-thread=", hidden_thread_round(0));
+            print_result("GINUX_FIXTURE: private-thread-connect=", source_connect);
+            print_result("GINUX_FIXTURE: private-thread-address=", source_address);
+            print_result("GINUX_FIXTURE: creator-address=", source_bound_address());
+            hidden_thread_work = source_work;
+            print_result("GINUX_FIXTURE: shared-thread=", hidden_thread_round(0));
+            print_result("GINUX_FIXTURE: shared-thread-connect=", source_connect);
+            print_result("GINUX_FIXTURE: shared-thread-address=", source_address);
+            print_result("GINUX_FIXTURE: creator-address=", source_bound_address());
+            return 0;
+        }
+        if ((long)stack[0] > 1) {
+            const char *role = (const char *)stack[2];
+            if (*role == 'a') {
+                /* After an exec a readable program is dumpable again. */
+                print_result("GINUX_FIXTURE: hidden-exec-dumpable=", call3(157, 3, 0, 0) == 1);
+                call3(157, 4, 0, 0);
+                long tid = call3(218 /* set_tid_address */, (word)&hidden_cells.tid, 0, 0);
+                print_result("GINUX_FIXTURE: hidden-exec-tid=", tid == call3(186, 0, 0, 0)
+                             && tid == call3(39, 0, 0, 0));
+                print_result("GINUX_FIXTURE: hidden-exec-fork=", hidden_fork_round());
+                return 0;
+            }
+            print_result("GINUX_FIXTURE: unreadable-hidden=", call3(157, 3, 0, 0) != 1);
+            hidden_calls("/tmp/unreadable.sock");
+            return 0;
+        }
+        static const char *const again[] = {"/usr/bin/bash", "again", 0};
+        static const char *const unreadable[] = {"/usr/bin/unreadable", "unreadable", 0};
+        int status = -1;
+        /* The supervisor's first copy into a program is an ordinary one here,
+         * and with 'x' one into the hidden program. */
+        if (scenario[1] != 'x')
+            print_result("GINUX_FIXTURE: ordinary-fork=", hidden_fork_round());
+        long child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            if (scenario[1] == 'x') {
+                print_result("GINUX_FIXTURE: unreadable-exec=",
+                             call3(59, (word)unreadable[0], (word)unreadable, 0));
+                return 1;
+            }
+            print_result("GINUX_FIXTURE: hidden-prctl=", call3(157, 4 /* PR_SET_DUMPABLE */, 0, 0));
+            print_result("GINUX_FIXTURE: hidden-dumpable=", call3(157, 3, 0, 0));
+            if (scenario[1] == 's') {
+                /* Its socket cannot be bound to the instance's source address. */
+                struct { unsigned short family, port; unsigned address, zero[2]; } to = {
+                    2, 0xa146 /* 18081 */, 0x0100007f, {0, 0}};
+                long udp = call3(41, 2, 2, 0);
+                print_result("GINUX_FIXTURE: hidden-source-send=",
+                             call6(44, udp, (word)"s", 1, 0, (word)&to, sizeof to));
+                print_result("GINUX_FIXTURE: hidden-source-connect=",
+                             call3(42, udp, (word)&to, sizeof to));
+                return 0;
+            }
+            hidden_calls("/tmp/hidden.sock");
+            print_result("GINUX_FIXTURE: hidden-still-dumpable=", call3(157, 3, 0, 0));
+            if (scenario[1] == 'r') return 0;
+            call3(59, (word)again[0], (word)again, 0);
+            return 1;
+        }
+        long waited = call4(61, child, (word)&status, 0, 0);
+        print_result("GINUX_FIXTURE: hidden-end=", waited == child ? status : waited);
+        /* An ordinary program's read-only cell stays as it was, as the normal
+         * copy leaves it; only a copy through ptrace would change it. */
+        volatile int *cell = (volatile int *)call6(9, 0, 4096, 3, 0x22, (word)-1, 0);
+        *cell = 77777;
+        call3(10, (word)cell, 4096, 1 /* PROT_READ */);
+        child = call5(56, 0x100011 /* CLONE_PARENT_SETTID|SIGCHLD */, 0, (word)cell, 0, 0);
+        if (child == 0) call3(231, 0, 0, 0);
+        call4(61, child, 0, 0, 0);
+        print_result("GINUX_FIXTURE: ordinary-read-only-cell=", *cell);
+        print_result("GINUX_FIXTURE: ordinary-clone3-thread=", hidden_thread_round(1));
         return 0;
     }
     default:

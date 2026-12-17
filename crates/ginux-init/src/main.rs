@@ -41,6 +41,7 @@ mod native_result;
 mod network_hooks;
 mod path_hooks;
 mod process_hooks;
+mod robust_list;
 mod stack_view;
 mod storage_export;
 mod storage_memory;
@@ -78,7 +79,10 @@ use crate::supervisor::{
     SYS_READ_HOST, SYS_RT_SIGPROCMASK, SYS_SETGID, SYS_SETGROUPS, SYS_SETUID, SYS_SIGNALFD4,
     SYS_WAIT4, SYS_WRITE_HOST, VIRTUAL_PID,
 };
-use crate::supervisor::{fault_errno, write_tracee_bytes as write_tracee_bytes_result, EFAULT};
+use crate::supervisor::{
+    fault_errno, tracee_memory_in_reach, write_tracee_bytes as write_tracee_bytes_result, EFAULT,
+    PTRACE_EVENT_EXIT, PTRACE_O_TRACEEXIT,
+};
 use ginux_devices::{
     BlockBackend, DeviceError, DeviceKind, DeviceName, DeviceRegistry, DeviceView, IsolatedNetwork,
     Partition, IOCTL_CONSOLE_GET_SIZE,
@@ -2263,7 +2267,7 @@ fn tracee_killed(host_pid: usize) -> bool {
 }
 
 /// Ends a native supervisor's handling of a stop the host retired instead of
-/// letting the tracee continue ([`tracee_killed`]). A sibling thread's
+/// letting the tracee continue ([`native_left_stop`]). A sibling thread's
 /// `exit_group`, or an exec in another thread of the group, SIGKILLs a task
 /// even while it sits in a reported ptrace stop; the register read that opens
 /// the stop's handling then fails with `ESRCH`. Such a task can no longer run
@@ -2273,7 +2277,7 @@ fn tracee_killed(host_pid: usize) -> bool {
 /// task still in its stop answers the probe, so a genuine request failure
 /// stays fatal.
 fn native_stop_retired(host_pid: usize, virtual_pid: u32) -> bool {
-    if !tracee_killed(host_pid) {
+    if !native_left_stop(host_pid) {
         return false;
     }
     let mut record = [0u8; 96];
@@ -2290,6 +2294,35 @@ fn native_stop_retired(host_pid: usize, virtual_pid: u32) -> bool {
         write_all_to(2, &record[..length]);
     }
     true
+}
+
+/// Whether a task has left the stop the native supervisor holds it in because
+/// it was killed. It is on its way to its exit stop (`ESRCH`) or already in
+/// it. There it answers every request, so only the kind of stop tells, and a
+/// resume request meant for the old stop would let the task die before its
+/// exit stop is handled. That stop is still to be reported by the next wait.
+fn native_left_stop(host_pid: usize) -> bool {
+    const PTRACE_GETSIGINFO: usize = 0x4202;
+    const EXIT_STOP: i32 = 5 | (PTRACE_EVENT_EXIT as i32) << 8;
+    // siginfo_t: 128 bytes, si_code at offset 8.
+    let mut info = [0u64; 16];
+    let read = ptrace(PTRACE_GETSIGINFO, host_pid, 0, info.as_mut_ptr() as usize);
+    read == -ESRCH as isize || (read >= 0 && info[1] as i32 == EXIT_STOP)
+}
+
+/// The calls that can kill other tasks of the instance while they run: those
+/// that end the caller's threads (a permitted reboot runs as exit_group) and
+/// those that send a signal.
+const fn native_call_kills(syscall: u64) -> bool {
+    matches!(
+        syscall,
+        59 | 62
+            | SYS_EXIT_GROUP
+            | ginux_core::SYS_REBOOT
+            | ginux_core::SYS_TKILL
+            | ginux_core::SYS_TGKILL
+            | ginux_core::SYS_PIDFD_SEND_SIGNAL
+    )
 }
 
 /// Record a [`tracee_killed`] task so the loop awaits its death report.
@@ -2704,6 +2737,28 @@ fn store_tracee_tid(host_pid: usize, user_tid: usize, tid: u32) -> Result<bool, 
             Ok(false)
         }
         Err(_) => Err(()),
+    }
+}
+
+/// Publish a virtual tid for the configured lane and record it. A cell that
+/// cannot be written concerns one program only: a refused or unmapped one is a
+/// fault, and a task killed meanwhile reports its own end. Both are audited and
+/// the instance goes on, as the kernel ignores its own failed store.
+fn native_publish_tid(host_pid: usize, user_tid: usize, tid: u32, cell: &[u8]) {
+    match store_tracee_tid(host_pid, user_tid, tid) {
+        Ok(true) => {
+            write_all(b"GINUX_NATIVE: ");
+            write_all(cell);
+            write_all(b"-tid virtual-tid=");
+            write_u64(tid as u64);
+            write_all(b"\n");
+        }
+        Ok(false) => {}
+        Err(()) => {
+            write_all(b"GINUX_NATIVE_PROCESS_AUDIT: tid store failed virtual-tid=");
+            write_u64(tid as u64);
+            write_all(b"\n");
+        }
     }
 }
 
@@ -3537,6 +3592,12 @@ struct NativeSupervisorTask {
     // tid the kernel stored in the child's private copy becomes the virtual
     // tid at the child's initial stop.
     child_tid: usize,
+    // The list of robust locks this task registered, or 0. As in the kernel a
+    // new task has none, and a successful exec drops it.
+    robust_list: u64,
+    // The locks this task holds name its host tid (see robust_list): from the
+    // entry of its exit, or of an execve until that fails.
+    robust_host_tid: bool,
     pending_socket_duplicate: i16,
     pending_socket_cloexec: bool,
     pending_socket_family: u16,
@@ -5659,6 +5720,19 @@ fn native_virtual_kernel_link(
     Some(length)
 }
 
+/// The answer for a virtual path with no link to read: EINVAL, as for any
+/// file that is no link, but EACCES for the caller's own executable when the
+/// kernel hides it (see `read_tracee_memory`).
+fn native_no_link_error(path: &[u8], current: TaskId, host_pid: usize) -> i64 {
+    if native_proc_self_exe_path(path, current)
+        && crate::tracee_io::image_link(host_pid, b"/exe") == Err(-EACCES)
+    {
+        -EACCES
+    } else {
+        -EINVAL
+    }
+}
+
 /// The descriptor number a `/proc` link path names for the calling task:
 /// `/proc/self/fd/N`, `/proc/<own pid>/fd/N`, `/proc/thread-self/fd/N` and
 /// `/proc/{self,<own pid>}/task/<own tid>/fd/N`. Another task's descriptor
@@ -5690,13 +5764,25 @@ fn native_virtual_proc_fd_number(path: &[u8], current: TaskId) -> Option<usize> 
     usize::try_from(native_parse_u64(digits)?).ok()
 }
 
+/// The answer for a descriptor of the tracee whose `/proc/HOST/fd` entry the
+/// supervisor could not look up: EACCES when the kernel hides the whole
+/// directory (see `read_tracee_memory`), since the descriptor may well be open,
+/// and otherwise ENOENT for a closed one.
+fn native_tracee_fd_error(error: isize) -> i64 {
+    if error as i64 == -EACCES {
+        -EACCES
+    } else {
+        -2
+    }
+}
+
 /// What readlink of `/proc/self/fd/N` answers for the caller's descriptor N
 /// when it is no virtual kernel descriptor: its instance path; /dev/console
 /// for a console descriptor (`console`); the kernel's own name for a pipe, a
 /// socket or an anonymous inode (`pipe:[ino]`, `socket:[ino]`,
 /// `anon_inode:[eventfd]`); `/memfd:ginux-instance` for any other file,
 /// which lies outside the root and whose host name is not shown; ENOENT for
-/// a descriptor that is not open.
+/// a descriptor that is not open, EACCES when the program hides them all.
 #[inline(never)]
 fn native_fd_link_answer(
     host_pid: usize,
@@ -5723,7 +5809,7 @@ fn native_fd_link_answer(
             )
         };
         if count < 0 {
-            return Err(-2);
+            return Err(native_tracee_fd_error(count));
         }
         let name = &host[..count as usize];
         if (name.starts_with(b"pipe:[")
@@ -6340,6 +6426,7 @@ fn supervise_native(
         | PTRACE_O_TRACEVFORK
         | PTRACE_O_TRACECLONE
         | PTRACE_O_TRACEEXEC
+        | PTRACE_O_TRACEEXIT
         | PTRACE_O_TRACESECCOMP
         | PTRACE_O_EXITKILL;
     if ptrace(PTRACE_SETOPTIONS, pid, 0, options) < 0 {
@@ -6444,6 +6531,20 @@ fn supervise_native(
     // an exec per child would collide with the previous child's mapping.
     let mut abandoned_path_slots = 0u128;
     let mut deferred_stops = [0i32; 128];
+    // Task slots whose running call or delivered signal can kill other tasks,
+    // until their next stop. Such a task may be killed out of the stop that is
+    // being handled; resuming it then would skip its exit stop, which is left
+    // to the next wait instead (see native_left_stop).
+    let killers = Cell::new(0u128);
+    let ptrace = |request: usize, target: usize, address: usize, data: usize| {
+        if matches!(request, PTRACE_CONT | PTRACE_SYSCALL)
+            && killers.get() != 0
+            && native_left_stop(target)
+        {
+            return 0;
+        }
+        ptrace(request, target, address, data)
+    };
     let mut filesystem_barrier = ginux_fs_policy::namespace_commit::Barrier::new();
     tasks[0] = Some(NativeSupervisorTask {
         host_pid: pid,
@@ -6473,6 +6574,8 @@ fn supervise_native(
         descriptor_barrier: usize::MAX,
         pipefd_address: 0,
         child_tid: 0,
+        robust_list: 0,
+        robust_host_tid: false,
         pending_socket_duplicate: 0,
         pending_socket_cloexec: false,
         pending_socket_family: 0,
@@ -6528,7 +6631,11 @@ fn supervise_native(
         let waited = if let Some(slot) = ready_deferred {
             status = deferred_stops[slot];
             deferred_stops[slot] = 0;
-            tasks[slot].map_or(0, |candidate| candidate.host_pid as isize)
+            let host_pid = tasks[slot].map_or(0, |candidate| candidate.host_pid);
+            if native_left_stop(host_pid) {
+                continue;
+            }
+            host_pid as isize
         } else {
             status = 0;
             unsafe {
@@ -6563,7 +6670,14 @@ fn supervise_native(
         let task_index = tasks
             .iter()
             .position(|task| task.is_some_and(|task| task.host_pid == host_pid));
+        let exiting = stopped(status) && (status as usize) >> 16 == PTRACE_EVENT_EXIT;
         let Some(task_index) = task_index else {
+            if exiting {
+                // Killed before its creator's event named it. It holds no
+                // lock yet.
+                let _ = ptrace(PTRACE_CONT, host_pid, 0, 0);
+                continue;
+            }
             let initial_child_stop = stopped(status) && ((status >> 8) & 0xff) as u8 == 19;
             let Some(pending_slot) = pending_child_stops.iter_mut().find(|child| **child == 0)
             else {
@@ -6576,6 +6690,38 @@ fn supervise_native(
             native_fail(instance, pid, b"unknown native tracee");
         };
         let mut task = tasks[task_index].unwrap();
+        killers.set(killers.get() & !(1u128 << task_index));
+        if exiting {
+            // The task can run no more workload code, its memory is still
+            // there, and the kernel has not looked at its robust locks yet.
+            // This stop is never deferred: an execve that owns the descriptor
+            // barrier waits for its sibling threads to get past it. A stop
+            // deferred earlier ended with the kill.
+            deferred_stops[task_index] = 0;
+            if !task.robust_host_tid {
+                robust_list::replace_owner(
+                    host_pid,
+                    task.robust_list,
+                    task.virtual_id.pid,
+                    host_pid as u32,
+                );
+            }
+            // Its end can kill children that asked for it (PR_SET_PDEATHSIG).
+            killers.set(killers.get() | 1u128 << task_index);
+            let _ = crate::supervisor::ptrace(PTRACE_CONT, host_pid, 0, 0);
+            continue;
+        }
+        if task.robust_host_tid && stopped(status) && (status as usize) >> 16 != PTRACE_EVENT_EXEC {
+            // The execve failed, and the task still holds its locks.
+            robust_list::replace_owner(
+                host_pid,
+                task.robust_list,
+                host_pid as u32,
+                task.virtual_id.pid,
+            );
+            task.robust_host_tid = false;
+            tasks[task_index] = Some(task);
+        }
         if stopped(status) {
             let owner = descriptor_tables[task.descriptor_table].mutation_owner;
             if owner != 0 && owner != task.host_pid {
@@ -6729,13 +6875,19 @@ fn supervise_native(
             PTRACE_EVENT_FORK | PTRACE_EVENT_VFORK | PTRACE_EVENT_CLONE
         ) {
             let mut child_host_pid = 0usize;
-            if ptrace(
-                PTRACE_GETEVENTMSG,
-                host_pid,
-                0,
-                &mut child_host_pid as *mut _ as usize,
-            ) < 0
+            let event_message = |message: &mut usize| {
+                ptrace(PTRACE_GETEVENTMSG, host_pid, 0, message as *mut _ as usize) >= 0
+            };
+            // If the creator was killed and is in its exit stop by now, the
+            // message may be its exit code. It no longer changes there, so a
+            // second read tells.
+            let exit_code = |message: usize| {
+                let mut again = 0usize;
+                native_left_stop(host_pid) && event_message(&mut again) && again == message
+            };
+            if !event_message(&mut child_host_pid)
                 || child_host_pid == 0
+                || exit_code(child_host_pid)
             {
                 native_fail(instance, pid, b"native child event read failed");
             }
@@ -6811,26 +6963,10 @@ fn supervise_native(
             // reads the parent's cell; a forked child's private copy is
             // rewritten at its initial stop.
             if parent_tid != 0 {
-                match store_tracee_tid(host_pid, parent_tid, child_virtual.pid) {
-                    Err(()) => native_fail(instance, pid, b"native parent tid store failed"),
-                    Ok(true) => {
-                        write_all(b"GINUX_NATIVE: parent-tid virtual-tid=");
-                        write_u64(child_virtual.pid as u64);
-                        write_all(b"\n");
-                    }
-                    Ok(false) => {}
-                }
+                native_publish_tid(host_pid, parent_tid, child_virtual.pid, b"parent");
             }
             if child_tid != 0 && clone_flags & crate::process_hooks::CLONE_VM != 0 {
-                match store_tracee_tid(host_pid, child_tid, child_virtual.pid) {
-                    Err(()) => native_fail(instance, pid, b"native child tid store failed"),
-                    Ok(true) => {
-                        write_all(b"GINUX_NATIVE: child-tid virtual-tid=");
-                        write_u64(child_virtual.pid as u64);
-                        write_all(b"\n");
-                    }
-                    Ok(false) => {}
-                }
+                native_publish_tid(host_pid, child_tid, child_virtual.pid, b"child");
             }
             let child_view = processes.view(child_virtual).unwrap_or_else(|_| {
                 native_fail(instance, pid, b"native virtual child view failed")
@@ -6924,6 +7060,8 @@ fn supervise_native(
                 } else {
                     0
                 },
+                robust_list: 0,
+                robust_host_tid: false,
                 pending_socket_duplicate: 0,
                 pending_socket_cloexec: false,
                 pending_socket_family: 0,
@@ -6966,23 +7104,20 @@ fn supervise_native(
                         native_fail(instance, pid, b"native child clone cleanup failed")
                     });
                     if child.child_tid != 0 {
-                        match store_tracee_tid(
+                        native_publish_tid(
                             child_host_pid,
                             child.child_tid,
                             child.virtual_id.pid,
-                        ) {
-                            Err(()) => native_fail(instance, pid, b"native child tid store failed"),
-                            Ok(true) => {
-                                write_all(b"GINUX_NATIVE: child-tid virtual-tid=");
-                                write_u64(child.virtual_id.pid as u64);
-                                write_all(b"\n");
-                            }
-                            Ok(false) => {}
-                        }
+                            b"child",
+                        );
                         child.child_tid = 0;
                     }
                 }
-                if ptrace(PTRACE_CONT, child_host_pid, 0, 0) < 0 {
+                // Its first stop was held back until now; it may have been
+                // killed in the meantime.
+                if !native_left_stop(child_host_pid)
+                    && ptrace(PTRACE_CONT, child_host_pid, 0, 0) < 0
+                {
                     native_fail(instance, pid, b"pending native child resume failed");
                 }
             }
@@ -7036,6 +7171,8 @@ fn supervise_native(
             task.awaiting_exit = false;
             task.override_exit = false;
             task.shared_vm = false;
+            task.robust_list = 0;
+            task.robust_host_tid = false;
             let _ = processes.exec(task.virtual_id);
             if mode == 3 {
                 native_virtual_kernel_exec(&mut virtual_kernel_fds, host_pid);
@@ -7111,15 +7248,7 @@ fn supervise_native(
                 native_fail(instance, pid, b"native child clone cleanup failed")
             });
             if task.child_tid != 0 {
-                match store_tracee_tid(host_pid, task.child_tid, task.virtual_id.pid) {
-                    Err(()) => native_fail(instance, pid, b"native child tid store failed"),
-                    Ok(true) => {
-                        write_all(b"GINUX_NATIVE: child-tid virtual-tid=");
-                        write_u64(task.virtual_id.pid as u64);
-                        write_all(b"\n");
-                    }
-                    Ok(false) => {}
-                }
+                native_publish_tid(host_pid, task.child_tid, task.virtual_id.pid, b"child");
                 task.child_tid = 0;
             }
             tasks[task_index] = Some(task);
@@ -7212,6 +7341,7 @@ fn supervise_native(
             write_u64(task.virtual_id.pid as u64);
             write_all(b"\n");
             tasks[task_index] = Some(task);
+            killers.set(killers.get() | 1u128 << task_index);
             if ptrace(PTRACE_CONT, host_pid, 0, signal as usize) < 0 {
                 native_fail(instance, pid, b"native signal delivery failed");
             }
@@ -7219,12 +7349,18 @@ fn supervise_native(
         }
         let mut entry_registers = None;
         let entry_syscall = if seccomp_entry {
-            let mut number = 0usize;
+            // struct ptrace_syscall_info: op in byte 0, the filter's data at
+            // byte 80. Unlike the event message it also tells when the task
+            // was killed and is in its exit stop by now, where a new private
+            // call must not be started for it.
+            const PTRACE_GET_SYSCALL_INFO: usize = 0x420e;
+            const SYSCALL_INFO_SECCOMP: u8 = 3;
+            let mut info = [0u64; 11];
             let message = ptrace(
-                PTRACE_GETEVENTMSG,
+                PTRACE_GET_SYSCALL_INFO,
                 host_pid,
-                0,
-                &mut number as *mut _ as usize,
+                core::mem::size_of_val(&info),
+                info.as_mut_ptr() as usize,
             );
             if message < 0 {
                 if native_stop_retired(host_pid, task.virtual_id.pid) {
@@ -7232,7 +7368,10 @@ fn supervise_native(
                 }
                 native_fail(instance, pid, b"native seccomp event read failed");
             }
-            if number == 0xffff {
+            if info[0] as u8 != SYSCALL_INFO_SECCOMP {
+                continue;
+            }
+            if info[10] as u32 == 0xffff {
                 native_fail(instance, pid, b"native requires the x86-64 syscall ABI");
             }
             let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
@@ -7244,6 +7383,9 @@ fn supervise_native(
             }
             let registers = unsafe { registers.assume_init() };
             let syscall = registers.orig_rax;
+            if native_call_kills(syscall) {
+                killers.set(killers.get() | 1u128 << task_index);
+            }
             entry_registers = Some(registers);
             Some(syscall)
         } else {
@@ -8013,6 +8155,12 @@ fn supervise_native(
                     task.override_result = registers.rax as i64;
                 }
             }
+            if task.syscall == SYS_SET_ROBUST_LIST
+                && registers.orig_rax == SYS_SET_ROBUST_LIST
+                && registers.rax == 0
+            {
+                task.robust_list = registers.rdi;
+            }
             if mode == 3 && task.syscall == SYS_SET_TID_ADDRESS && registers.rax as i64 > 0 {
                 // The host must retain the clear-on-exit registration, but
                 // its return value is the caller's host TID. Publish the
@@ -8704,6 +8852,33 @@ fn supervise_native(
         if syscall == 247 {
             task.waitid_selector = registers.rsi;
         }
+        // The results of these calls are read or translated in the program's
+        // memory after they ran, and a message is judged by what it carries.
+        // A program that hides its memory is out of reach altogether when the
+        // trace was set up without CAP_SYS_PTRACE (see read_tracee_memory).
+        // Its call fails here, before it has an effect nobody could follow.
+        // The call's own instruction is mapped, so only a refusal fails.
+        if matches!(
+            syscall,
+            5 | SYS_PIPE | SYS_PIPE2 | 46 | 47 | 51 | 55 | 61 | 247 | 299 | 307
+        ) && !(syscall == 61 && registers.rsi == 0)
+            && !tracee_memory_in_reach(host_pid, registers.rip as usize - 2)
+        {
+            write_all(b"emulate surface=hidden-tracee-memory result=-");
+            write_u64(EFAULT as u64);
+            write_all(b"\n");
+            registers.orig_rax = u64::MAX;
+            task.awaiting_exit = true;
+            task.override_exit = true;
+            task.override_result = -EFAULT;
+            tasks[task_index] = Some(task);
+            if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+            {
+                native_fail(instance, pid, b"native hidden-memory refusal failed");
+            }
+            continue;
+        }
         let shared_network =
             mode == 3 && instance.config().network_backend == NetworkBackend::Shared;
         let socket_alias_available = descriptor_tables[task.descriptor_table]
@@ -8908,14 +9083,20 @@ fn supervise_native(
                             .and_then(|index| socket_objects.get(index))
                             .is_some_and(|object| object.source_bound);
                         if !source_bound {
-                            if !native_bind_socket_source(host_pid, registers.rdi as i64, source) {
-                                native_fail(instance, pid, b"native source-address bind failed");
+                            let bound =
+                                native_bind_socket_source(host_pid, registers.rdi as i64, source);
+                            if !bound {
+                                error = Some(-EPERM);
                             }
                             if let Some(index) = socket_index {
-                                socket_objects[index].source_bound = true;
+                                socket_objects[index].source_bound = bound;
                             }
                             write_all(b"GINUX_NETWORK_AUDIT: action=source-bind address=");
                             write_all(instance.config().network_source.as_bytes());
+                            if !bound {
+                                write_all(b" result=-");
+                                write_u64(EPERM as u64);
+                            }
                             write_all(b"\n");
                         }
                     }
@@ -9197,14 +9378,20 @@ fn supervise_native(
                         .and_then(|index| socket_objects.get(index))
                         .is_some_and(|object| object.source_bound);
                     if !source_bound {
-                        if !native_bind_socket_source(host_pid, registers.rdi as i64, source) {
-                            native_fail(instance, pid, b"native source-address bind failed");
+                        let bound =
+                            native_bind_socket_source(host_pid, registers.rdi as i64, source);
+                        if !bound {
+                            error = Some(-EPERM);
                         }
                         if let Some(index) = socket_index {
-                            socket_objects[index].source_bound = true;
+                            socket_objects[index].source_bound = bound;
                         }
                         write_all(b"GINUX_NETWORK_AUDIT: action=source-bind address=");
                         write_all(instance.config().network_source.as_bytes());
+                        if !bound {
+                            write_all(b" result=-");
+                            write_u64(EPERM as u64);
+                        }
                         write_all(b"\n");
                     }
                 }
@@ -10085,6 +10272,31 @@ fn supervise_native(
         } else {
             false
         };
+        // The kernel also looks at the robust locks when a task execs; it
+        // makes no stop in between, so the owner is renamed at the entry, and
+        // back if the call fails. A thread that is not the leader takes the
+        // leader's tid first, and Linux leaves its locks locked. At the exit
+        // of a single thread this comes before its exit stop, which a kill of
+        // the whole process at that moment would cut short.
+        let robust_owner_leaves = match syscall {
+            SYS_EXIT => true,
+            59 => {
+                matches!(decision.action, Action::Mediate)
+                    && processes
+                        .view(task.virtual_id)
+                        .is_ok_and(|view| view.tgid == view.id.pid)
+            }
+            _ => false,
+        };
+        if robust_owner_leaves && task.robust_list != 0 {
+            robust_list::replace_owner(
+                host_pid,
+                task.robust_list,
+                task.virtual_id.pid,
+                host_pid as u32,
+            );
+            task.robust_host_tid = true;
+        }
         let xattr = ginux_core::xattr_call(syscall);
         write_all(b" action=");
         match decision.action {
@@ -10857,7 +11069,7 @@ fn supervise_native(
                         Err(-2)
                     } else {
                         native_virtual_kernel_link(path, task.virtual_id, host_pid, &mut target)
-                            .ok_or(-22)
+                            .ok_or_else(|| native_no_link_error(path, task.virtual_id, host_pid))
                     };
                 let (address, capacity) = if syscall == 89 {
                     (registers.rsi as usize, registers.rdx as usize)
@@ -13816,19 +14028,17 @@ fn native_scm_rights_cleanup_replay(cleanup: &NativeScmRightsCleanup, regs: &mut
     regs.rip = cleanup.rip - 2;
 }
 
+/// Bind the tracee's Internet socket to the instance's source address through
+/// a duplicate of it, so that the kernel judges the bind of that very socket.
+/// False when the socket cannot be reached (the kernel refuses a duplicate from
+/// a program that hides itself, see `read_tracee_memory`) or cannot be bound.
+/// The caller then refuses the call, since it must not leave with another
+/// address.
 fn native_bind_socket_source(pid: usize, fd: i64, source: [u8; 4]) -> bool {
-    const SYS_PIDFD_OPEN: usize = 434;
-    const SYS_PIDFD_GETFD: usize = 438;
     const SYS_BIND: usize = 49;
-    let pidfd = unsafe { syscall2(SYS_PIDFD_OPEN, pid, 0) };
-    if pidfd < 0 {
+    let Ok(duplicate) = native_descriptor_pin(pid, fd as usize) else {
         return false;
-    }
-    let duplicate = unsafe { syscall3(SYS_PIDFD_GETFD, pidfd as usize, fd as usize, 0) };
-    if duplicate < 0 {
-        let _ = unsafe { syscall1(SYS_CLOSE_HOST, pidfd as usize) };
-        return false;
-    }
+    };
     let mut address = [0u8; 16];
     address[0] = 2;
     address[4..8].copy_from_slice(&source);
@@ -13841,7 +14051,6 @@ fn native_bind_socket_source(pid: usize, fd: i64, source: [u8; 4]) -> bool {
         )
     };
     let _ = unsafe { syscall1(SYS_CLOSE_HOST, duplicate as usize) };
-    let _ = unsafe { syscall1(SYS_CLOSE_HOST, pidfd as usize) };
     result == 0
 }
 
@@ -13914,6 +14123,17 @@ fn kill_tracee(pid: usize) {
     if reaped < 0 || (reaped as usize == pid && !stopped(status)) {
         return;
     }
+    // The native supervisor traces exits. A killed task stays in its exit stop
+    // until it is resumed, whatever is sent to it, and the leader waits for
+    // its threads.
+    let resume_exit_stop = |waited: isize, status: i32| {
+        let exiting = waited > 0 && stopped(status) && (status as usize) >> 16 == PTRACE_EVENT_EXIT;
+        if exiting {
+            let _ = ptrace(PTRACE_CONT, waited as usize, 0, 0);
+        }
+        exiting
+    };
+    resume_exit_stop(reaped, status);
     if unsafe { syscall2(SYS_KILL, pid, SIGKILL) } < 0 {
         let _ = ptrace(PTRACE_KILL, pid, 0, 0);
     }
@@ -13929,6 +14149,9 @@ fn kill_tracee(pid: usize) {
         };
         if waited < 0 || (waited as usize == pid && !stopped(status)) {
             return;
+        }
+        if resume_exit_stop(waited, status) {
+            continue;
         }
         // Before Linux 5.19, PTRACE_KILL only resumes a stopped tracee: after
         // the fallback, the leader can stop again instead of exiting.
@@ -16383,7 +16606,7 @@ fn native_reopen_request(
 /// ignored for a file outside it (one the instance inherited, such as a host
 /// log on a standard stream). The truncation never goes through a name or
 /// the supervisor's credentials: the supervisor takes its own duplicate of
-/// N's open file now (native_reopen_pin), checks that exact open file (a
+/// N's open file now (native_descriptor_pin), checks that exact open file (a
 /// writable, non-O_PATH regular file whose name is inside the root), and
 /// returns it; ftruncate on it once the copy exists (native_reopen_truncate)
 /// is allowed by that open file's write mode alone. Returns that duplicate,
@@ -16407,7 +16630,7 @@ fn native_reopen_copy(host_pid: usize, reopen: &NativeReopen, console: bool) -> 
     let mut path = [0u8; 64];
     native_task_fd_path(&mut path, host_pid, b"/fd/", fd).ok_or(-2)?;
     let mut stat = [0u64; 18];
-    if unsafe {
+    let found = unsafe {
         syscall4(
             SYS_NEWFSTATAT_HOST,
             AT_FDCWD,
@@ -16415,9 +16638,9 @@ fn native_reopen_copy(host_pid: usize, reopen: &NativeReopen, console: bool) -> 
             stat.as_mut_ptr() as usize,
             0,
         )
-    } < 0
-    {
-        return Err(-2);
+    };
+    if found < 0 {
+        return Err(native_tracee_fd_error(found));
     }
     let status = native_task_fd_flags(host_pid, fd).ok_or(-2)?;
     let kind = stat[3] as u32 & S_IFMT;
@@ -16462,7 +16685,7 @@ fn native_reopen_copy(host_pid: usize, reopen: &NativeReopen, console: bool) -> 
     if !truncate {
         return Ok(-1);
     }
-    let pinned = native_reopen_pin(host_pid, fd)?;
+    let pinned = native_descriptor_pin(host_pid, fd)?;
     // The checks that allow the truncation are made on the pinned open file
     // itself, not on the tracee's table, which a sibling may change.
     let mut pinned_stat = [0u64; 18];
@@ -16499,10 +16722,11 @@ fn native_reopen_copy(host_pid: usize, reopen: &NativeReopen, console: bool) -> 
 
 /// The supervisor's own duplicate of the tracee's descriptor `fd`: pidfd_getfd
 /// through a pidfd of that exact task (PIDFD_THREAD, Linux 6.9), or of the
-/// task when it leads its thread group on an older kernel. A non-leader
-/// thread on a kernel without PIDFD_THREAD cannot be pinned, and its O_TRUNC
-/// reopen is EINVAL.
-fn native_reopen_pin(host_pid: usize, fd: usize) -> Result<isize, i64> {
+/// task when it leads its thread group on an older kernel. It is the task's
+/// own table that is read, also for a thread that does not share its leader's.
+/// A non-leader thread on a kernel without PIDFD_THREAD cannot be pinned: its
+/// O_TRUNC reopen is EINVAL, and its unbound socket sends nothing.
+fn native_descriptor_pin(host_pid: usize, fd: usize) -> Result<isize, i64> {
     const PIDFD_THREAD: usize = 0o200;
     let mut pidfd = unsafe { syscall2(SYS_PIDFD_OPEN, host_pid, PIDFD_THREAD) };
     if pidfd < 0 {

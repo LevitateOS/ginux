@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod robust_list;
+
 pub const MAX_GROUPS: usize = 64;
 pub const MAX_SIGNAL: u8 = 64;
 pub const CAP_SYS_ADMIN: u64 = 1 << 21;

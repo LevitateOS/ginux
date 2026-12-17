@@ -1,6 +1,6 @@
 //! Native clone3 argument ownership. The host reads only a private read-only
 //! anonymous snapshot, never a validated-then-reused caller structure.
-use crate::supervisor::{poke_tracee_bytes, syscall6, UserRegs, EFAULT, EINVAL};
+use crate::supervisor::{poke_tracee_bytes, read_tracee_memory, UserRegs, EFAULT, EINVAL};
 
 const BASE: u64 = 0x6000_0000_0000;
 const PAGE: u64 = 4096;
@@ -60,21 +60,9 @@ impl Pending {
             return Err(-EINVAL);
         }
         let mut bytes = [0u8; PAGE as usize];
-        let local = [bytes.as_mut_ptr() as usize, size];
-        let remote = [regs.rdi as usize, size];
-        let read = unsafe {
-            syscall6(
-                310,
-                pid,
-                local.as_ptr() as usize,
-                1,
-                remote.as_ptr() as usize,
-                1,
-                0,
-            )
-        };
+        let read = read_tracee_memory(pid, regs.rdi as usize, &mut bytes[..size]);
         if read < 0 {
-            return Err(read as i64);
+            return Err(read);
         }
         if read as usize != size {
             return Err(-EFAULT);

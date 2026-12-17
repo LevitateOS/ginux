@@ -6,7 +6,7 @@
 //! bounded sendmsg calls because Linux writes `msg_len` into the caller's
 //! array.
 
-use crate::supervisor::{poke_tracee_bytes, syscall6, UserRegs, EFAULT, EINVAL, EPERM};
+use crate::supervisor::{poke_tracee_bytes, read_tracee_memory, UserRegs, EFAULT, EINVAL, EPERM};
 
 const BASE: u64 = 0x6100_0000_0000;
 const SNAPSHOT_SIZE: usize = 16 * 1024;
@@ -131,21 +131,13 @@ impl Buffer {
             return Err(-EFAULT);
         }
         let offset = self.reserve(size, alignment)?;
-        let local = [self.bytes[offset..].as_mut_ptr() as usize, size];
-        let remote = [address as usize, size];
-        let read = unsafe {
-            syscall6(
-                310,
-                pid,
-                local.as_ptr() as usize,
-                1,
-                remote.as_ptr() as usize,
-                1,
-                0,
-            )
-        };
+        let read = read_tracee_memory(
+            pid,
+            address as usize,
+            &mut self.bytes[offset..offset + size],
+        );
         if read < 0 {
-            return Err(read as i64);
+            return Err(read);
         }
         if read as usize != size {
             return Err(-EFAULT);
