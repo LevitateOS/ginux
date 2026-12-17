@@ -9292,14 +9292,20 @@ fn supervise_native(
                             .and_then(|index| socket_objects.get(index))
                             .is_some_and(|object| object.source_bound);
                         if !source_bound {
-                            if !native_bind_socket_source(host_pid, registers.rdi as i64, source) {
-                                native_fail(instance, pid, b"native source-address bind failed");
+                            let bound =
+                                native_bind_socket_source(host_pid, registers.rdi as i64, source);
+                            if !bound {
+                                error = Some(-EPERM);
                             }
                             if let Some(index) = socket_index {
-                                socket_objects[index].source_bound = true;
+                                socket_objects[index].source_bound = bound;
                             }
                             write_all(b"GINUX_NETWORK_AUDIT: action=source-bind address=");
                             write_all(instance.config().network_source.as_bytes());
+                            if !bound {
+                                write_all(b" result=-");
+                                write_u64(EPERM as u64);
+                            }
                             write_all(b"\n");
                         }
                     }
@@ -9581,14 +9587,20 @@ fn supervise_native(
                         .and_then(|index| socket_objects.get(index))
                         .is_some_and(|object| object.source_bound);
                     if !source_bound {
-                        if !native_bind_socket_source(host_pid, registers.rdi as i64, source) {
-                            native_fail(instance, pid, b"native source-address bind failed");
+                        let bound =
+                            native_bind_socket_source(host_pid, registers.rdi as i64, source);
+                        if !bound {
+                            error = Some(-EPERM);
                         }
                         if let Some(index) = socket_index {
-                            socket_objects[index].source_bound = true;
+                            socket_objects[index].source_bound = bound;
                         }
                         write_all(b"GINUX_NETWORK_AUDIT: action=source-bind address=");
                         write_all(instance.config().network_source.as_bytes());
+                        if !bound {
+                            write_all(b" result=-");
+                            write_u64(EPERM as u64);
+                        }
                         write_all(b"\n");
                     }
                 }
@@ -14377,19 +14389,17 @@ fn native_scm_rights_cleanup_replay(cleanup: &NativeScmRightsCleanup, regs: &mut
     regs.rip = cleanup.rip - 2;
 }
 
+/// Bind the tracee's Internet socket to the instance's source address through
+/// a duplicate of it, so that the kernel judges the bind of that very socket.
+/// False when the socket cannot be reached (the kernel refuses a duplicate from
+/// a program that hides itself, see `read_tracee_memory`) or cannot be bound.
+/// The caller then refuses the call, since it must not leave with another
+/// address.
 fn native_bind_socket_source(pid: usize, fd: i64, source: [u8; 4]) -> bool {
-    const SYS_PIDFD_OPEN: usize = 434;
-    const SYS_PIDFD_GETFD: usize = 438;
     const SYS_BIND: usize = 49;
-    let pidfd = unsafe { syscall2(SYS_PIDFD_OPEN, pid, 0) };
-    if pidfd < 0 {
+    let Ok(duplicate) = native_descriptor_pin(pid, fd as usize) else {
         return false;
-    }
-    let duplicate = unsafe { syscall3(SYS_PIDFD_GETFD, pidfd as usize, fd as usize, 0) };
-    if duplicate < 0 {
-        let _ = unsafe { syscall1(SYS_CLOSE_HOST, pidfd as usize) };
-        return false;
-    }
+    };
     let mut address = [0u8; 16];
     address[0] = 2;
     address[4..8].copy_from_slice(&source);
@@ -14402,7 +14412,6 @@ fn native_bind_socket_source(pid: usize, fd: i64, source: [u8; 4]) -> bool {
         )
     };
     let _ = unsafe { syscall1(SYS_CLOSE_HOST, duplicate as usize) };
-    let _ = unsafe { syscall1(SYS_CLOSE_HOST, pidfd as usize) };
     result == 0
 }
 
@@ -17006,7 +17015,7 @@ fn native_reopen_request(
 /// ignored for a file outside it (one the instance inherited, such as a host
 /// log on a standard stream). The truncation never goes through a name or
 /// the supervisor's credentials: the supervisor takes its own duplicate of
-/// N's open file now (native_reopen_pin), checks that exact open file (a
+/// N's open file now (native_descriptor_pin), checks that exact open file (a
 /// writable, non-O_PATH regular file whose name is inside the root), and
 /// returns it; ftruncate on it once the copy exists (native_reopen_truncate)
 /// is allowed by that open file's write mode alone. Returns that duplicate,
@@ -17085,7 +17094,7 @@ fn native_reopen_copy(host_pid: usize, reopen: &NativeReopen, console: bool) -> 
     if !truncate {
         return Ok(-1);
     }
-    let pinned = native_reopen_pin(host_pid, fd)?;
+    let pinned = native_descriptor_pin(host_pid, fd)?;
     // The checks that allow the truncation are made on the pinned open file
     // itself, not on the tracee's table, which a sibling may change.
     let mut pinned_stat = [0u64; 18];
@@ -17122,10 +17131,11 @@ fn native_reopen_copy(host_pid: usize, reopen: &NativeReopen, console: bool) -> 
 
 /// The supervisor's own duplicate of the tracee's descriptor `fd`: pidfd_getfd
 /// through a pidfd of that exact task (PIDFD_THREAD, Linux 6.9), or of the
-/// task when it leads its thread group on an older kernel. A non-leader
-/// thread on a kernel without PIDFD_THREAD cannot be pinned, and its O_TRUNC
-/// reopen is EINVAL.
-fn native_reopen_pin(host_pid: usize, fd: usize) -> Result<isize, i64> {
+/// task when it leads its thread group on an older kernel. It is the task's
+/// own table that is read, also for a thread that does not share its leader's.
+/// A non-leader thread on a kernel without PIDFD_THREAD cannot be pinned: its
+/// O_TRUNC reopen is EINVAL, and its unbound socket sends nothing.
+fn native_descriptor_pin(host_pid: usize, fd: usize) -> Result<isize, i64> {
     const PIDFD_THREAD: usize = 0o200;
     let mut pidfd = unsafe { syscall2(SYS_PIDFD_OPEN, host_pid, PIDFD_THREAD) };
     if pidfd < 0 {

@@ -1183,9 +1183,11 @@ static long thread_exec_wait(long pid)
 
 static struct { volatile int before, tid, after; } hidden_cells;
 static volatile long hidden_thread_tid;
+static void (*volatile hidden_thread_work)(void);
 
 __attribute__((used)) static void hidden_thread(void)
 {
+    if (hidden_thread_work) hidden_thread_work();
     hidden_thread_tid = call3(186 /* gettid */, 0, 0, 0);
 }
 
@@ -1210,6 +1212,36 @@ __asm__(".global native_hidden_clone\n"
         "ud2\n"
         "1: ret\n");
 
+/* A worker thread's first use of an unbound UDP socket, which Ginux binds to
+ * the instance's source address through the thread's own descriptor table. */
+static long source_socket;
+static volatile long source_connect, source_address;
+static const struct { unsigned short family, port; unsigned address, zero[2]; } source_peer = {
+    2, 0xa146 /* 18081 */, 0x0100007f, {0, 0}};
+
+/* The IPv4 address a socket is bound to, 0 when it is unbound. */
+static long source_bound_address(void)
+{
+    unsigned name[4] = {0, 0, 0, 0}, size = sizeof name;
+    long result = call3(51 /* getsockname */, source_socket, (word)name, (word)&size);
+    return result < 0 ? result : (long)name[1];
+}
+
+static void source_work(void)
+{
+    source_connect = call3(42, source_socket, (word)&source_peer, sizeof source_peer);
+    source_address = source_bound_address();
+}
+
+/* The same in a thread with a table of its own, where the number names another
+ * socket than in the creator's table. */
+static void source_private_work(void)
+{
+    call3(3, source_socket, 0, 0);
+    if (call3(41, 2, 2, 0) != source_socket) return;
+    source_work();
+}
+
 /* Create a thread as a thread library does, with its tid published in a cell
  * that its exit clears, and join it: bit 0, the thread ran and knows itself by
  * the tid its creator got; bit 1, the cell held that tid or was cleared; bit 2,
@@ -1217,7 +1249,9 @@ __asm__(".global native_hidden_clone\n"
 static long hidden_thread_round(int clone3)
 {
     static char stack[8192] __attribute__((aligned(16)));
-    const word flags = 0x350f00; /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|PARENT_SETTID|CHILD_CLEARTID */
+    /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|PARENT_SETTID|CHILD_CLEARTID, without
+     * FILES for source_private_work. */
+    const word flags = hidden_thread_work == source_private_work ? 0x350b00 : 0x350f00;
     const word cell = (word)&hidden_cells.tid;
     hidden_cells.before = 0x5a5a;
     hidden_cells.after = 0x6b6b;
@@ -5176,8 +5210,25 @@ long native_fixture_main(const word *stack)
     case '#': {
         /* Processes that hide their memory from the supervisor. 'd' clears the
          * dumpable flag, 'r' does so and does not run another program at the
-         * end, 'x' runs a program file of mode 0111. The process that started
-         * them stays ordinary and checks that it is still treated so. */
+         * end, 's' does so and sends to the network, 'x' runs a program file of
+         * mode 0111. The process that started them stays ordinary and checks
+         * that it is still treated so. With 't' nothing is hidden: worker
+         * threads send to the network. */
+        if (scenario[1] == 't') {
+            source_socket = call3(41, 2, 2, 0);
+            source_connect = source_address = -1000;
+            hidden_thread_work = source_private_work;
+            print_result("GINUX_FIXTURE: private-thread=", hidden_thread_round(0));
+            print_result("GINUX_FIXTURE: private-thread-connect=", source_connect);
+            print_result("GINUX_FIXTURE: private-thread-address=", source_address);
+            print_result("GINUX_FIXTURE: creator-address=", source_bound_address());
+            hidden_thread_work = source_work;
+            print_result("GINUX_FIXTURE: shared-thread=", hidden_thread_round(0));
+            print_result("GINUX_FIXTURE: shared-thread-connect=", source_connect);
+            print_result("GINUX_FIXTURE: shared-thread-address=", source_address);
+            print_result("GINUX_FIXTURE: creator-address=", source_bound_address());
+            return 0;
+        }
         if ((long)stack[0] > 1) {
             const char *role = (const char *)stack[2];
             if (*role == 'a') {
@@ -5210,6 +5261,17 @@ long native_fixture_main(const word *stack)
             }
             print_result("GINUX_FIXTURE: hidden-prctl=", call3(157, 4 /* PR_SET_DUMPABLE */, 0, 0));
             print_result("GINUX_FIXTURE: hidden-dumpable=", call3(157, 3, 0, 0));
+            if (scenario[1] == 's') {
+                /* Its socket cannot be bound to the instance's source address. */
+                struct { unsigned short family, port; unsigned address, zero[2]; } to = {
+                    2, 0xa146 /* 18081 */, 0x0100007f, {0, 0}};
+                long udp = call3(41, 2, 2, 0);
+                print_result("GINUX_FIXTURE: hidden-source-send=",
+                             call6(44, udp, (word)"s", 1, 0, (word)&to, sizeof to));
+                print_result("GINUX_FIXTURE: hidden-source-connect=",
+                             call3(42, udp, (word)&to, sizeof to));
+                return 0;
+            }
             hidden_calls("/tmp/hidden.sock");
             print_result("GINUX_FIXTURE: hidden-still-dumpable=", call3(157, 3, 0, 0));
             if (scenario[1] == 'r') return 0;

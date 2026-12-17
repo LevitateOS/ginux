@@ -1812,6 +1812,36 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                   == (scenario == "#x")
                   and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
 
+        # The source address of an instance is set through a duplicate of the
+        # program's socket, which the kernel refuses as well: the send fails
+        # and nothing leaves without the address.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 18081))
+            receiver.settimeout(0.1)
+            code, out = run("#s", alias_config, configured_launch=True)
+            try:
+                packet = receiver.recv(1)
+            except TimeoutError:
+                packet = b""
+        fixture_lines = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("a hidden program's socket sends nothing without the source address", code == 0
+              and packet == b"" and fixture_lines == first + hidden_lines(
+                  ("prctl", 0), ("dumpable", 0), ("source-send", -1), ("source-connect", -1),
+                  ("end", 0)) + ordinary
+              and "action=source-bind address=127.0.0.1 result=-1\n" in out, code, out)
+
+        # A worker thread's socket gets the source address too, in the thread's
+        # own descriptor table: with a table of its own, the creator's socket of
+        # the same number stays unbound. 16777343 is 127.0.0.1.
+        code, out = run("#t", alias_config, configured_launch=True)
+        fixture_lines = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("a worker thread's own socket gets the source address", code == 0
+              and fixture_lines == [f"GINUX_FIXTURE: {line}" for line in (
+                  "private-thread=15", "private-thread-connect=0",
+                  "private-thread-address=16777343", "creator-address=0", "shared-thread=15",
+                  "shared-thread-connect=0", "shared-thread-address=16777343",
+                  "creator-address=16777343")], code, out)
+
         # Started without CAP_SYS_PTRACE, the supervisor cannot reach a hidden
         # program's memory at all. Each call that needs it fails for that
         # program, a tid store is audited, no address and no descriptor passes
