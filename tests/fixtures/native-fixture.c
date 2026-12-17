@@ -337,6 +337,174 @@ static void sender_handler(int signal, void *info, void *context)
     __sync_fetch_and_add(&sender_hits[at], 1);
 }
 
+/* A CLONE_THREAD child that calls function(argument) on its own stack and
+ * exits. */
+long robust_thread_run(word flags, word stack, volatile int *parent_tid,
+                       volatile int *child_tid, void (*function)(void *), void *argument);
+__asm__(".global robust_thread_run\n"
+        "robust_thread_run:\n"
+        "push %r12\n"
+        "push %r13\n"
+        "mov %r8, %r12\n"
+        "mov %r9, %r13\n"
+        "mov %rcx, %r10\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "mov %r13, %rdi\n"
+        "call *%r12\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "1: pop %r13\n"
+        "pop %r12\n"
+        "ret\n");
+
+/* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|PARENT_SETTID|CHILD_CLEARTID */
+#define JOINED_THREAD 0x350f00
+#define PAUSE_MS 1000000
+
+/* Wait at most 3 seconds for *CELL to stop being VALUE. */
+static int wait_changed(volatile int *cell, int value)
+{
+    const word pause[2] = {0, 50 * PAUSE_MS};
+    for (int at = 0; at < 60 && *cell == value; ++at)
+        call4(202, (word)cell, 0 /* FUTEX_WAIT */, (word)value, (word)pause);
+    return *cell != value;
+}
+
+/* struct robust_list_head of linux/futex.h, and a lock whose word is its
+ * owner's tid with bit 31 for waiters. */
+struct robust_list { void *first; long offset; void *pending; };
+struct robust_lock { void *next; volatile int owner; int unused; };
+
+/* What the owner of a robust lock needs, in memory that outlives it. */
+struct robust_owner {
+    struct robust_lock lock;
+    struct robust_list list;
+    volatile int tid, joined, ready;
+};
+
+/* Lock LOCK as TID and put it on LIST, or only name it there as the lock
+ * being taken. */
+static void robust_take(struct robust_list *list, struct robust_lock *lock, int tid, int pending)
+{
+    list->offset = (long)((char *)&lock->owner - (char *)lock);
+    list->pending = pending ? lock : 0;
+    list->first = pending ? (void *)list : lock;
+    lock->next = list;
+    call3(273, (word)list, sizeof *list, 0);
+    lock->owner = tid;
+}
+
+/* Whether the kernel took the lock from a dead owner: FUTEX_OWNER_DIED is set
+ * and no tid is left. */
+static int robust_freed(const struct robust_lock *lock)
+{
+    return (lock->owner & 0x7fffffff) == 0x40000000;
+}
+
+/* The owner's part of a thread that returns, or is held until it is killed. */
+static void robust_thread(void *argument)
+{
+    struct robust_owner *owner = argument;
+    robust_take(&owner->list, &owner->lock, owner->tid, 0);
+    owner->ready = 1;
+}
+
+static void robust_thread_held(void *argument)
+{
+    static volatile int never;
+    robust_thread(argument);
+    wait_changed(&never, 0);
+}
+
+/* A thread that ends with a list of locks, and says so just before. */
+static struct robust_list robust_long_list;
+static volatile int robust_ending;
+
+static void robust_end_with_list(void *argument)
+{
+    (void)argument;
+    call3(273, (word)&robust_long_list, sizeof robust_long_list, 0);
+    __sync_fetch_and_add(&robust_ending, 1);
+    call3(202, (word)&robust_ending, 1 /* FUTEX_WAKE */, 1);
+}
+
+/* Start COUNT such threads, each when the one before it is ending, so that few
+ * are alive at any time. The list has LENGTH locks of somebody else. */
+static long robust_fill(int length, int count)
+{
+    static struct robust_lock locks[2048];
+    static char stacks[8][4096] __attribute__((aligned(16)));
+    int unused, at;
+    for (at = 0; at < length; ++at) locks[at].next = &locks[at + 1], locks[at].owner = 0x7777;
+    locks[length - 1].next = &robust_long_list;
+    robust_long_list.first = locks;
+    robust_long_list.offset = (long)((char *)&locks->owner - (char *)locks);
+    for (at = 0; at < count; ++at) {
+        if (robust_thread_run(0x10f00 /* VM|FS|FILES|SIGHAND|THREAD */,
+                              (word)(stacks[at % 8] + sizeof stacks[0]), &unused, &unused,
+                              robust_end_with_list, 0) <= 0)
+            break;
+        while (robust_ending <= at) wait_changed(&robust_ending, at);
+    }
+    return at;
+}
+
+/* Threads that own eight locks each and end together; how many are freed. */
+enum { TOGETHER = 100, EACH = 8 };
+static struct robust_lock together_locks[TOGETHER][EACH];
+static volatile int together_ready, together_go;
+
+static void robust_end_together(void *argument)
+{
+    struct robust_lock *locks = argument;
+    struct robust_list list;
+    int tid = (int)call3(186, 0, 0, 0);
+    robust_take(&list, &locks[EACH - 1], tid, 0);
+    for (int at = EACH - 1; at-- > 0; locks[at].owner = tid) locks[at].next = &locks[at + 1];
+    list.first = locks;
+    __sync_fetch_and_add(&together_ready, 1);
+    call3(202, (word)&together_ready, 1 /* FUTEX_WAKE */, 1);
+    wait_changed(&together_go, 0);
+}
+
+static long robust_together(void)
+{
+    static char stacks[TOGETHER][4096] __attribute__((aligned(16)));
+    static volatile int joined[TOGETHER];
+    int tid, seen;
+    long freed = 0;
+    for (int at = 0; at < TOGETHER; ++at) {
+        joined[at] = 1;
+        if (robust_thread_run(JOINED_THREAD, (word)(stacks[at] + sizeof stacks[0]), &tid,
+                              &joined[at], robust_end_together, together_locks[at]) <= 0)
+            return -1;
+    }
+    while ((seen = together_ready) < TOGETHER) wait_changed(&together_ready, seen);
+    together_go = 1;
+    call3(202, (word)&together_go, 1 /* FUTEX_WAKE */, TOGETHER);
+    for (int at = 0; at < TOGETHER; ++at) {
+        wait_changed(&joined[at], 1);
+        for (int lock = 0; lock < EACH; ++lock) freed += robust_freed(&together_locks[at][lock]);
+    }
+    return freed;
+}
+
+/* Reap PID and report whether its wait status is EXPECTED. */
+static int reaped_with(long pid, int expected)
+{
+    int status = -1;
+    long waited = -1;
+    for (int at = 0; pid > 0 && at < 100 && waited != pid; ++at)
+        waited = call4(61, pid, (word)&status, 0, 0);
+    return waited == pid && status == expected;
+}
+
 /* The list or value buffer of the xattr calls below, which none may write. */
 static unsigned char xattr_buffer[64];
 
@@ -1019,6 +1187,18 @@ long native_fixture_main(const word *stack)
         const char *marker = "posix-spawn-true";
         while (*marker && *argument == *marker) ++argument, ++marker;
         if (*marker == 0 && *argument == 0) return 0;
+        /* "robust-exec": take the robust lock in the memory open on
+         * descriptor 200 and end, owning it. */
+        argument = (const char *)stack[2];
+        marker = "robust-exec";
+        while (*marker && *argument == *marker) ++argument, ++marker;
+        if (*marker == 0 && *argument == 0) {
+            struct robust_owner *owner = (void *)call6(9, 0, 4096, 3, 1 /* MAP_SHARED */, 200, 0);
+            if ((word)owner > -4096UL) return 1;
+            robust_take(&owner->list, &owner->lock,
+                        (int)call3(218 /* set_tid_address */, (word)&owner->joined, 0, 0), 0);
+            return 0;
+        }
     }
     char scenario[16] = {0};
     long fd = call3(2, (word)"/scenario", 0, 0);
@@ -1554,6 +1734,171 @@ long native_fixture_main(const word *stack)
                                                      && sender_uid[1] == sender_uid[0]);
         print_result("GINUX_FIXTURE: sender-reaped=", reaped == child && status == 7 << 8
                                                         && sender_child == 0);
+        return 0;
+    }
+    case '*': {
+        /* A robust lock whose owner ends is marked by the kernel, which
+         * compares the owner in the lock word with the host tid; the program
+         * only knows the virtual one. Every way to learn the own tid and
+         * every way to end while owning a lock must leave it takeable. */
+        if (scenario[1] == 'f') {
+            /* Tasks that end with long lists, one after another. */
+            long filled = 0;
+            int status;
+            for (int at = 0; at < 6; ++at)
+                if (call3(57, 0, 0, 0) == 0) call3(231, robust_fill(20, 100) != 100, 0, 0);
+            print_result("GINUX_FIXTURE: robust-fill-100=", robust_fill(100, 400));
+            robust_ending = 0;
+            print_result("GINUX_FIXTURE: robust-fill-2048=", robust_fill(2048, 400));
+            for (int at = 0; at < 6; ++at)
+                filled += call4(61, (word)-1, (word)&status, 0, 0) > 0 && status == 0;
+            print_result("GINUX_FIXTURE: robust-fill-processes=", filled);
+            print_result("GINUX_FIXTURE: robust-together-freed=", robust_together());
+            return 0;
+        }
+        static char stacks[2][1 << 14] __attribute__((aligned(16)));
+        char *const program[] = {(char *)"/usr/bin/bash", (char *)"robust-exec", 0};
+        char *const nothing[] = {(char *)"/usr/bin/bash", (char *)"posix-spawn-true", 0};
+        char *const environment[] = {0};
+        long memory = call3(319 /* memfd_create */, (word)"robust", 0, 0);
+        if (memory < 0 || call3(77, memory, 4096, 0) != 0 || call3(33, memory, 200, 0) != 200)
+            return 90;
+        struct robust_owner *owners = (void *)call6(9, 0, 4096, 3, 1 /* MAP_SHARED */, 200, 0);
+        if ((word)owners > -4096UL) return 91;
+
+        /* The program after an exec uses the first owner; the kernel gives it
+         * its tid as the result of set_tid_address. */
+        long child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            call3(59, (word)program[0], (word)program, (word)environment);
+            call3(231, 1, 0, 0);
+        }
+        print_result("GINUX_FIXTURE: robust-exec-program=",
+                     reaped_with(child, 0) && robust_freed(&owners[0].lock));
+
+        /* A thread that returns; its tid comes from the clone cell. */
+        struct robust_owner *owner = &owners[1];
+        owner->joined = 1;
+        long thread = robust_thread_run(JOINED_THREAD, (word)(stacks[0] + sizeof stacks[0]),
+                                        &owner->tid, &owner->joined, robust_thread, owner);
+        print_result("GINUX_FIXTURE: robust-thread-exit=",
+                     thread > 0 && wait_changed(&owner->joined, 1) && robust_freed(&owner->lock));
+
+        /* A thread that its process's exit kills. */
+        owner = &owners[2];
+        child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            robust_thread_run(JOINED_THREAD, (word)(stacks[1] + sizeof stacks[1]), &owner->tid,
+                              &owner->joined, robust_thread_held, owner);
+            call3(231, !wait_changed(&owner->ready, 0), 0, 0);
+        }
+        print_result("GINUX_FIXTURE: robust-thread-killed=",
+                     reaped_with(child, 0) && robust_freed(&owner->lock));
+
+        /* A forked child, which asks gettid, with the lock on its list and
+         * with the lock only named as being taken. */
+        for (int pending = 0; pending < 2; ++pending) {
+            owner = &owners[3 + pending];
+            child = call3(57, 0, 0, 0);
+            if (child == 0) {
+                robust_take(&owner->list, &owner->lock, (int)call3(186, 0, 0, 0), pending);
+                call3(231, 0, 0, 0);
+            }
+            print_result(pending ? "GINUX_FIXTURE: robust-pending="
+                                 : "GINUX_FIXTURE: robust-forked-child=",
+                         reaped_with(child, 0) && robust_freed(&owner->lock));
+        }
+
+        /* A child killed while it sleeps with the lock. */
+        owner = &owners[5];
+        child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            owner->tid = (int)call3(186, 0, 0, 0);
+            robust_thread_held(owner);
+            call3(231, 1, 0, 0);
+        }
+        wait_changed(&owner->ready, 0);
+        if (child > 0) call3(62, child, 9, 0);
+        print_result("GINUX_FIXTURE: robust-killed-child=",
+                     reaped_with(child, 9) && robust_freed(&owner->lock));
+
+        /* An exec with the lock held gives it up, a failed one does not. */
+        owner = &owners[6];
+        child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            int tid = (int)call3(186, 0, 0, 0);
+            robust_take(&owner->list, &owner->lock, tid, 0);
+            long missing = call3(59, (word)"/missing", (word)nothing, (word)environment);
+            owner->ready = missing == -2 && (owner->lock.owner & 0x3fffffff) == tid;
+            call3(59, (word)nothing[0], (word)nothing, (word)environment);
+            call3(231, 1, 0, 0);
+        }
+        print_result("GINUX_FIXTURE: robust-held-at-exec=",
+                     reaped_with(child, 0) && robust_freed(&owner->lock));
+        print_result("GINUX_FIXTURE: robust-failed-exec-keeps-owner=", owner->ready);
+
+        /* More locks than the supervisor handles at once: all are given up at
+         * the end, and a failed exec changes none. */
+        enum { MANY = 300 };
+        struct robust_lock *many = (void *)call6(9, 0, MANY * sizeof *many, 3, 0x21, -1, 0);
+        long kept = 0, freed = 0;
+        owner = &owners[6];
+        child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            int tid = (int)call3(186, 0, 0, 0);
+            robust_take(&owner->list, &many[MANY - 1], tid, 0);
+            for (int at = MANY - 1; at-- > 0; many[at].owner = tid) many[at].next = &many[at + 1];
+            owner->list.first = many;
+            call3(59, (word)"/missing", (word)nothing, (word)environment);
+            for (int at = 0; at < MANY; ++at) kept += (many[at].owner & 0x3fffffff) == tid;
+            call3(231, kept != MANY, 0, 0);
+        }
+        kept = reaped_with(child, 0);
+        for (int at = 0; at < MANY; ++at) freed += robust_freed(&many[at]);
+        print_result("GINUX_FIXTURE: robust-many-kept=", kept);
+        print_result("GINUX_FIXTURE: robust-many-freed=", freed);
+
+        /* A waiter that sleeps on the lock when its owner ends is woken. */
+        owner = &owners[7];
+        child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            const word pause[2] = {0, 200 * PAUSE_MS};
+            static int never;
+            owner->tid = (int)call3(186, 0, 0, 0);
+            robust_thread(owner);
+            call4(202, (word)&never, 0, 0, (word)pause);
+            call3(231, 0, 0, 0);
+        }
+        wait_changed(&owner->ready, 0);
+        int held = __sync_or_and_fetch(&owner->lock.owner, (int)0x80000000);
+        const word limit[2] = {3, 0};
+        long woken = call4(202, (word)&owner->lock.owner, 0, (word)held, (word)limit);
+        print_result("GINUX_FIXTURE: robust-waiter-woken=", woken == 0);
+        print_result("GINUX_FIXTURE: robust-waiter-lock=",
+                     reaped_with(child, 0) && robust_freed(&owner->lock));
+
+        /* Lists no library makes: each owner must still end, and with it
+         * neither the supervisor nor the instance. */
+        long ended = 0;
+        for (int at = 0; at < 6; ++at) {
+            child = call3(57, 0, 0, 0);
+            if (child == 0) {
+                static struct robust_list list;
+                static struct robust_lock first, second;
+                int tid = (int)call3(186, 0, 0, 0);
+                robust_take(&list, &first, tid, 0);
+                second.owner = tid;
+                if (at == 0) first.next = &second, second.next = &first; /* a cycle */
+                if (at == 1) list.first = (void *)16;                    /* unmapped */
+                if (at == 2) list.offset += 1;                           /* misaligned */
+                if (at == 3) list.first = (void *)-8L, list.offset = 24; /* wraps */
+                if (at == 4) list.offset = -(long)&first + 16;
+                if (at == 5) call3(273, 16, sizeof list, 0); /* an unmapped head */
+                call3(231, 0, 0, 0);
+            }
+            ended += reaped_with(child, 0);
+        }
+        print_result("GINUX_FIXTURE: robust-hostile-lists-ended=", ended);
         return 0;
     }
     case 'v': {

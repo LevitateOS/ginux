@@ -768,6 +768,38 @@ sys_read = ["/"]
             "GINUX_FIXTURE: sender-sigchld=1",
             "GINUX_FIXTURE: sender-uid=1",
             "GINUX_FIXTURE: sender-reaped=1"], code, out)
+        # The kernel frees a dead owner's robust lock when the lock word holds
+        # the host tid, and the workload writes its virtual one. Without the
+        # exit stop, where the supervisor puts the host tid into the word,
+        # every such lock stays taken for ever and its waiters sleep on.
+        code, out = run("*robust-owner", catalog, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("robust locks of dead owners can be taken", code == 0 and fixture == [
+            "GINUX_FIXTURE: robust-exec-program=1",
+            "GINUX_FIXTURE: robust-thread-exit=1",
+            "GINUX_FIXTURE: robust-thread-killed=1",
+            "GINUX_FIXTURE: robust-forked-child=1",
+            "GINUX_FIXTURE: robust-pending=1",
+            "GINUX_FIXTURE: robust-killed-child=1",
+            "GINUX_FIXTURE: robust-held-at-exec=1",
+            "GINUX_FIXTURE: robust-failed-exec-keeps-owner=1",
+            "GINUX_FIXTURE: robust-many-kept=1",
+            "GINUX_FIXTURE: robust-many-freed=300",
+            "GINUX_FIXTURE: robust-waiter-woken=1",
+            "GINUX_FIXTURE: robust-waiter-lock=1",
+            "GINUX_FIXTURE: robust-hostile-lists-ended=6"], code, out)
+        # A task that ends with a long list keeps its place in the task table
+        # while the list is followed. However fast such tasks end, they must
+        # not fill the table, and each gets at least its first eight locks
+        # followed, also when a hundred end at once.
+        code, out = run("*fill", catalog, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("tasks that end with long lists do not fill the task table",
+              code == 0 and fixture == [
+                  "GINUX_FIXTURE: robust-fill-100=400",
+                  "GINUX_FIXTURE: robust-fill-2048=400",
+                  "GINUX_FIXTURE: robust-fill-processes=6",
+                  "GINUX_FIXTURE: robust-together-freed=800"], code, out)
         # posix_spawn, as Rust's Command uses, creates its child with
         # clone(CLONE_VM|CLONE_VFORK|SIGCHLD), no CLONE_THREAD, then execs.
         # Those children are processes, not threads: each must be waitable

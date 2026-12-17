@@ -76,6 +76,18 @@ the mapping goes with it. The detailed
 support, denial, resource, liveness, and issue #290
 traceability record is [filesystem-mediation.md](filesystem-mediation.md).
 
+A task's list of robust locks is workload data that can name 2048 locks. The
+supervisor follows it at the task's exit stop, so that the kernel frees the
+locks, in parts of four locks with the stops of other tasks in between. The
+first four are freed whenever there is an exit stop; the kernel can skip it when
+SIGKILL arrives during a core dump or almost together with another fatal signal.
+The rest of a longer list stays locked if the process is killed or ends while it
+is followed. It also stays locked after eight locks if more than 16 tasks wait
+with such lists, the oldest first, or if three quarters of the task table are in
+use, because a waiting task keeps its place there. For an execve only the first
+four locks of the list are handled; a program that holds more than that when it
+execs leaves the others locked.
+
 ## Trusted and excluded components
 
 The Host kernel and ptrace implementation, CPU and hardware, boot chain,
