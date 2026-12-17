@@ -725,6 +725,17 @@ sys_read = ["/"]
             "GINUX_FIXTURE: clone3-cleartid-marker-kept=1",
             "GINUX_FIXTURE: clone3-cleartid-parent-tid=1",
             "GINUX_FIXTURE: clone3-cleartid-cleared=1"], code, out)
+        # The sender fields of a signal name virtual ids: glibc ignores its
+        # setuid and cancellation signals when si_pid is not its own getpid().
+        code, out = run("^sender", catalog, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("signal sender fields carry virtual pids", code == 0 and fixture == [
+            "GINUX_FIXTURE: sender-tgkill=1",
+            "GINUX_FIXTURE: sender-kill-self=1",
+            "GINUX_FIXTURE: sender-kill-child=1",
+            "GINUX_FIXTURE: sender-sigchld=1",
+            "GINUX_FIXTURE: sender-uid=1",
+            "GINUX_FIXTURE: sender-reaped=1"], code, out)
         # posix_spawn, as Rust's Command uses, creates its child with
         # clone(CLONE_VM|CLONE_VFORK|SIGCHLD), no CLONE_THREAD, then execs.
         # Those children are processes, not threads: each must be waitable

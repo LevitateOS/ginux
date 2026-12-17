@@ -320,6 +320,23 @@ static void thread_signal_handler(int signal)
     __sync_fetch_and_add(&thread_signals, 1);
 }
 
+/* The sender fields of the last SA_SIGINFO signal seen: index 0 is the
+ * signal sent by kill and tgkill, index 1 is SIGCHLD. */
+static volatile long sender_hits[2], sender_pid[2], sender_uid[2], sender_code[2],
+    sender_status[2];
+
+static void sender_handler(int signal, void *info, void *context)
+{
+    unsigned char *record = info;
+    int at = signal == 17;
+    (void)context;
+    sender_code[at] = *(int *)(record + 8);
+    sender_pid[at] = *(int *)(record + 16);
+    sender_uid[at] = *(unsigned *)(record + 20);
+    sender_status[at] = *(int *)(record + 24);
+    __sync_fetch_and_add(&sender_hits[at], 1);
+}
+
 /* The list or value buffer of the xattr calls below, which none may write. */
 static unsigned char xattr_buffer[64];
 
@@ -1382,6 +1399,70 @@ long native_fixture_main(const word *stack)
                        && parent_tids[1] == child_tids[1]
                    ? 0
                    : 1;
+    }
+    case '^': {
+        /* si_pid names the sender as the program knows it: glibc ignores its
+         * setuid and cancellation signals unless si_pid equals getpid(). The
+         * kernel records the host id, so the supervisor must rewrite it for
+         * tgkill to a sibling, kill to itself, kill from a child that exits
+         * at once, and the SIGCHLD of that exit. */
+        struct { word handler, flags, restorer, mask; } action = {
+            (word)sender_handler, 0x04000000 | 0x10000000 | 4 /* SA_SIGINFO */,
+            (word)sigchld_restorer, 0};
+        static char sender_stack[1 << 16] __attribute__((aligned(16)));
+        static volatile long sender_parent, sender_child, sender_go, sender_alive;
+        struct {
+            word flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls;
+        } sender_args = {
+            0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x100000 | 0x200000,
+            0, (word)&sender_child, (word)&sender_parent, 0, (word)sender_stack,
+            sizeof sender_stack, 0};
+        if (call4(13, 34, (word)&action, 0, 8) != 0) return 84;
+        if (call4(13, 17, (word)&action, 0, 8) != 0) return 84;
+        sender_child = 0x5a5a5a5a;
+        if (native_clone3_thread_hold(&sender_args, sizeof sender_args, &sender_go, 0,
+                                      &sender_alive) <= 0)
+            return 85;
+        for (volatile long spin = 0; !sender_alive && spin < 20000000; ++spin)
+            __asm__ volatile("pause");
+        long me = call3(39, 0, 0, 0);
+        long tgkill_sent = call5(234, me, (word)sender_parent, 34, 0, 0);
+        for (volatile long spin = 0; sender_hits[0] < 1 && spin < 20000000; ++spin)
+            __asm__ volatile("pause");
+        long tgkill_pid = sender_pid[0], tgkill_code = sender_code[0];
+        long kill_sent = call3(62, me, 34, 0);
+        for (volatile long spin = 0; sender_hits[0] < 2 && spin < 20000000; ++spin)
+            __asm__ volatile("pause");
+        long kill_pid = sender_pid[0], kill_code = sender_code[0];
+        long child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            call3(62, me, 34, 0);
+            call3(231, 7, 0, 0);
+        }
+        for (volatile long spin = 0;
+             (sender_hits[0] < 3 || sender_hits[1] < 1) && spin < 40000000; ++spin)
+            __asm__ volatile("pause");
+        int status = 0;
+        long reaped = call4(61, child, (word)&status, 0, 0);
+        sender_go = 1;
+        for (volatile long spin = 0; sender_child != 0 && spin < 400000000L; ++spin)
+            __asm__ volatile("pause");
+        print_result("GINUX_FIXTURE: sender-tgkill=", tgkill_sent == 0 && tgkill_pid == me
+                                                        && tgkill_code == -6);
+        print_result("GINUX_FIXTURE: sender-kill-self=", kill_sent == 0 && kill_pid == me
+                                                           && kill_code == 0);
+        print_result("GINUX_FIXTURE: sender-kill-child=", child > 0 && sender_hits[0] == 3
+                                                            && sender_pid[0] == child
+                                                            && sender_code[0] == 0);
+        print_result("GINUX_FIXTURE: sender-sigchld=", sender_hits[1] >= 1
+                                                         && sender_pid[1] == child
+                                                         && sender_code[1] == 1
+                                                         && sender_status[1] == 7);
+        print_result("GINUX_FIXTURE: sender-uid=", sender_uid[0] == (long)call3(102, 0, 0, 0)
+                                                     && sender_uid[1] == sender_uid[0]);
+        print_result("GINUX_FIXTURE: sender-reaped=", reaped == child && status == 7 << 8
+                                                        && sender_child == 0);
+        return 0;
     }
     case 'v': {
         /* Thread identity: set_tid_address returns the caller's tid, which
