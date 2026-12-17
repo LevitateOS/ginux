@@ -1981,6 +1981,20 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                   == (scenario == "#x")
                   and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
 
+        # A program that ends while one of its tasks is inside a call the
+        # supervisor runs in several steps does not end the instance, and
+        # what it leaves in a shared address space disturbs nobody.
+        for case, call in (("o", "open"), ("m", "sendmsg")):
+            code, out = run(f",{case}", hidden_config, configured_launch=True)
+            fixture_lines = [line for line in out.splitlines()
+                             if line.startswith("GINUX_FIXTURE: ")]
+            check(f"a program killed during {call} ends alone", code == 0
+                  and fixture_lines == [
+                      *(f"GINUX_FIXTURE: {what}-{call}=40"
+                        for what in ("killed-in", "killed-in-shared", "right-after")),
+                      "GINUX_FIXTURE: fork-after=1"]
+                  and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
+
         # The source address of an instance is set through a duplicate of the
         # program's socket, which the kernel refuses as well: the send fails
         # and nothing leaves without the address.

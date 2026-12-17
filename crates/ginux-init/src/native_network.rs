@@ -478,6 +478,17 @@ impl Pending {
         );
     }
 
+    /// Map over the snapshot that a killed task left in this slot. Only a
+    /// program file that loads into the reserved range could have anything else
+    /// there.
+    pub fn map_replace(&self, regs: &mut UserRegs) {
+        self.replay(
+            regs,
+            9,
+            [self.address, SNAPSHOT_SIZE as u64, 1, 0x32, u64::MAX, 0],
+        );
+    }
+
     pub fn mapped(&mut self, pid: usize, buffer: &Buffer, regs: &mut UserRegs) -> Result<(), i64> {
         if regs.rax != self.address {
             return Err(regs.rax as i64);
@@ -544,7 +555,8 @@ impl Pending {
                         && regs.rdi == self.address
                         && regs.rsi == SNAPSHOT_SIZE as u64
                 }
-                _ => false,
+                Phase::Map => regs.orig_rax == 9 && regs.rdi == self.address,
+                Phase::Idle => false,
             }
     }
 

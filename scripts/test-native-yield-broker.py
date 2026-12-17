@@ -5,7 +5,7 @@ Seize only the broker, never Ginux or the workload: Ginux remains the
 workload's ptracer. Interrupt the broker's own receive, then hold it at its
 real receive and reply ioctls while a signal takes the workload out of its
 pending sched_yield. Both ioctls must report the race with ENOENT and the
-broker must keep serving. No test hook, timing-based race, or replacement runtime is used.
+broker must keep serving, also when the caller was killed in between. No test hook, timing-based race, or replacement runtime is used.
 """
 import ctypes
 import os
@@ -57,8 +57,10 @@ def main():
         (root / "usr/bin/bash").chmod(0o755)
         (root / "scenario").write_text("Yield-broker")
         config = work / "instance.toml"
-        config.write_text(template.replace('init = "/bin/bash"', 'init = "/usr/bin/bash"'))
-        ginux = subprocess.Popen([str(work / "ginux"), "native", str(config), str(root)],
+        # The configured contract lets the workload fork.
+        config.write_text(template.replace('init = "/bin/bash"', 'init = "/usr/bin/bash"')
+                          + '\n[contract.filesystem]\nread = ["/"]\n')
+        ginux = subprocess.Popen([str(work / "ginux"), "native", str(config), str(root), "configured"],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT)
         os.set_blocking(ginux.stdout.fileno(), False)
@@ -189,6 +191,15 @@ def main():
             until(lambda: b"GINUX_FIXTURE: yield-before-reply=" in output, "the second result")
             if (result := step_to("exit", SEND)) != -ENOENT:
                 raise RuntimeError(f"late reply returned {result}, not -ENOENT")
+            # A caller killed after the receive: Ginux has reaped it and
+            # forgotten its pid when the broker looks it up.
+            step_to("entry", RECV)
+            release_yield()
+            if (result := step_to("exit", RECV)) != 0:
+                raise RuntimeError(f"receive of the child's yield returned {result}")
+            child = next(pid for pid in descendants(ginux.pid) if blocked_in(pid, 24))
+            os.kill(child, signal.SIGKILL)
+            until(lambda: b"GINUX_FIXTURE: yield-killed=" in output, "the child's end")
             ptrace(17, broker)
             broker = None
             release_yield()
@@ -211,12 +222,14 @@ def main():
         if (ginux.returncode != 0
                 or "GINUX_FIXTURE: yield-before-receive=-4\n" not in text
                 or "GINUX_FIXTURE: yield-before-reply=-4\n" not in text
+                or "GINUX_FIXTURE: yield-killed=1\n" not in text
                 or "GINUX_FIXTURE: yield-after=0\n" not in text
                 or "GINUX_FIXTURE: yield-signals=2\n" not in text
                 or len(records) != 2
                 or not all(record.endswith(" result=0") for record in records)):
             raise RuntimeError(f"yield broker did not survive the races: exit={ginux.returncode}\n{text}")
         print("PASS native yield broker: interrupted receive retried")
+        print("PASS native yield broker: caller killed after the receive")
         print("PASS native yield broker: yield interrupted before receive or reply; broker keeps serving")
 
 

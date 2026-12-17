@@ -153,6 +153,7 @@ const EAGAIN: i64 = 11;
 const PR_SET_PDEATHSIG: usize = 1;
 const SECCOMP_IOCTL_NOTIF_RECV: usize = 0xc050_2100;
 const SECCOMP_IOCTL_NOTIF_SEND: usize = 0xc018_2101;
+const SECCOMP_IOCTL_NOTIF_ID_VALID: usize = 0x4008_2102;
 const PROT_READ_WRITE: usize = 1 | 2;
 const MAP_SHARED_ANONYMOUS: usize = 1 | 0x20;
 const INSTANCE_NULL_FD: usize = 240;
@@ -6378,6 +6379,19 @@ fn native_yield_broker(
             exit_process(130);
         }
         let Some(virtual_pid) = pid_map.virtual_pid(notification.pid) else {
+            // Killed after the receive and removed from the map by now: its
+            // yield is over, so there is nobody to answer.
+            let valid = unsafe {
+                syscall3(
+                    SYS_IOCTL_HOST,
+                    listener,
+                    SECCOMP_IOCTL_NOTIF_ID_VALID,
+                    &notification.id as *const _ as usize,
+                )
+            };
+            if valid == -ENOENT {
+                continue;
+            }
             exit_process(133);
         };
         match if audit_mode == AuditMode::Disabled {
@@ -6770,8 +6784,11 @@ fn supervise_native(
     // sibling). The mapping belongs to this supervisor and the reserved
     // replay range, so the next snapshot at that slot replaces it instead of
     // failing on the occupied address. Task slots are reused, so without this
-    // an exec per child would collide with the previous child's mapping.
+    // an exec per child would collide with the previous child's mapping. A task
+    // killed in the middle of a replay leaves its mapping in the same way.
     let mut abandoned_path_slots = 0u128;
+    // The same for the network snapshots of killed tasks.
+    let mut abandoned_network_slots = 0u128;
     let mut deferred_stops = [0i32; 128];
     // Task slots whose running call or delivered signal can kill other tasks,
     // until their next stop. Such a task may be killed out of the stop that is
@@ -6971,6 +6988,12 @@ fn supervise_native(
             {
                 native_fail(instance, pid, b"native exec filesystem barrier lost");
             }
+            native_abandon_snapshots(
+                leader_slot,
+                &mut leader,
+                &mut abandoned_path_slots,
+                &mut abandoned_network_slots,
+            );
             tasks[leader_slot] = None;
             killers.set(killers.get() & !(1u128 << leader_slot));
             robust_exits.remove(leader_slot);
@@ -7076,6 +7099,12 @@ fn supervise_native(
                 {
                     native_fail(instance, pid, b"native exec thread release failed");
                 }
+                native_abandon_snapshots(
+                    slot,
+                    &mut thread,
+                    &mut abandoned_path_slots,
+                    &mut abandoned_network_slots,
+                );
                 pid_map.remove(thread.host_pid);
                 tasks[slot] = None;
             }
@@ -7092,17 +7121,12 @@ fn supervise_native(
                     b"native clone interrupted during private setup",
                 );
             }
-            if task.path_call.phase != native_path::Phase::Idle && task.shared_vm && !exec_killed {
-                native_fail(
-                    instance,
-                    pid,
-                    b"native shared path interrupted during private setup",
-                );
-            }
-            // A non-CLONE child has a private mm. Its immutable replay mapping
-            // is destroyed with the task, so no tracee cleanup syscall is
-            // required before releasing the task-owned lease.
-            task.path_call = native_path::Pending::empty();
+            native_abandon_snapshots(
+                task_index,
+                &mut task,
+                &mut abandoned_path_slots,
+                &mut abandoned_network_slots,
+            );
             if !native_release_task(
                 task_index,
                 &mut task,
@@ -8062,8 +8086,10 @@ fn supervise_native(
             continue;
         }
         if seccomp_entry
-            && task.path_call.phase == native_path::Phase::Map
-            && task.path_call.matches_entry(&registers)
+            && (task.path_call.phase == native_path::Phase::Map
+                && task.path_call.matches_entry(&registers)
+                || task.network_call.phase == native_network::Phase::Map
+                    && task.network_call.matches_entry(&registers))
         {
             // A replace replay runs as a fresh syscall, so it reaches this
             // entry stop (the first map piggybacks on the caller's). Await its
@@ -8071,7 +8097,7 @@ fn supervise_native(
             task.awaiting_exit = true;
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                native_fail(instance, pid, b"native path snapshot replace resume failed");
+                native_fail(instance, pid, b"native snapshot replace resume failed");
             }
             continue;
         }
@@ -8320,6 +8346,20 @@ fn supervise_native(
                         || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
                     {
                         native_fail(instance, pid, b"native network snapshot resume failed");
+                    }
+                    continue;
+                }
+                Phase::Map
+                    if registers.rax as i64 == -EEXIST
+                        && abandoned_network_slots & (1u128 << task_index) != 0 =>
+                {
+                    task.network_call.map_replace(&mut registers);
+                    task.awaiting_exit = false;
+                    tasks[task_index] = Some(task);
+                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                        || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
+                    {
+                        native_fail(instance, pid, b"native network snapshot replace failed");
                     }
                     continue;
                 }
@@ -14240,6 +14280,26 @@ fn native_group_exec_pending(
                 .view(other.virtual_id)
                 .is_ok_and(|other_view| other_view.tgid == view.tgid)
     })
+}
+
+/// Drop the private snapshots of a task that died in the middle of a replay.
+/// They go away with the address space. Where another task still uses that
+/// space they stay there, read-only and in the reserved range, until the
+/// slot's next snapshot replaces them, and nothing refers to them any more.
+fn native_abandon_snapshots(
+    slot: usize,
+    task: &mut NativeSupervisorTask,
+    paths: &mut u128,
+    networks: &mut u128,
+) {
+    if task.path_call.phase != native_path::Phase::Idle {
+        *paths |= 1u128 << task.path_snapshot_slot;
+        task.path_call = native_path::Pending::empty();
+    }
+    if task.network_call.phase != native_network::Phase::Idle {
+        *networks |= 1u128 << slot;
+        task.network_call = native_network::Pending::empty();
+    }
 }
 
 /// Release what a task that never runs again still holds: its filesystem

@@ -1905,6 +1905,128 @@ static long race_main(char which)
     return 0;
 }
 
+/* A program that is killed in the middle of one of its calls: what its tasks
+ * do all the time, whether that went right, and where they run. */
+struct kill_task {
+    int (*call)(struct kill_task *);
+    volatile int ready, right;
+    volatile int joined, unused;
+    char stack[8192] __attribute__((aligned(16)));
+    char inner[8192] __attribute__((aligned(16)));
+};
+
+static int kill_socket;
+
+static int kill_open(struct kill_task *task)
+{
+    (void)task;
+    long file = call3(2, (word)"/large", 0, 0);
+    if (file >= 0) call3(3, file, 0, 0);
+    return file >= 0;
+}
+
+static int kill_send(struct kill_task *task)
+{
+    char byte = 'k';
+    struct { void *base; word length; } vector = {&byte, 1};
+    struct { void *name; word name_length; void *vector; word vectors; void *control;
+             word control_length, flags; } message = {0, 0, &vector, 1, 0, 0, 0};
+    (void)task;
+    return call3(46, kill_socket, (word)&message, 0) == -107 /* ENOTCONN */;
+}
+
+static void kill_loop(void *argument)
+{
+    struct kill_task *task = argument;
+    task->right = task->call(task);
+    task->ready = (int)call3(39, 0, 0, 0);
+    call3(202, (word)&task->ready, 1 /* FUTEX_WAKE */, 1);
+    for (;;) {
+        /* Leave the supervisor time for the other tasks. */
+        for (volatile int at = 0; at < 2000; ++at)
+            ;
+        task->call(task);
+    }
+}
+
+static void kill_delay(int round)
+{
+    for (volatile int at = 0; at < (round * 7919) % 100000; ++at)
+        ;
+}
+
+/* A thread that kills each busy process its own process waits for. */
+static void kill_shared(void *argument)
+{
+    struct kill_task *task = argument;
+    for (int round = 0; task->call; ++round) {
+        wait_changed(&task->ready, 0);
+        int process = task->ready;
+        kill_delay(round);
+        task->ready = 0;
+        if (process > 0) call3(62, process, 9, 0);
+    }
+}
+
+/* Programs with two busy threads that end by exit_group or a SIGKILL of their
+ * own, and then busy vfork children, which use the caller's address space and
+ * are killed by its other thread. Each of those must find its first call
+ * answered right, whatever the one before it left behind. */
+static void kill_rounds(const char *name, int (*call)(struct kill_task *), int rounds)
+{
+    static struct kill_task busy[2];
+    long ended = 0, right = 0;
+    for (int round = 0; round < rounds; ++round) {
+        long child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            for (int at = 0; at < 2; ++at) {
+                busy[at].call = call;
+                robust_thread_run(0x10f00 /* VM|FS|FILES|SIGHAND|THREAD */,
+                                  (word)(busy[at].stack + sizeof busy[at].stack), 0, 0,
+                                  kill_loop, &busy[at]);
+            }
+            wait_changed(&busy[round % 2].ready, 0);
+            kill_delay(round);
+            if (round % 4 < 2) call3(62, call3(39, 0, 0, 0), 9, 0);
+            call3(231, 0, 0, 0);
+        }
+        ended += reaped_with(child, round % 4 < 2 ? 9 : 0);
+        while (call4(61, (word)-1, 0, 1 /* WNOHANG */, 0) > 0)
+            ;
+    }
+    print("GINUX_FIXTURE: killed-in-");
+    print(name);
+    print_result("=", ended);
+    static struct kill_task killer;
+    ended = 0;
+    busy[0].call = call;
+    busy[0].ready = 0;
+    killer.joined = 1;
+    /* With descriptors of its own: the caller's wait while it is in vfork. */
+    robust_thread_run(JOINED_THREAD & ~0x400, (word)(killer.stack + sizeof killer.stack), &killer.unused,
+                      &killer.joined, kill_shared, &busy[0]);
+    for (int round = 0; round < rounds; ++round) {
+        busy[0].right = 0;
+        long child = robust_thread_run(0x4111 /* VFORK|VM|SIGCHLD */,
+                                       (word)(busy[0].stack + sizeof busy[0].stack), 0, 0,
+                                       kill_loop, &busy[0]);
+        ended += reaped_with(child, 9);
+        right += busy[0].right;
+        while (call4(61, (word)-1, 0, 1 /* WNOHANG */, 0) > 0)
+            ;
+    }
+    busy[0].call = 0;
+    busy[0].ready = -1;
+    call3(202, (word)&busy[0].ready, 1 /* FUTEX_WAKE */, 1);
+    ended += wait_changed(&killer.joined, 1) - 1;
+    print("GINUX_FIXTURE: killed-in-shared-");
+    print(name);
+    print_result("=", ended);
+    print("GINUX_FIXTURE: right-after-");
+    print(name);
+    print_result("=", right);
+}
+
 long native_fixture_main(const word *stack)
 {
     /* A posix-spawn-loop child execs this fixture as /usr/bin/bash with this
@@ -2698,7 +2820,8 @@ long native_fixture_main(const word *stack)
         /* scripts/test-native-yield-broker.py releases each sched_yield with
          * a byte on stdin and interrupts the first two while the paranoid
          * broker holds their notifications. Without SA_RESTART an
-         * interrupted yield returns -EINTR. */
+         * interrupted yield returns -EINTR. Only for "Yield-broker" a child
+         * reads one more byte and is killed in its yield. */
         struct { word handler, flags, restorer, mask; } action = {
             (word)yield_signal_handler, 0x04000000 /* SA_RESTORER */, (word)sigchld_restorer, 0};
         static const char *const labels[] = {"GINUX_FIXTURE: yield-before-receive=",
@@ -2707,6 +2830,15 @@ long native_fixture_main(const word *stack)
         char go;
         if (call4(13, 10, (word)&action, 0, 8) != 0) return 82;
         for (const char *const *label = labels; *label; ++label) {
+            if (!label[1] && scenario[6] == 'b') {
+                long child = call3(57, 0, 0, 0);
+                if (child == 0) {
+                    call3(0, 0, (word)&go, 1);
+                    call3(24, 0, 0, 0);
+                    call3(231, 0, 0, 0);
+                }
+                print_result("GINUX_FIXTURE: yield-killed=", reaped_with(child, 9));
+            }
             if (call3(0, 0, (word)&go, 1) != 1) return 83;
             print_result(*label, call3(24, 0, 0, 0));
         }
@@ -6303,6 +6435,17 @@ long native_fixture_main(const word *stack)
         call4(61, child, 0, 0, 0);
         print_result("GINUX_FIXTURE: ordinary-read-only-cell=", *cell);
         print_result("GINUX_FIXTURE: ordinary-clone3-thread=", hidden_thread_round(1));
+        return 0;
+    }
+    case ',': {
+        /* The death of a program in the middle of a call is its own affair:
+         * the instance and every other program go on. */
+        kill_socket = (int)call3(41, 1, 2 /* SOCK_DGRAM */, 0);
+        if (kill_socket < 0) return 82;
+        const char which = scenario[1];
+        if (which == 'o') kill_rounds("open", kill_open, 40);
+        if (which == 'm') kill_rounds("sendmsg", kill_send, 40);
+        print_result("GINUX_FIXTURE: fork-after=", hidden_fork_round());
         return 0;
     }
     default:

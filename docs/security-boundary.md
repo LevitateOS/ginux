@@ -68,11 +68,9 @@ identified from its already-open descriptor; path text cannot replace that
 identity. Path inputs are replayed from supervisor-owned read-only mappings.
 A per-instance read/write commit barrier keeps policy resolution and kernel
 execution on one stable namespace generation, including admitted exec and
-inotify paths. Successful exec retires the owning replay state and lease;
-separate-process death can release only its own lease, while interruption of a
-shared-address-space private replay fails the instance closed, except when an
-exec in the same thread group ended the task, since the address space that held
-the mapping goes with it. The detailed
+inotify paths. Successful exec retires the owning replay state and lease, and
+the death of a task, also in the middle of its private replay, releases only
+its own lease. The detailed
 support, denial, resource, liveness, and issue #290
 traceability record is [filesystem-mediation.md](filesystem-mediation.md).
 

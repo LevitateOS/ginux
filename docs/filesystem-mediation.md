@@ -29,12 +29,11 @@ A successful `exec` has no ordinary syscall-exit stop, so its replay mapping,
 signal-mask state, pending-exit state, and lease are retired at the exec event.
 Each task lifetime receives a unique replay address. This prevents a mapping
 left in a `CLONE_VM` sibling's old address space by exec from colliding with a
-later task-table reuse. If a shared-address-space task dies during the private
-replay protocol, the instance fails closed rather than releasing a mapping
-that can still exist in a sibling, except when an exec in the same thread group
-ended the task, since the address space that held the mapping goes with it. A
-separate-process address space disappears with its task, allowing only that
-task's lease to be released.
+later task-table reuse. A task can die at any point of the private replay
+protocol. Its call is over then, so only its own lease is released. Its mapping
+disappears with its address space, or stays in that of a sibling: read-only, in
+the reserved range and referred to by nobody, until the slot's next snapshot
+replaces it.
 
 Later readers are allowed while a writer waits. This is required for valid
 FIFO peers: a blocking read-open cannot prevent the write-open that completes
@@ -66,9 +65,9 @@ and the loader/systemd/package workflows covered by the named tests. Path
 bytes are bounded at 4096 bytes per string, each live task has one 16 KiB
 private snapshot mapping, the commit barrier has 128 concurrent task slots, and
 replay addresses come from the task-table slot (64 MiB of reserved
-virtual-address range), so a reused slot reuses its address. A successful exec
-from a still-live shared address space retains its slot's mapping there; the
-next snapshot at that slot replaces it. Existing descriptor, audit,
+virtual-address range), so a reused slot reuses its address. An exec or a
+death in a still-live shared address space can leave the slot's mapping there;
+the next snapshot at that slot replaces it. Existing descriptor, audit,
 virtual-object, and instance limits remain enforced.
 
 ## Issue #290 traceability
@@ -93,7 +92,7 @@ virtual-object, and instance limits remain enforced.
 | FS-016 | Contract rights and immutable-image rules apply before the resolved-object executor across pathname and descriptor aliases. | contract/systemd tests; FS-T03, FS-T06 |
 | FS-017 | Stage-specific failures preserve errno, pre-effect failures do not mutate, and cleanup releases temporary authority. | FS-T07; recovery tests |
 | FS-018 | Path, snapshot, task, descriptor, resolver, audit, and work queues have explicit bounded storage and fail closed on exhaustion. | bounded-resource tests; FS-T07, FS-T09 |
-| FS-019 | Instance lifetime and generations invalidate stale work; safe task death releases only its own lease, shared-VM interruption fails closed, and supervisor loss kills tracees. | deterministic native task-death schedule; FS-T09; recovery/multi-instance tests |
+| FS-019 | Instance lifetime and generations invalidate stale work; task death releases only its own lease and what it leaves in a shared address space is replaced before the slot's next use, and supervisor loss kills tracees. | deterministic native task-death schedule; FS-T09; recovery/multi-instance tests |
 
 FS-T01 through FS-T09 are stable test identifiers in
 `crates/ginux-fs-policy/tests/gate53_suites.rs` and the corresponding Make
