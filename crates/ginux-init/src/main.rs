@@ -165,6 +165,9 @@ const NATIVE_SOCKET_OBJECT_LIMIT: usize = 128;
 const NATIVE_VIRTUAL_KERNEL_FD_LIMIT: usize = 256;
 const NATIVE_VIRTUAL_DIRECTORY_LIMIT: usize = 128;
 const VIRTUAL_KERNEL_FD_BASE: i64 = 10_000;
+// The ioctl requests that clear and set close-on-exec on any descriptor.
+const FIONCLEX: u32 = 0x5450;
+const FIOCLEX: u32 = 0x5451;
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
     fail(b"panic")
@@ -3623,6 +3626,11 @@ struct NativeSupervisorTask {
     pending_device_arguments: Option<[u64; 3]>,
     // A duplicate onto a protected descriptor runs as F_GETFD of its source.
     pending_protected_duplicate: bool,
+    // A duplicate of a virtual descriptor onto a number of the caller's
+    // choice runs as dup3 of the null device (NativeVirtualKernelFd).
+    pending_virtual_duplicate: bool,
+    // The supervisor itself made the virtual descriptor the call returns.
+    virtual_descriptor_made: bool,
     // The supervisor's own duplicate of the open file a reopen through
     // /dev/fd/N with O_TRUNC truncates once its copy exists, or -1
     // (native_reopen_copy).
@@ -3899,10 +3907,21 @@ struct NativeSocketAlias {
     close_on_exec: bool,
 }
 
+/// A descriptor that names a virtual /proc or /sys file. The records belong
+/// to a descriptor table, as the kernel's own entries do: `owner` is what
+/// native_virtual_fd_owner gives for the table, or 0 for a free record.
+///
+/// An open gives a number from VIRTUAL_KERNEL_FD_BASE on, which the kernel
+/// does not know. A duplicate onto a number of the program's choice occupies
+/// that number in the kernel as well, with a copy of the null device
+/// (`placeholder`): the kernel then closes what the number named before,
+/// gives the number to nothing else while the record lives, and copies,
+/// marks and closes it together with the record.
 #[derive(Clone, Copy)]
 struct NativeVirtualKernelFd {
     owner: usize,
     fd: i64,
+    placeholder: bool,
     path: [u8; 192],
     path_len: usize,
     offset: u64,
@@ -3988,6 +4007,7 @@ impl NativeVirtualKernelState {
 const EMPTY_VIRTUAL_KERNEL_FD: NativeVirtualKernelFd = NativeVirtualKernelFd {
     owner: 0,
     fd: -1,
+    placeholder: false,
     path: [0; 192],
     path_len: 0,
     offset: 0,
@@ -4045,11 +4065,18 @@ impl NativeProcSample {
     }
 }
 
+/// The owner of the virtual descriptor records of descriptor table `table`.
+fn native_virtual_fd_owner(table: usize) -> usize {
+    table + 1
+}
+
+/// The record of descriptor `fd`, which the kernel reads as 32 bits.
 fn native_virtual_kernel_fd(
     entries: &[NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
     owner: usize,
     fd: i64,
 ) -> Option<&NativeVirtualKernelFd> {
+    let fd = i64::from(fd as u32);
     entries
         .iter()
         .find(|entry| entry.owner == owner && entry.fd == fd)
@@ -4060,6 +4087,7 @@ fn native_virtual_kernel_fd_mut(
     owner: usize,
     fd: i64,
 ) -> Option<&mut NativeVirtualKernelFd> {
+    let fd = i64::from(fd as u32);
     entries
         .iter_mut()
         .find(|entry| entry.owner == owner && entry.fd == fd)
@@ -4086,32 +4114,25 @@ fn native_virtual_kernel_clear_owner(
     }
 }
 
-/// Give `successor` the descriptors of `owner` in place of its own.
-fn native_virtual_kernel_rename_owner(
+fn native_virtual_kernel_close_range(
     entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
     owner: usize,
-    successor: usize,
+    first: u32,
+    last: u32,
+    close_on_exec: bool,
 ) {
-    native_virtual_kernel_clear_owner(entries, successor);
-    for entry in entries.iter_mut().filter(|entry| entry.owner == owner) {
-        entry.owner = successor;
+    for entry in entries.iter_mut().filter(|entry| {
+        entry.owner == owner && entry.fd >= i64::from(first) && entry.fd <= i64::from(last)
+    }) {
+        if close_on_exec {
+            entry.close_on_exec = true;
+        } else {
+            *entry = EMPTY_VIRTUAL_KERNEL_FD;
+        }
     }
 }
 
-fn native_virtual_kernel_clear_range(
-    entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
-    owner: usize,
-    first: i64,
-    last: i64,
-) {
-    for entry in entries
-        .iter_mut()
-        .filter(|entry| entry.owner == owner && entry.fd >= first && entry.fd <= last)
-    {
-        *entry = EMPTY_VIRTUAL_KERNEL_FD;
-    }
-}
-
+/// Copy the records of table `parent` for its new copy `child`.
 fn native_virtual_kernel_fork(
     entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
     parent: usize,
@@ -4195,8 +4216,106 @@ fn native_virtual_kernel_duplicate(
     let slot = entries.iter_mut().find(|entry| entry.owner == 0)?;
     *slot = original;
     slot.fd = new_fd;
+    slot.placeholder = false;
     slot.close_on_exec = close_on_exec;
     Some(new_fd)
+}
+
+/// Before the kernel duplicates the null device onto the target of a
+/// duplicate of virtual descriptor `old_fd`: set the new record aside, with
+/// no number, so that the table cannot fill up meanwhile. The caller holds
+/// the descriptor barrier, so a table has at most one.
+fn native_virtual_kernel_reserve(
+    entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
+    owner: usize,
+    old_fd: i64,
+    close_on_exec: bool,
+) -> bool {
+    let Some(original) = native_virtual_kernel_fd(entries, owner, old_fd).copied() else {
+        return false;
+    };
+    let Some(slot) = entries.iter_mut().find(|entry| entry.owner == 0) else {
+        return false;
+    };
+    *slot = NativeVirtualKernelFd {
+        fd: -1,
+        placeholder: true,
+        close_on_exec,
+        ..original
+    };
+    true
+}
+
+/// After that call: the reserved record takes the number the kernel
+/// returned, in place of any record the number had, or is dropped.
+fn native_virtual_kernel_settle(
+    entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
+    owner: usize,
+    result: i64,
+) {
+    if result >= 0 {
+        native_virtual_kernel_close(entries, owner, result);
+    }
+    if let Some(reserved) = entries
+        .iter_mut()
+        .find(|entry| entry.owner == owner && entry.fd < 0)
+    {
+        if result >= 0 {
+            reserved.fd = result;
+        } else {
+            *reserved = EMPTY_VIRTUAL_KERNEL_FD;
+        }
+    }
+}
+
+/// The descriptors a successful call made or replaced, judged by the
+/// caller's own call and arguments: whatever a number named before, it now
+/// names what this call gave it. dup2 onto itself gives nothing.
+///
+/// The numbers of a pair are in the program's memory. One that another thread
+/// took out of reach or changed by now leaves a stale record, at most for a
+/// number from VIRTUAL_KERNEL_FD_BASE on, because the kernel gives out no
+/// number of a placeholder. The program then finds its own virtual file there
+/// instead of its own pipe, which tells it nothing new. Dropping every record
+/// it could be would take virtual files from a program that did nothing wrong.
+fn native_installed_descriptors(
+    host_pid: usize,
+    syscall: u64,
+    registers: &UserRegs,
+) -> [Option<i64>; 2] {
+    let result = registers.rax as i64;
+    let pair = match syscall {
+        _ if result < 0 => return [None; 2],
+        SYS_PIPE | SYS_PIPE2 => registers.rdi,
+        53 => registers.r10,
+        SYS_DUP2 if registers.rdi as u32 == registers.rsi as u32 => return [None; 2],
+        SYS_FCNTL if !matches!(registers.rsi as u32 as u64, F_DUPFD | F_DUPFD_CLOEXEC) => {
+            return [None; 2]
+        }
+        // open, openat; dup, dup2, dup3, fcntl; socket, accept, accept4;
+        // epoll_create, epoll_create1; inotify_init, inotify_init1;
+        // timerfd_create; signalfd4; eventfd2; memfd_create; pidfd_open.
+        2
+        | 257
+        | SYS_DUP
+        | SYS_DUP2
+        | SYS_DUP3
+        | SYS_FCNTL
+        | 41
+        | 43
+        | 288
+        | 213
+        | 291
+        | 253
+        | 294
+        | 283
+        | 289
+        | 290
+        | ginux_core::SYS_MEMFD_CREATE
+        | ginux_core::SYS_PIDFD_OPEN => return [Some(result), None],
+        _ => return [None; 2],
+    };
+    [pair, pair + 4].map(|address| read_tracee_u32(host_pid, address as usize).map(i64::from))
 }
 
 fn native_virtual_kernel_duplicate_at_least(
@@ -4218,6 +4337,7 @@ fn native_virtual_kernel_duplicate_at_least(
 
 fn native_virtual_kernel_path(
     host_pid: usize,
+    owner: usize,
     directory_fd: i64,
     address: usize,
     entries: &[NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
@@ -4227,7 +4347,7 @@ fn native_virtual_kernel_path(
     let input_len = read_tracee_c_string(host_pid, address, &mut input)?;
     let mut length = 0usize;
     if input.first() != Some(&b'/') {
-        let directory = native_virtual_kernel_fd(entries, host_pid, directory_fd)?;
+        let directory = native_virtual_kernel_fd(entries, owner, directory_fd)?;
         native_buffer_append(output, &mut length, &directory.path[..directory.path_len])?;
         if length > 1 && output[length - 1] != b'/' {
             native_buffer_append(output, &mut length, b"/")?;
@@ -4283,6 +4403,7 @@ fn native_virtual_kernel_path(
 /// keeps the existing resolution unchanged.
 fn native_virtual_kernel_stat_path(
     host_pid: usize,
+    owner: usize,
     directory_fd: i64,
     address: usize,
     empty_path: bool,
@@ -4290,12 +4411,12 @@ fn native_virtual_kernel_stat_path(
     output: &mut [u8; 192],
 ) -> Option<usize> {
     if empty_path && tracee_string_equals(host_pid, address, b"") {
-        let descriptor = native_virtual_kernel_fd(entries, host_pid, directory_fd)?;
+        let descriptor = native_virtual_kernel_fd(entries, owner, directory_fd)?;
         let length = descriptor.path_len;
         output[..length].copy_from_slice(&descriptor.path[..length]);
         return Some(length);
     }
-    native_virtual_kernel_path(host_pid, directory_fd, address, entries, output)
+    native_virtual_kernel_path(host_pid, owner, directory_fd, address, entries, output)
 }
 
 /// The process a task belongs to. Children are the process's children, not
@@ -4584,7 +4705,8 @@ fn native_virtual_kernel_exists(
             else {
                 return false;
             };
-            if native_virtual_kernel_fd(virtual_fds, supervisor.host_pid, fd as i64).is_some() {
+            let owner = native_virtual_fd_owner(supervisor.descriptor_table);
+            if native_virtual_kernel_fd(virtual_fds, owner, fd as i64).is_some() {
                 return true;
             }
             let mut live = [0u64; NATIVE_PROC_FD_LIMIT / 64];
@@ -5745,10 +5867,13 @@ fn native_virtual_kernel_getdents(
                             add(&name[..name_len], if leaf == b"fd" { 10 } else { 8 })?;
                         }
                     }
-                    for descriptor in virtual_fds
-                        .iter()
-                        .filter(|descriptor| descriptor.owner == supervisor.host_pid)
-                    {
+                    // A placeholder is in the kernel's own list already.
+                    let owner = native_virtual_fd_owner(supervisor.descriptor_table);
+                    for descriptor in virtual_fds.iter().filter(|descriptor| {
+                        descriptor.owner == owner
+                            && descriptor.fd >= 0
+                            && !native_fd_contains(&live, descriptor.fd as usize)
+                    }) {
                         let mut name = [0u8; 20];
                         let mut name_len = 0usize;
                         native_buffer_append_u64(&mut name, &mut name_len, descriptor.fd as u64)?;
@@ -6690,6 +6815,8 @@ fn supervise_native(
         pending_console_cloexec: false,
         pending_device_arguments: None,
         pending_protected_duplicate: false,
+        pending_virtual_duplicate: false,
+        virtual_descriptor_made: false,
         pending_reopen_truncate: -1,
         descriptor_table: 0,
         descriptor_barrier: usize::MAX,
@@ -6833,6 +6960,7 @@ fn supervise_native(
                 &mut filesystem_barrier,
                 &mut descriptor_tables,
                 &mut socket_objects,
+                &mut virtual_kernel_fds,
             ) || !filesystem_barrier.release(caller_slot, former_tid, caller.filesystem_lease)
             {
                 native_fail(instance, pid, b"native exec filesystem barrier lost");
@@ -6841,7 +6969,6 @@ fn supervise_native(
             killers.set(killers.get() & !(1u128 << leader_slot));
             robust_exits.remove(leader_slot);
             pid_map.remove(former_tid);
-            native_virtual_kernel_rename_owner(&mut virtual_kernel_fds, former_tid, host_pid);
             if caller.descriptor_barrier != usize::MAX {
                 descriptor_tables[caller.descriptor_barrier].mutation_owner = host_pid;
             }
@@ -6937,13 +7064,13 @@ fn supervise_native(
                     &mut filesystem_barrier,
                     &mut descriptor_tables,
                     &mut socket_objects,
+                    &mut virtual_kernel_fds,
                 ) || processes.exit(thread.virtual_id, 0).is_err()
                     || processes.reap_thread(thread.virtual_id).is_err()
                 {
                     native_fail(instance, pid, b"native exec thread release failed");
                 }
                 pid_map.remove(thread.host_pid);
-                native_virtual_kernel_clear_owner(&mut virtual_kernel_fds, thread.host_pid);
                 tasks[slot] = None;
             }
             // An exec kills the other threads of its group in the middle of
@@ -6978,6 +7105,7 @@ fn supervise_native(
                 &mut filesystem_barrier,
                 &mut descriptor_tables,
                 &mut socket_objects,
+                &mut virtual_kernel_fds,
             ) {
                 native_fail(instance, pid, b"native filesystem barrier release failed");
             }
@@ -7000,7 +7128,6 @@ fn supervise_native(
                 native_fail(instance, pid, b"native thread reap failed");
             }
             pid_map.remove(task.host_pid);
-            native_virtual_kernel_clear_owner(&mut virtual_kernel_fds, task.host_pid);
             task.tracing = false;
             // A caller killed inside a two-part close_range or a duplicate's
             // source check leaves no pending state behind.
@@ -7181,11 +7308,6 @@ fn supervise_native(
             }
             let child_start_ticks =
                 clock_nanoseconds(CLOCK_MONOTONIC).saturating_sub(instance_start_ns) / 10_000_000;
-            if mode == 3
-                && !native_virtual_kernel_fork(&mut virtual_kernel_fds, host_pid, child_host_pid)
-            {
-                native_fail(instance, pid, b"native virtual descriptor table full");
-            }
             let Some(child_slot) = tasks.iter().position(Option::is_none) else {
                 native_fail(instance, pid, b"native task table full");
             };
@@ -7227,6 +7349,15 @@ fn supervise_native(
                         native_fail(instance, pid, b"native descriptor generation exhausted")
                     });
                 descriptor_tables[table].mutation_owner = 0;
+                if mode == 3
+                    && !native_virtual_kernel_fork(
+                        &mut virtual_kernel_fds,
+                        native_virtual_fd_owner(task.descriptor_table),
+                        native_virtual_fd_owner(table),
+                    )
+                {
+                    native_fail(instance, pid, b"native virtual descriptor table full");
+                }
                 table
             };
             tasks[child_slot] = Some(NativeSupervisorTask {
@@ -7256,6 +7387,8 @@ fn supervise_native(
                 pending_console_cloexec: false,
                 pending_device_arguments: None,
                 pending_protected_duplicate: false,
+                pending_virtual_duplicate: false,
+                virtual_descriptor_made: false,
                 pending_reopen_truncate: -1,
                 descriptor_table,
                 descriptor_barrier: usize::MAX,
@@ -7376,9 +7509,6 @@ fn supervise_native(
             task.shared_vm = false;
             task.robust_list = 0;
             let _ = processes.exec(task.virtual_id);
-            if mode == 3 {
-                native_virtual_kernel_exec(&mut virtual_kernel_fds, host_pid);
-            }
             // Exec first unshares the descriptor table, then closes every
             // close-on-exec descriptor. Without its latest console open the
             // program is back to the instance console, as at its start.
@@ -7406,8 +7536,21 @@ fn supervise_native(
                         native_fail(instance, pid, b"native descriptor generation exhausted")
                     });
                 descriptor_tables[table].mutation_owner = 0;
+                if mode == 3
+                    && !native_virtual_kernel_fork(
+                        &mut virtual_kernel_fds,
+                        native_virtual_fd_owner(old_table),
+                        native_virtual_fd_owner(table),
+                    )
+                {
+                    native_fail(instance, pid, b"native virtual descriptor table full");
+                }
                 task.descriptor_table = table;
             }
+            native_virtual_kernel_exec(
+                &mut virtual_kernel_fds,
+                native_virtual_fd_owner(task.descriptor_table),
+            );
             let table = &mut descriptor_tables[task.descriptor_table];
             native_socket_exec(table, &mut socket_objects);
             let latest_open = native_fd_contains(&table.console_fds, table.console_fd as usize);
@@ -8602,8 +8745,6 @@ fn supervise_native(
             }
             // fcntl F_SETFD and ioctl FIOCLEX/FIONCLEX set the flag too. The
             // kernel reads descriptors and commands as 32-bit values.
-            const FIONCLEX: u32 = 0x5450;
-            const FIOCLEX: u32 = 0x5451;
             let cloexec = match task.syscall {
                 SYS_FCNTL if registers.rsi as u32 as u64 == F_SETFD => {
                     Some(registers.rdx & FD_CLOEXEC != 0)
@@ -8618,6 +8759,13 @@ fn supervise_native(
             {
                 native_fd_assign(&mut table.cloexec, registers.rdi as u32 as usize, cloexec);
                 native_socket_set_cloexec(table, registers.rdi, cloexec);
+                if let Some(entry) = native_virtual_kernel_fd_mut(
+                    &mut virtual_kernel_fds,
+                    native_virtual_fd_owner(task.descriptor_table),
+                    registers.rdi as i64,
+                ) {
+                    entry.close_on_exec = cloexec;
+                }
             }
             // A duplicate is not a pipe2 descriptor, and dup2 and dup3 over a
             // pipe end replace it; dup2 onto itself changes nothing. Emulated
@@ -8630,6 +8778,27 @@ fn supervise_native(
             };
             if duplicated && registers.rax as i64 >= 0 {
                 native_fd_clear(&mut table.pipe_fds, registers.rax as usize);
+            }
+            // The one place where a number gets its new meaning for the
+            // virtual descriptor records: the call has succeeded, and its
+            // result names the virtual file it duplicated or a file of the
+            // kernel's, never what the number named before.
+            if mode == 3 && !core::mem::take(&mut task.virtual_descriptor_made) {
+                let owner = native_virtual_fd_owner(task.descriptor_table);
+                if core::mem::take(&mut task.pending_virtual_duplicate) {
+                    native_virtual_kernel_settle(
+                        &mut virtual_kernel_fds,
+                        owner,
+                        registers.rax as i64,
+                    );
+                } else {
+                    for fd in native_installed_descriptors(host_pid, task.syscall, &registers)
+                        .into_iter()
+                        .flatten()
+                    {
+                        native_virtual_kernel_close(&mut virtual_kernel_fds, owner, fd);
+                    }
+                }
             }
             if task.pending_mountinfo_open {
                 if registers.rax as i64 >= 0 {
@@ -8830,6 +8999,11 @@ fn supervise_native(
                     native_fd_clear(&mut table.console_fds, registers.rdi as u32 as usize);
                     native_fd_clear(&mut table.pipe_fds, registers.rdi as u32 as usize);
                     native_socket_remove_alias(table, &mut socket_objects, registers.rdi);
+                    native_virtual_kernel_close(
+                        &mut virtual_kernel_fds,
+                        native_virtual_fd_owner(task.descriptor_table),
+                        registers.rdi as i64,
+                    );
                 }
             }
             if task.syscall == 49 && registers.rax as i64 == 0 {
@@ -8882,16 +9056,8 @@ fn supervise_native(
                 native_fail(instance, pid, b"native result override failed");
             }
             if task.syscall == ginux_core::SYS_CLOSE_RANGE && registers.rax as i64 == 0 {
-                // Ranges without CLOSE_RANGE_CLOEXEC, with the bounds this
+                // A range without CLOSE_RANGE_CLOEXEC, with the bounds this
                 // call (or this part of a spanning one) ran with.
-                if task.close_range_first >= 0 {
-                    native_virtual_kernel_clear_range(
-                        &mut virtual_kernel_fds,
-                        host_pid,
-                        task.close_range_first,
-                        task.close_range_last,
-                    );
-                }
                 if task.close_range_first >= 0 && task.close_range_last >= 0 {
                     native_fd_clear_range(
                         &mut task.cgroup_procs_fds,
@@ -8899,7 +9065,7 @@ fn supervise_native(
                         task.close_range_last as usize,
                     );
                 }
-                // The console view follows every admitted close_range as the
+                // The descriptor views follow every admitted close_range as the
                 // kernel ran it (the arguments may have been bounded above,
                 // and a spanning range runs as two parts, each followed at
                 // its own exit stop): CLOSE_RANGE_UNSHARE first gives this
@@ -8943,9 +9109,25 @@ fn supervise_native(
                                 )
                             });
                         descriptor_tables[new_table].mutation_owner = 0;
+                        if mode == 3
+                            && !native_virtual_kernel_fork(
+                                &mut virtual_kernel_fds,
+                                native_virtual_fd_owner(old_table),
+                                native_virtual_fd_owner(new_table),
+                            )
+                        {
+                            native_fail(instance, pid, b"native virtual descriptor table full");
+                        }
                         task.descriptor_table = new_table;
                     }
                 }
+                native_virtual_kernel_close_range(
+                    &mut virtual_kernel_fds,
+                    native_virtual_fd_owner(task.descriptor_table),
+                    first as u32,
+                    last as u32,
+                    ran_flags & CLOSE_RANGE_CLOEXEC != 0,
+                );
                 let table = &mut descriptor_tables[task.descriptor_table];
                 native_socket_close_range(
                     table,
@@ -9075,6 +9257,7 @@ fn supervise_native(
             native_fail(instance, pid, b"native seccomp syscall identity mismatch");
         }
         task.syscall = syscall;
+        let virtual_owner = native_virtual_fd_owner(task.descriptor_table);
         if let Some(original) = restart_block.filter(|original| {
             mode == 3 && syscall == SYS_RESTART_SYSCALL && registers.rip == original.rip
         }) {
@@ -9735,7 +9918,7 @@ fn supervise_native(
             } else {
                 (registers.rsi as usize, registers.rdx)
             };
-            native_reopen_request(host_pid, address, flags, &virtual_kernel_fds)
+            native_reopen_request(host_pid, virtual_owner, address, flags, &virtual_kernel_fds)
         } else {
             None
         };
@@ -10097,6 +10280,7 @@ fn supervise_native(
                 2 | 21 | 83 | 84 | 89 | 188 | 189 | 191 | 192 | 194 | 195 | 197 | 198 => {
                     native_virtual_kernel_path(
                         host_pid,
+                        virtual_owner,
                         AT_FDCWD as i64,
                         registers.rdi as usize,
                         &virtual_kernel_fds,
@@ -10105,6 +10289,7 @@ fn supervise_native(
                 }
                 262 => native_virtual_kernel_stat_path(
                     host_pid,
+                    virtual_owner,
                     registers.rdi as i32 as i64,
                     registers.rsi as usize,
                     registers.r10 & AT_EMPTY_PATH != 0,
@@ -10113,6 +10298,7 @@ fn supervise_native(
                 ),
                 332 => native_virtual_kernel_stat_path(
                     host_pid,
+                    virtual_owner,
                     registers.rdi as i32 as i64,
                     registers.rsi as usize,
                     registers.rdx & AT_EMPTY_PATH != 0,
@@ -10121,6 +10307,7 @@ fn supervise_native(
                 ),
                 257 | 258 | 263 | 267 | 269 | 439 => native_virtual_kernel_path(
                     host_pid,
+                    virtual_owner,
                     registers.rdi as i32 as i64,
                     registers.rsi as usize,
                     &virtual_kernel_fds,
@@ -10567,7 +10754,7 @@ fn supervise_native(
         };
         let virtual_inotify_watch = if mode == 3 && syscall == 254 {
             tracee_proc_self_fd_number(host_pid, registers.rsi as usize).is_some_and(|fd| {
-                native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64).is_some()
+                native_virtual_kernel_fd(&virtual_kernel_fds, virtual_owner, fd as i64).is_some()
             })
         } else {
             false
@@ -10866,7 +11053,7 @@ fn supervise_native(
                 } else {
                     native_virtual_kernel_allocate(
                         &mut virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         path,
                         flags,
                         flags & O_CLOEXEC != 0,
@@ -10885,6 +11072,7 @@ fn supervise_native(
                 {
                     task.mountinfo_fd = result;
                 }
+                task.virtual_descriptor_made = result >= 0;
                 write_all(b"emulate surface=virtual-kernel-open result=");
                 write_i64(result);
                 write_all(b"\n");
@@ -10934,7 +11122,7 @@ fn supervise_native(
                     // A virtual kernel descriptor has no host descriptor.
                     native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         registers.rdi as u32 as i64,
                     )
                     .map(|entry| native_fd_xattr_result(host_pid, xattr, entry.flags, &registers))
@@ -11011,17 +11199,42 @@ fn supervise_native(
             }
             Action::Mediate
                 if mode == 3
+                    && matches!(syscall, 17..=20)
+                    && native_virtual_kernel_fd(
+                        &virtual_kernel_fds,
+                        virtual_owner,
+                        registers.rdi as i64,
+                    )
+                    .is_some_and(|entry| entry.placeholder) =>
+            {
+                // pread64, pwrite64, readv and writev are not served on a
+                // virtual file. The host would read the null device as an
+                // empty file and drop what is written; refuse them as for the
+                // numbers from VIRTUAL_KERNEL_FD_BASE on.
+                line(b"emulate surface=virtual-kernel-transfer result=-1");
+                task.awaiting_exit = true;
+                task.override_exit = true;
+                task.override_result = -EPERM;
+                if !native_virtual_kernel_override(host_pid, &mut registers, -EPERM) {
+                    native_fail(instance, pid, b"native virtual transfer denial failed");
+                }
+            }
+            Action::Mediate
+                if mode == 3
                     && syscall == SYS_READ
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         registers.rdi as i64,
                     )
                     .is_some() =>
             {
-                let descriptor =
-                    *native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
-                        .unwrap();
+                let descriptor = *native_virtual_kernel_fd(
+                    &virtual_kernel_fds,
+                    virtual_owner,
+                    registers.rdi as i64,
+                )
+                .unwrap();
                 let path = &descriptor.path[..descriptor.path_len];
                 let mut content = [0u8; 256 * 1024];
                 let generated = if native_virtual_kernel_directory(
@@ -11070,7 +11283,7 @@ fn supervise_native(
                     ) {
                         if let Some(entry) = native_virtual_kernel_fd_mut(
                             &mut virtual_kernel_fds,
-                            host_pid,
+                            virtual_owner,
                             registers.rdi as i64,
                         ) {
                             entry.offset = entry.offset.saturating_add(count as u64);
@@ -11097,14 +11310,17 @@ fn supervise_native(
                     && syscall == SYS_WRITE
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         registers.rdi as i64,
                     )
                     .is_some() =>
             {
-                let descriptor =
-                    *native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
-                        .unwrap();
+                let descriptor = *native_virtual_kernel_fd(
+                    &virtual_kernel_fds,
+                    virtual_owner,
+                    registers.rdi as i64,
+                )
+                .unwrap();
                 let path = &descriptor.path[..descriptor.path_len];
                 // A read-only view never accepts a write, and a descriptor
                 // opened read-only never reaches a writable control file.
@@ -11130,14 +11346,17 @@ fn supervise_native(
                     && syscall == SYS_GETDENTS64_HOST as u64
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         registers.rdi as i64,
                     )
                     .is_some() =>
             {
-                let descriptor =
-                    *native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
-                        .unwrap();
+                let descriptor = *native_virtual_kernel_fd(
+                    &virtual_kernel_fds,
+                    virtual_owner,
+                    registers.rdi as i64,
+                )
+                .unwrap();
                 let path = &descriptor.path[..descriptor.path_len];
                 let mut entries = [0u8; 32 * 1024];
                 let limit = core::cmp::min(registers.rdx as usize, entries.len());
@@ -11155,7 +11374,7 @@ fn supervise_native(
                     if write_tracee_bytes(host_pid, registers.rsi as usize, &entries[..length]) {
                         if let Some(entry) = native_virtual_kernel_fd_mut(
                             &mut virtual_kernel_fds,
-                            host_pid,
+                            virtual_owner,
                             registers.rdi as i64,
                         ) {
                             entry.offset = next;
@@ -11203,13 +11422,30 @@ fn supervise_native(
                     && syscall == 16
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         registers.rdi as i64,
                     )
-                    .is_some() =>
+                    .is_some_and(|entry| {
+                        !entry.placeholder || !matches!(registers.rsi as u32, FIONCLEX | FIOCLEX)
+                    }) =>
             {
-                let result = -25;
-                write_all(b"emulate surface=virtual-kernel-ioctl result=-25\n");
+                // Every descriptor takes the two close-on-exec requests; a
+                // placeholder takes them in the kernel.
+                let result = if matches!(registers.rsi as u32, FIONCLEX | FIOCLEX) {
+                    if let Some(entry) = native_virtual_kernel_fd_mut(
+                        &mut virtual_kernel_fds,
+                        virtual_owner,
+                        registers.rdi as i64,
+                    ) {
+                        entry.close_on_exec = registers.rsi as u32 == FIOCLEX;
+                    }
+                    0
+                } else {
+                    -25
+                };
+                write_all(b"emulate surface=virtual-kernel-ioctl result=");
+                write_i64(result);
+                write_all(b"\n");
                 task.awaiting_exit = true;
                 task.override_exit = true;
                 task.override_result = result;
@@ -11222,14 +11458,17 @@ fn supervise_native(
                     && syscall == 5
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         registers.rdi as i64,
                     )
                     .is_some() =>
             {
-                let descriptor =
-                    *native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
-                        .unwrap();
+                let descriptor = *native_virtual_kernel_fd(
+                    &virtual_kernel_fds,
+                    virtual_owner,
+                    registers.rdi as i64,
+                )
+                .unwrap();
                 let path = &descriptor.path[..descriptor.path_len];
                 let stat = native_virtual_kernel_stat(
                     path,
@@ -11360,7 +11599,7 @@ fn supervise_native(
                 let target_len = if let Some(fd) =
                     native_virtual_proc_fd_number(path, task.virtual_id, &processes)
                 {
-                    match native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64) {
+                    match native_virtual_kernel_fd(&virtual_kernel_fds, virtual_owner, fd as i64) {
                         Some(descriptor) => {
                             let count = core::cmp::min(descriptor.path_len, target.len());
                             target[..count].copy_from_slice(&descriptor.path[..count]);
@@ -11422,14 +11661,14 @@ fn supervise_native(
                     && syscall == 8
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         registers.rdi as i64,
                     )
                     .is_some() =>
             {
                 let entry = native_virtual_kernel_fd_mut(
                     &mut virtual_kernel_fds,
-                    host_pid,
+                    virtual_owner,
                     registers.rdi as i64,
                 )
                 .unwrap();
@@ -11466,7 +11705,7 @@ fn supervise_native(
                 if matches!(syscall, SYS_DUP2 | SYS_DUP3)
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         registers.rdi as u32 as i64,
                     )
                     .is_none()
@@ -11501,19 +11740,20 @@ fn supervise_native(
             Action::Mediate
                 if mode == 3
                     && syscall == 3
+                    // The kernel closes a placeholder, as any other number.
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         registers.rdi as i64,
                     )
-                    .is_some() =>
+                    .is_some_and(|entry| !entry.placeholder) =>
             {
                 if registers.rdi as i64 == task.mountinfo_fd {
                     task.mountinfo_fd = -1;
                 }
                 let result = if native_virtual_kernel_close(
                     &mut virtual_kernel_fds,
-                    host_pid,
+                    virtual_owner,
                     registers.rdi as i64,
                 ) {
                     0
@@ -11535,21 +11775,74 @@ fn supervise_native(
                     && matches!(syscall, 32 | 33 | 292)
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         registers.rdi as i64,
                     )
                     .is_some() =>
             {
-                let requested = (syscall != 32).then_some(registers.rsi as i64);
-                let close_on_exec = syscall == 292 && registers.rdx & O_CLOEXEC != 0;
-                let result = native_virtual_kernel_duplicate(
-                    &mut virtual_kernel_fds,
-                    host_pid,
-                    registers.rdi as i64,
-                    requested,
-                    close_on_exec,
-                )
-                .unwrap_or(-EMFILE);
+                let source = registers.rdi as u32;
+                let target = (syscall != SYS_DUP).then_some(registers.rsi as u32);
+                let flags = if syscall == SYS_DUP3 {
+                    registers.rdx as u32 as u64
+                } else {
+                    0
+                };
+                let close_on_exec = flags & O_CLOEXEC != 0;
+                let invalid =
+                    syscall == SYS_DUP3 && (target == Some(source) || flags & !O_CLOEXEC != 0);
+                // A target that the kernel knows, or may come to know: it
+                // must close what the number names now, or refuse it.
+                let in_kernel = !invalid
+                    && target.is_some_and(|target| {
+                        target != source
+                            && native_virtual_kernel_fd(
+                                &virtual_kernel_fds,
+                                virtual_owner,
+                                i64::from(target),
+                            )
+                            .is_none_or(|entry| entry.placeholder)
+                    });
+                if in_kernel
+                    && native_virtual_kernel_reserve(
+                        &mut virtual_kernel_fds,
+                        virtual_owner,
+                        i64::from(source),
+                        close_on_exec,
+                    )
+                {
+                    line(b"mediate surface=virtual-kernel-duplicate result=pending");
+                    task.pending_virtual_duplicate = true;
+                    task.pending_socket_duplicate = -1;
+                    task.pending_console_duplicate = -1;
+                    task.pending_device_arguments =
+                        Some([registers.rdi, registers.rsi, registers.rdx]);
+                    registers.orig_rax = SYS_DUP3;
+                    registers.rdi = INSTANCE_NULL_FD as u64;
+                    registers.rdx = flags;
+                    task.awaiting_exit = true;
+                    tasks[task_index] = Some(task);
+                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                        || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                    {
+                        native_fail(instance, pid, b"native virtual duplicate resume failed");
+                    }
+                    continue;
+                }
+                let result = if invalid {
+                    -EINVAL
+                } else if in_kernel {
+                    -EMFILE
+                } else {
+                    native_virtual_kernel_duplicate(
+                        &mut virtual_kernel_fds,
+                        virtual_owner,
+                        i64::from(source),
+                        target.map(i64::from),
+                        close_on_exec,
+                    )
+                    .unwrap_or(-EMFILE)
+                };
+                task.virtual_descriptor_made = result >= 0;
                 write_all(b"emulate surface=virtual-kernel-duplicate result=");
                 write_i64(result);
                 write_all(b"\n");
@@ -11563,23 +11856,29 @@ fn supervise_native(
             Action::Mediate
                 if mode == 3
                     && syscall == 72
+                    // A placeholder's close-on-exec flag is the kernel's too.
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         registers.rdi as i64,
                     )
-                    .is_some() =>
+                    .is_some_and(|entry| {
+                        !entry.placeholder || registers.rsi as u32 as u64 != F_SETFD
+                    }) =>
             {
-                let descriptor =
-                    *native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
-                        .unwrap();
+                let descriptor = *native_virtual_kernel_fd(
+                    &virtual_kernel_fds,
+                    virtual_owner,
+                    registers.rdi as i64,
+                )
+                .unwrap();
                 let result = match registers.rsi {
                     F_GETFD => i64::from(descriptor.close_on_exec) * FD_CLOEXEC as i64,
                     3 => descriptor.flags as i64,
                     4 => {
                         if let Some(entry) = native_virtual_kernel_fd_mut(
                             &mut virtual_kernel_fds,
-                            host_pid,
+                            virtual_owner,
                             registers.rdi as i64,
                         ) {
                             entry.flags = (entry.flags & 3) | (registers.rdx & !3);
@@ -11589,7 +11888,7 @@ fn supervise_native(
                     F_SETFD => {
                         if let Some(entry) = native_virtual_kernel_fd_mut(
                             &mut virtual_kernel_fds,
-                            host_pid,
+                            virtual_owner,
                             registers.rdi as i64,
                         ) {
                             entry.close_on_exec = registers.rdx & FD_CLOEXEC != 0;
@@ -11598,7 +11897,7 @@ fn supervise_native(
                     }
                     F_DUPFD | F_DUPFD_CLOEXEC => native_virtual_kernel_duplicate_at_least(
                         &mut virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         registers.rdi as i64,
                         registers.rdx as i64,
                         registers.rsi == F_DUPFD_CLOEXEC,
@@ -11606,6 +11905,8 @@ fn supervise_native(
                     .unwrap_or(-EMFILE),
                     _ => -22,
                 };
+                task.virtual_descriptor_made =
+                    matches!(registers.rsi, F_DUPFD | F_DUPFD_CLOEXEC) && result >= 0;
                 write_all(b"emulate surface=virtual-kernel-fcntl result=");
                 write_i64(result);
                 write_all(b"\n");
@@ -12943,9 +13244,12 @@ fn supervise_native(
                 }
             }
             Action::Mediate if mode == 3 && syscall == 138 => {
-                let virtual_path =
-                    native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
-                        .map(|entry| &entry.path[..entry.path_len]);
+                let virtual_path = native_virtual_kernel_fd(
+                    &virtual_kernel_fds,
+                    virtual_owner,
+                    registers.rdi as i64,
+                )
+                .map(|entry| &entry.path[..entry.path_len]);
                 let mut target = [0u8; NATIVE_PATH_MAX];
                 let target_len = if virtual_path.is_none() {
                     native_fd_instance_target(host_pid, registers.rdi as usize, &mut target)
@@ -13192,7 +13496,7 @@ fn supervise_native(
                     && syscall == 233
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        virtual_owner,
                         registers.rdx as i64,
                     )
                     .is_some()
@@ -13321,7 +13625,7 @@ fn supervise_native(
                         if snapshot.flags() & 0x2_0000_0000 != 0 {
                             let owned = native_virtual_kernel_fd(
                                 &virtual_kernel_fds,
-                                host_pid,
+                                virtual_owner,
                                 snapshot.cgroup() as i64,
                             )
                             .is_some_and(|entry| {
@@ -13802,6 +14106,7 @@ fn native_group_exec_pending(
 /// Release what a task that never runs again still holds: its filesystem
 /// lease, its descriptor barrier, its deferred stop and, unless another task
 /// uses it, its descriptor table. Returns false when the lease was lost.
+#[allow(clippy::too_many_arguments)]
 fn native_release_task(
     slot: usize,
     task: &mut NativeSupervisorTask,
@@ -13810,12 +14115,18 @@ fn native_release_task(
     filesystem_barrier: &mut ginux_fs_policy::namespace_commit::Barrier,
     descriptor_tables: &mut [NativeDescriptorTable; 128],
     socket_objects: &mut [NativeSocketObject; NATIVE_SOCKET_OBJECT_LIMIT],
+    virtual_fds: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
 ) -> bool {
     if !filesystem_barrier.release(slot, task.host_pid, task.filesystem_lease) {
         return false;
     }
     task.filesystem_lease = ginux_fs_policy::namespace_commit::Lease::None;
     task.filesystem_wait = ginux_fs_policy::namespace_commit::Lease::None;
+    let virtual_owner = native_virtual_fd_owner(task.descriptor_table);
+    if task.pending_virtual_duplicate {
+        native_virtual_kernel_settle(virtual_fds, virtual_owner, -EBADF);
+        task.pending_virtual_duplicate = false;
+    }
     if task.descriptor_barrier != usize::MAX {
         let barrier = task.descriptor_barrier;
         if descriptor_tables[barrier].mutation_owner == task.host_pid {
@@ -13833,6 +14144,7 @@ fn native_release_task(
             })
     }) {
         native_socket_release_table(&descriptor_tables[task.descriptor_table], socket_objects);
+        native_virtual_kernel_clear_owner(virtual_fds, virtual_owner);
         descriptor_tables[task.descriptor_table] = EMPTY_NATIVE_DESCRIPTOR_TABLE;
     }
     true
@@ -13960,8 +14272,6 @@ fn virtual_credential_target(current: u32, values: &[u64]) -> Option<u32> {
 /// Where it is applied, a duplicate from a closed source fails with EBADF
 /// first, as on Linux.
 fn native_protected_descriptor_result(syscall: u64, registers: &UserRegs) -> Option<i64> {
-    const FIONCLEX: u32 = 0x5450;
-    const FIOCLEX: u32 = 0x5451;
     let protected = |fd: u64| matches!(fd as u32 as usize, INSTANCE_NULL_FD | INSTANCE_CONSOLE_FD);
     match syscall {
         // dup2 onto itself changes nothing, and dup3 onto itself or with
@@ -16993,12 +17303,13 @@ impl NativeReopen {
 
 fn native_reopen_request(
     host_pid: usize,
+    owner: usize,
     address: usize,
     flags: u64,
     virtual_fds: &[NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
 ) -> Option<NativeReopen> {
     let fd = tracee_reopen_fd_number(host_pid, address)?;
-    if native_virtual_kernel_fd(virtual_fds, host_pid, fd as i64).is_some() {
+    if native_virtual_kernel_fd(virtual_fds, owner, fd as i64).is_some() {
         return None;
     }
     let mut reopen = NativeReopen {

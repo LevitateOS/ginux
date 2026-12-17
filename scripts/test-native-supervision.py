@@ -329,6 +329,52 @@ sys_read = ["/"]
                   "GINUX_FIXTURE: getcwd-short=-34",
                   "GINUX_FIXTURE: getcwd-null=-1"], code, out)
 
+        # A virtual /proc file has a descriptor number like any other file: it
+        # answers for the number until the number is replaced or closed, in
+        # every task that shares the table and in none that has its own, and
+        # what it replaced is closed. The first digit of the pairs is what the
+        # number read before the change, the second what it reads after it:
+        # 0 the null device, 1 and 2 two virtual files, 3 an ordinary file,
+        # 9 a closed number.
+        table_config = work / "table.toml"
+        # The shared network backend lets the workload make AF_UNIX sockets.
+        table_config.write_text(catalog.read_text().replace(
+            '[network]\nbackend = "none"', '[network]\nbackend = "shared"'))
+        if 'backend = "shared"' not in table_config.read_text():
+            raise RuntimeError("descriptor table config not derived")
+        code, out = run(":", table_config, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("descriptor numbers follow the kernel for virtual files",
+              code == 0 and fixture == [
+                  "GINUX_FIXTURE: table-dup2=10",
+                  "GINUX_FIXTURE: table-dup3=10",
+                  "GINUX_FIXTURE: table-child=0",
+                  "GINUX_FIXTURE: table-virtual-onto-virtual=12",
+                  "GINUX_FIXTURE: table-refused-changes=0",
+                  "GINUX_FIXTURE: table-covered-pread=-1",
+                  "GINUX_FIXTURE: table-covered-file=19",
+                  "GINUX_FIXTURE: table-covered-pipe=0",
+                  "GINUX_FIXTURE: table-number-taken-twice=0",
+                  "GINUX_FIXTURE: table-number-given=23",
+                  "GINUX_FIXTURE: table-close-on-exec=1011",
+                  "GINUX_FIXTURE: table-close-range=92",
+                  "GINUX_FIXTURE: table-forked=2111",
+                  "GINUX_FIXTURE: table-shared-process=2029",
+                  "GINUX_FIXTURE: table-shared-thread=3029",
+                  "GINUX_FIXTURE: table-own-thread=111",
+                  "GINUX_FIXTURE: table-unshared-thread=92111",
+                  "GINUX_FIXTURE: table-listed=1",
+                  "GINUX_FIXTURE: table-exec=19990",
+                  "GINUX_FIXTURE: table-exec-status=0"], code, out)
+        # A limit above 10000 lets the kernel reach the virtual files' numbers.
+        code, out = run(":high", table_config, configured_launch=True,
+                        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (20000, 20000)))
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("a replaced virtual file number is an ordinary descriptor",
+              code == 0 and fixture == [
+                  "GINUX_FIXTURE: table-high-dup2=10",
+                  "GINUX_FIXTURE: table-high-fcntl=10"], code, out)
+
         # A thread killed out of a reported ptrace stop by its own group's
         # exit: exit_group SIGKILLs every thread of the group, including one
         # whose stop the supervisor has already been told about and not yet

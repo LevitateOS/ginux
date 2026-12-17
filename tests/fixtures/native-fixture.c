@@ -142,6 +142,52 @@ static int bytes_equal(const char *left, const char *right, word count)
     return 1;
 }
 
+/* What descriptor FD reads from its start, as one digit: 0 an empty file or
+ * the null device, 1 /proc/self/stat, 2 /proc/version, 3 /tmp/table-file,
+ * 9 a closed descriptor, 8 any other error. */
+static long table_state(long fd)
+{
+    char byte = 0;
+    call3(8, fd, 0, 0);
+    long count = call3(0, fd, (word)&byte, 1);
+    if (count <= 0) return count == 0 ? 0 : count == -9 ? 9 : 8;
+    return byte >= '0' && byte <= '9' ? 1 : byte == 'G' ? 2 : 3;
+}
+
+static long table_is_virtual(long fd)
+{
+    char path[48], link[64];
+    return call3(89, (word)fd_path(path, "/proc/self/fd/", fd), (word)link, sizeof link) >= 6
+        && bytes_equal(link, "/proc/", 6);
+}
+
+static volatile long table_stat, table_version, table_null, table_opened, table_seen;
+
+/* Replace 50, put a virtual file on 51 and close 52, in whichever table the
+ * caller has. */
+static void table_change(void)
+{
+    call3(33, table_null, 50, 0);
+    call3(33, table_version, 51, 0);
+    call3(3, 52, 0, 0);
+    table_opened = call3(2, (word)"/proc/version", 0, 0);
+}
+
+/* Leave the shared table, and close 50 in the caller's own one only. */
+static void table_unshare(void)
+{
+    call3(436, 50, 50, 2 /* CLOSE_RANGE_UNSHARE */);
+    table_seen = table_state(50) * 10 + table_state(51);
+}
+
+/* The exit status of a forked or cloned CHILD, or -1. */
+static long table_wait(long child)
+{
+    int status = -1;
+    return child > 0 && call4(61, child, (word)&status, 0, 0) == child && (status & 127) == 0
+        ? status >> 8 : -1;
+}
+
 static volatile long thread_open_result = -1000;
 static volatile long thread_spawn_wait = -1000;
 static volatile long thread_spawn_status = -1;
@@ -5030,6 +5076,213 @@ long native_fixture_main(const word *stack)
                      call3(49, unix_pair[1], (word)&pair_allowed, sizeof pair_allowed));
         print_result("GINUX_FIXTURE: unix-pair-bind-abstract=",
                      call3(49, abstract_pair[0], (word)&unix_abstract, 18));
+        return 0;
+    }
+    case ':': {
+        /* A descriptor number means what the last call that gave it says. A
+         * virtual /proc file never answers for a number that was replaced or
+         * closed since, in any task that shares or inherited the table, and
+         * the file it replaced does not come back. */
+        static char thread_stack[1 << 14] __attribute__((aligned(16)));
+        static char entries[4096], reopened[32];
+        static const struct { unsigned short family; char path[18]; } address = {
+            1 /* AF_UNIX */, "/tmp/table-socket"};
+        static const word signals = 1UL << 40;
+        static volatile int running;
+        int ends[2] = {-1, -1};
+        long refused = 0, in_use = 0, given = 0, child, seen;
+        if (*(const char *)stack[1] == 't') {
+            /* "table-exec": what is left for the program after the exec. */
+            for (seen = 0, child = 50; child < 55; ++child) seen = seen * 10 + table_state(child);
+            print_result("GINUX_FIXTURE: table-exec=", seen);
+            return 0;
+        }
+        long file = call3(2, (word)"/tmp/table-file", 0x242 /* O_RDWR|O_CREAT|O_TRUNC */, 0644);
+        table_stat = call3(2, (word)"/proc/self/stat", 0, 0);
+        table_version = call3(2, (word)"/proc/version", 0, 0);
+        table_null = call3(2, (word)"/dev/null", 0, 0);
+        if (file < 0 || table_stat < 0 || table_version < 0 || table_null < 0
+            || call3(1, file, (word)"file\n", 5) != 5)
+            return 90;
+        if (scenario[1] == 'h') {
+            /* With a high enough limit the kernel gives out the numbers that
+             * the virtual files get, too. */
+            seen = call3(33, table_null, table_stat, 0) == table_stat;
+            print_result("GINUX_FIXTURE: table-high-dup2=",
+                         seen * 10 + table_is_virtual(table_stat));
+            seen = call3(72, table_null, 0 /* F_DUPFD */, table_version);
+            print_result("GINUX_FIXTURE: table-high-fcntl=",
+                         (seen >= table_version) * 10 + table_is_virtual(seen));
+            return 0;
+        }
+
+        /* The shell's `exec < /proc/self/stat`, then `exec < /dev/null`. */
+        call3(33, table_stat, 0, 0);
+        seen = 10 * table_state(0);
+        call3(33, table_null, 0, 0);
+        print_result("GINUX_FIXTURE: table-dup2=", seen + table_state(0));
+        call3(292, table_stat, 0, 0);
+        seen = 10 * table_state(0);
+        call3(292, table_null, 0, 0);
+        print_result("GINUX_FIXTURE: table-dup3=", seen + table_state(0));
+        child = call3(57, 0, 0, 0);
+        if (child == 0) call3(231, table_state(0), 0, 0);
+        print_result("GINUX_FIXTURE: table-child=", table_wait(child));
+
+        /* Virtual onto virtual, onto itself, and calls that fail. */
+        call3(33, table_stat, 50, 0);
+        seen = 10 * table_state(50);
+        call3(33, table_version, 50, 0);
+        print_result("GINUX_FIXTURE: table-virtual-onto-virtual=", seen + table_state(50));
+        refused |= (call3(33, 50, 50, 0) != 50) << 0;
+        refused |= (call3(292, 50, 50, 0) != -22) << 1;
+        refused |= (call3(33, table_stat, table_stat, 0) != table_stat) << 2;
+        refused |= (call3(292, table_stat, table_stat, 0) != -22) << 3;
+        refused |= (call3(33, 900, 50, 0) != -9) << 4;
+        refused |= (call3(292, 900, 50, 0) != -9) << 5;
+        refused |= (call3(292, table_null, 50, 1) != -22) << 6;
+        refused |= (call3(292, table_stat, 50, 1) != -22) << 7;
+        refused |= (call3(33, table_stat, (word)-1, 0) != -9) << 8;
+        refused |= (table_state(50) != 2 || table_state(table_stat) != 1) << 9;
+        print_result("GINUX_FIXTURE: table-refused-changes=", refused);
+
+        /* A virtual file replaces a file and the last write end of a pipe. */
+        call3(33, file, 50, 0);
+        call3(33, table_stat, 50, 0);
+        print_result("GINUX_FIXTURE: table-covered-pread=", call4(17, 50, (word)entries, 5, 0));
+        seen = 10 * table_state(50);
+        call3(3, 50, 0, 0);
+        print_result("GINUX_FIXTURE: table-covered-file=", seen + table_state(50));
+        call3(293, (word)ends, 0x800 /* O_NONBLOCK */, 0);
+        call3(33, table_stat, ends[1], 0);
+        print_result("GINUX_FIXTURE: table-covered-pipe=", call3(0, ends[0], (word)entries, 1));
+        call3(3, ends[1], 0, 0);
+        call3(3, ends[0], 0, 0);
+
+        /* The lowest free number is not given out again while a virtual file
+         * has it, and is an ordinary one when it is given out after that. */
+        long listener = call3(41, 1, 0x801 /* SOCK_STREAM|SOCK_NONBLOCK */, 0);
+        call3(49, listener, (word)&address, sizeof address);
+        call3(50, listener, 8, 0);
+        const word calls[][5] = {
+            {2, (word)"/tmp/table-file"}, {257, (word)-100, (word)"/tmp/table-file"},
+            {2, (word)"/dev/null"}, {2, (word)"/dev/null", 0x80000 /* O_CLOEXEC */},
+            {2, (word)fd_path(reopened, "/dev/fd/", table_null)}, {32, table_null},
+            {72, table_null, 0 /* F_DUPFD */}, {72, table_null, 1030 /* F_DUPFD_CLOEXEC */},
+            {41, 1, 1}, {43, listener},
+            {288, listener}, {213, 1}, {291}, {253}, {294}, {283, 1},
+            {289, (word)-1, (word)&signals, 8}, {290}, {319, (word)"table"},
+            {434, call3(39, 0, 0, 0)}, {22, (word)ends}, {293, (word)ends},
+            {53, 1, 1, 0, (word)ends}};
+        for (word at = 0; at < sizeof calls / sizeof *calls; ++at) {
+            const word *call = calls[at];
+            long free = call3(32, table_null, 0, 0);
+            call3(3, free, 0, 0);
+            call3(33, table_stat, free, 0);
+            for (int round = 0; round < 2; ++round) {
+                int pair = call[0] == 22 || call[0] == 293 || call[0] == 53;
+                long peer = -1;
+                if (call[0] == 43 || call[0] == 288) {
+                    /* Its number is far from the one under test. */
+                    long made = call3(41, 1, 1, 0);
+                    peer = call3(72, made, 0, 100);
+                    call3(3, made, 0, 0);
+                    call3(42, peer, (word)&address, sizeof address);
+                }
+                long result = call4(call[0], call[1], call[2], call[3], call[4]);
+                if (pair && result == 0) result = ends[0];
+                if (round == 0) {
+                    in_use += result == free || result < 0 || !table_is_virtual(free);
+                    if (result != free) call3(3, result, 0, 0);
+                } else {
+                    given += result == free && !table_is_virtual(free);
+                }
+                if (pair) call3(3, ends[1], 0, 0);
+                if (peer >= 0) call3(3, peer, 0, 0);
+                call3(3, free, 0, 0);
+            }
+        }
+        print_result("GINUX_FIXTURE: table-number-taken-twice=", in_use);
+        print_result("GINUX_FIXTURE: table-number-given=", given);
+
+        /* close_range and the close-on-exec flag. */
+        call3(33, table_stat, 50, 0);
+        call3(33, table_version, 51, 0);
+        seen = call3(72, 50, 1 /* F_GETFD */, 0);
+        call3(72, 50, 2 /* F_SETFD */, 1);
+        seen = seen * 10 + call3(72, 50, 1, 0);
+        call3(16, 50, 0x5450 /* FIONCLEX */, 0);
+        seen = seen * 10 + call3(72, 50, 1, 0);
+        call3(436, 50, 50, 4 /* CLOSE_RANGE_CLOEXEC */);
+        seen = seen * 10 + call3(72, 50, 1, 0);
+        call3(16, table_stat, 0x5451 /* FIOCLEX */, 0);
+        print_result("GINUX_FIXTURE: table-close-on-exec=",
+                     seen * 10 + call3(72, table_stat, 1, 0));
+        call3(436, 50, 50, 0);
+        print_result("GINUX_FIXTURE: table-close-range=",
+                     table_state(50) * 10 + table_state(51));
+
+        /* A forked child has its own table; one with CLONE_FILES, a thread
+         * or not, changes ours, also after its end; one without does not. */
+        for (int kind = 0; kind < 5; ++kind) {
+            static const char *const labels[] = {
+                "GINUX_FIXTURE: table-forked=", "GINUX_FIXTURE: table-shared-process=",
+                "GINUX_FIXTURE: table-shared-thread=", "GINUX_FIXTURE: table-own-thread=",
+                "GINUX_FIXTURE: table-unshared-thread="};
+            for (int fd = 50; fd < 53; ++fd) call3(33, table_stat, fd, 0);
+            table_opened = table_seen = -1;
+            if (kind < 2) {
+                child = call5(56, kind ? 0x411 /* CLONE_FILES|SIGCHLD */ : 17, 0, 0, 0, 0);
+                if (child == 0) {
+                    table_change();
+                    call3(231, table_state(50) == 0 && table_state(51) == 2
+                                   && table_state(52) == 9 && table_state(table_opened) == 2, 0, 0);
+                }
+                table_seen = table_wait(child);
+            } else {
+                running = 1;
+                native_thread_run(kind == 3 ? 0x250b00 /* no CLONE_FILES */ : 0x250f00,
+                                  (word)(thread_stack + sizeof thread_stack), (word)&running,
+                                  kind == 4 ? table_unshare : table_change);
+                identity_join_thread(&running);
+                /* The thread's record in the supervisor ends after the join. */
+                call3(57, 0, 0, 0) == 0 ? call3(231, 0, 0, 0) : call4(61, (word)-1, 0, 0, 0);
+            }
+            seen = table_state(50) * 100 + table_state(51) * 10 + table_state(52);
+            if (kind == 2) table_seen = table_state(table_opened);
+            print_result(labels[kind], (table_seen + 1) * 1000 + seen);
+        }
+
+        /* /proc/self/fd names a replaced number once. */
+        call3(33, file, 50, 0);
+        call3(33, table_stat, 50, 0);
+        long directory = call3(2, (word)"/proc/self/fd", 0x10000 /* O_DIRECTORY */, 0);
+        long length = call3(217, directory, (word)entries, sizeof entries);
+        seen = 0;
+        for (long at = 0; at < length; at += *(unsigned short *)(entries + at + 16))
+            seen += bytes_equal(entries + at + 19, "50", 3);
+        print_result("GINUX_FIXTURE: table-listed=", seen);
+
+        /* An exec closes what is marked, with the file below it, and keeps
+         * the rest: 50 is kept, 51 to 53 are marked in three ways, 54 was
+         * replaced by the null device. */
+        char *const program[] = {(char *)"table-exec", 0}, *const environment[] = {0};
+        child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            for (int fd = 51; fd < 54; ++fd) call3(33, file, fd, 0);
+            call3(292, table_stat, 51, 0x80000 /* O_CLOEXEC */);
+            call3(33, table_stat, 52, 0);
+            call3(72, 52, 2 /* F_SETFD */, 1);
+            call3(33, table_stat, 53, 0);
+            call3(436, 53, 53, 4 /* CLOSE_RANGE_CLOEXEC */);
+            call3(33, table_stat, 54, 0);
+            call3(33, table_null, 54, 0);
+            call3(59, (word)"/usr/bin/bash", (word)program, (word)environment);
+            call3(231, 99, 0, 0);
+        }
+        print_result("GINUX_FIXTURE: table-exec-status=", table_wait(child));
+        call3(87, (word)"/tmp/table-file", 0, 0);
+        call3(87, (word)address.path, 0, 0);
         return 0;
     }
     case '9': {
