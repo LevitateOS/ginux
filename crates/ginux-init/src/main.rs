@@ -83,7 +83,7 @@ use crate::supervisor::{
 use crate::supervisor::{
     fault_errno, tracee_memory_in_reach, write_tracee_bytes as write_tracee_bytes_result, EFAULT,
 };
-use crate::supervisor::{PTRACE_EVENT_EXIT, PTRACE_O_TRACEEXIT};
+use crate::supervisor::{PTRACE_EVENT_EXIT, PTRACE_O_TRACEEXIT, SYS_TGKILL};
 use ginux_devices::{
     BlockBackend, DeviceError, DeviceKind, DeviceName, DeviceRegistry, DeviceView, IsolatedNetwork,
     Partition, IOCTL_CONSOLE_GET_SIZE,
@@ -6536,6 +6536,45 @@ fn native_listener_hung_up(listener: usize) -> bool {
     result < 0 || descriptor.revents & 16 != 0
 }
 
+/// A new task whose first stop came before its creator's event, the only report
+/// that names it. The kernel traces it and filters its calls from its creation
+/// on, and the supervisor does not resume it before it is in its table.
+#[derive(Clone, Copy)]
+struct UnclaimedChild {
+    host_pid: usize,
+    /// The slots one of which created it. A creator that is killed before its
+    /// event is reported never names its child.
+    creators: u128,
+}
+
+const EMPTY_UNCLAIMED_CHILD: UnclaimedChild = UnclaimedChild {
+    host_pid: 0,
+    creators: 0,
+};
+
+/// Ends the new tasks that no creator can name any more, as if the creator had
+/// been killed just before it made them. A new thread ends with its group: a
+/// thread is only ever killed with all the threads there are, or by an exec of
+/// another one, which ends them too. A `tgkill` that takes the id for a whole
+/// process therefore finds processes only.
+///
+/// Called before every wait, so a named child has left the list by then.
+fn native_end_unclaimed(unclaimed: &[UnclaimedChild; 16]) {
+    for child in unclaimed {
+        if child.host_pid != 0 && child.creators == 0 {
+            let _ = unsafe { syscall3(SYS_TGKILL, child.host_pid, child.host_pid, SIGKILL) };
+        }
+    }
+}
+
+/// The slot's creation call is over, with its event handled if it had one.
+fn native_retire_creator(slot: usize, creators: &mut u128, unclaimed: &mut [UnclaimedChild; 16]) {
+    *creators &= !(1u128 << slot);
+    for child in unclaimed {
+        child.creators &= !(1u128 << slot);
+    }
+}
+
 fn supervise_native(
     pid: usize,
     instance: &mut Instance,
@@ -6755,7 +6794,10 @@ fn supervise_native(
     let mut virtual_kernel_fds = [EMPTY_VIRTUAL_KERNEL_FD; NATIVE_VIRTUAL_KERNEL_FD_LIMIT];
     let mut virtual_kernel_state = NativeVirtualKernelState::new();
     let mut socket_objects = [EMPTY_SOCKET_OBJECT; NATIVE_SOCKET_OBJECT_LIMIT];
-    let mut pending_child_stops = [0usize; 16];
+    let mut unclaimed = [EMPTY_UNCLAIMED_CHILD; 16];
+    // Task slots inside a call that can create a task, until their next stop
+    // has been handled.
+    let mut creators = 0u128;
     let mut peak_managed_tasks = 1usize;
     let mut yield_broker_pid = 0usize;
     let mut root_console_fds = [0u64; NATIVE_PROC_FD_LIMIT / 64];
@@ -6787,8 +6829,9 @@ fn supervise_native(
     // an exec per child would collide with the previous child's mapping. A task
     // killed in the middle of a replay leaves its mapping in the same way.
     let mut abandoned_path_slots = 0u128;
-    // The same for the network snapshots of killed tasks.
+    // The same for the network and clone snapshots of killed tasks.
     let mut abandoned_network_slots = 0u128;
+    let mut abandoned_clone_slots = 0u128;
     let mut deferred_stops = [0i32; 128];
     // Task slots whose running call or delivered signal can kill other tasks,
     // until their next stop. Such a task may be killed out of the stop that is
@@ -6879,6 +6922,7 @@ fn supervise_native(
         limits: native_default_limits(),
     });
     loop {
+        native_end_unclaimed(&unclaimed);
         if robust_delay == 0 {
             // One part of one list, when nobody else has anything to report
             // or after eight others had their turn.
@@ -6993,10 +7037,12 @@ fn supervise_native(
                 &mut leader,
                 &mut abandoned_path_slots,
                 &mut abandoned_network_slots,
+                &mut abandoned_clone_slots,
             );
             tasks[leader_slot] = None;
             killers.set(killers.get() & !(1u128 << leader_slot));
             robust_exits.remove(leader_slot);
+            native_retire_creator(leader_slot, &mut creators, &mut unclaimed);
             pid_map.remove(former_tid);
             if caller.descriptor_barrier != usize::MAX {
                 descriptor_tables[caller.descriptor_barrier].mutation_owner = host_pid;
@@ -7019,16 +7065,23 @@ fn supervise_native(
                 let _ = crate::supervisor::ptrace(PTRACE_CONT, host_pid, 0, 0);
                 continue;
             }
-            let initial_child_stop = stopped(status) && ((status >> 8) & 0xff) as u8 == 19;
-            let Some(pending_slot) = pending_child_stops.iter_mut().find(|child| **child == 0)
-            else {
-                native_fail(instance, pid, b"pending native child table full");
-            };
-            if initial_child_stop {
-                *pending_slot = host_pid;
+            if !stopped(status) {
+                // Its creator was killed as well, or its event fails below.
+                for child in unclaimed.iter_mut() {
+                    if child.host_pid == host_pid {
+                        *child = EMPTY_UNCLAIMED_CHILD;
+                    }
+                }
                 continue;
             }
-            native_fail(instance, pid, b"unknown native tracee");
+            if ((status >> 8) & 0xff) as u8 != 19 {
+                native_fail(instance, pid, b"unknown native tracee");
+            }
+            let Some(slot) = unclaimed.iter_mut().find(|child| child.host_pid == 0) else {
+                native_fail(instance, pid, b"pending native child table full");
+            };
+            *slot = UnclaimedChild { host_pid, creators };
+            continue;
         };
         let mut task = tasks[task_index].unwrap();
         killers.set(killers.get() & !(1u128 << task_index));
@@ -7045,6 +7098,7 @@ fn supervise_native(
                 task.robust_walk = robust_list::follow(host_pid, task.robust_list);
                 task.robust_list = 0;
             }
+            native_retire_creator(task_index, &mut creators, &mut unclaimed);
             // Its end can kill children that asked for it (PR_SET_PDEATHSIG).
             killers.set(killers.get() | 1u128 << task_index);
             let held = !native_end_task(&mut task);
@@ -7078,6 +7132,7 @@ fn supervise_native(
                 continue;
             }
         }
+        native_retire_creator(task_index, &mut creators, &mut unclaimed);
         if !stopped(status) {
             // A thread killed between the point where its exec took the
             // leader's PID and the exec event ends under that PID. Nothing
@@ -7104,28 +7159,18 @@ fn supervise_native(
                     &mut thread,
                     &mut abandoned_path_slots,
                     &mut abandoned_network_slots,
+                    &mut abandoned_clone_slots,
                 );
+                native_retire_creator(slot, &mut creators, &mut unclaimed);
                 pid_map.remove(thread.host_pid);
                 tasks[slot] = None;
-            }
-            // An exec kills the other threads of its group in the middle of
-            // whatever they were doing, and the address space that holds
-            // their private mappings goes with them.
-            let exec_killed = native_group_exec_pending(&tasks, &processes, task.virtual_id);
-            if task.clone_call.phase != native_clone::Phase::Idle && !exec_killed {
-                // A dead caller cannot finish its private protocol. Terminate
-                // the instance rather than leave a shared-VM snapshot behind.
-                native_fail(
-                    instance,
-                    pid,
-                    b"native clone interrupted during private setup",
-                );
             }
             native_abandon_snapshots(
                 task_index,
                 &mut task,
                 &mut abandoned_path_slots,
                 &mut abandoned_network_slots,
+                &mut abandoned_clone_slots,
             );
             if !native_release_task(
                 task_index,
@@ -7250,7 +7295,17 @@ fn supervise_native(
                 || child_host_pid == 0
                 || exit_code(child_host_pid)
             {
+                // Its child is ended like any other that nobody can name.
+                if native_stop_retired(host_pid, task.virtual_id.pid) {
+                    continue;
+                }
                 native_fail(instance, pid, b"native child event read failed");
+            }
+            // Nothing of the instance can kill a task it does not know yet
+            // without its creator. This one has died and been reaped, so
+            // its end could not be reported to its parent any more.
+            if unsafe { syscall2(SYS_KILL, child_host_pid, 0) } == -ESRCH as isize {
+                native_fail(instance, pid, b"native child ended before its event");
             }
             // Only an entry that carried `CLONE_THREAD` creates a
             // thread-group member; the rest are ordinary processes. A
@@ -7267,6 +7322,9 @@ fn supervise_native(
             } else {
                 let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
                 if ptrace(PTRACE_GETREGS, host_pid, 0, registers.as_mut_ptr() as usize) < 0 {
+                    if native_stop_retired(host_pid, task.virtual_id.pid) {
+                        continue;
+                    }
                     native_fail(instance, pid, b"native child creation read failed");
                 }
                 let registers = unsafe { registers.assume_init() };
@@ -7344,9 +7402,9 @@ fn supervise_native(
             let Some(child_slot) = tasks.iter().position(Option::is_none) else {
                 native_fail(instance, pid, b"native task table full");
             };
-            let pending_child_slot = pending_child_stops
+            let pending_child_slot = unclaimed
                 .iter()
-                .position(|child| *child == child_host_pid);
+                .position(|child| child.host_pid == child_host_pid);
             // Pin this exact host task before it can leave its initial stop.
             // POLLHUP distinguishes final reaping from an exited zombie and
             // remains meaningful even if the numeric host PID is reused.
@@ -7467,7 +7525,7 @@ fn supervise_native(
             });
             peak_managed_tasks = core::cmp::max(peak_managed_tasks, processes.active());
             if let Some(pending_slot) = pending_child_slot {
-                pending_child_stops[pending_slot] = 0;
+                unclaimed[pending_slot] = EMPTY_UNCLAIMED_CHILD;
                 let _ = ptrace(PTRACE_SETOPTIONS, child_host_pid, 0, options);
                 if let Some(child) = tasks[child_slot].as_mut() {
                     native_clone_start_child(child).unwrap_or_else(|| {
@@ -7796,6 +7854,9 @@ fn supervise_native(
             if native_call_kills(syscall) {
                 killers.set(killers.get() | 1u128 << task_index);
             }
+            if matches!(syscall, 56..=58 | 435) {
+                creators |= 1u128 << task_index;
+            }
             entry_registers = Some(registers);
             Some(syscall)
         } else {
@@ -8089,7 +8150,9 @@ fn supervise_native(
             && (task.path_call.phase == native_path::Phase::Map
                 && task.path_call.matches_entry(&registers)
                 || task.network_call.phase == native_network::Phase::Map
-                    && task.network_call.matches_entry(&registers))
+                    && task.network_call.matches_entry(&registers)
+                || task.clone_call.phase == native_clone::Phase::Map
+                    && task.clone_call.matches_entry(&registers))
         {
             // A replace replay runs as a fresh syscall, so it reaches this
             // entry stop (the first map piggybacks on the caller's). Await its
@@ -8433,6 +8496,20 @@ fn supervise_native(
                     }
                     continue;
                 }
+                Phase::Map
+                    if registers.rax as i64 == -EEXIST
+                        && abandoned_clone_slots & (1u128 << task_index) != 0 =>
+                {
+                    task.clone_call.map_replace(&mut registers);
+                    task.awaiting_exit = false;
+                    tasks[task_index] = Some(task);
+                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                        || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
+                    {
+                        native_fail(instance, pid, b"native clone snapshot replace failed");
+                    }
+                    continue;
+                }
                 Phase::Call => {
                     let result = if task.override_exit {
                         task.override_result
@@ -8468,6 +8545,47 @@ fn supervise_native(
                 }
                 _ => {}
             }
+            // The wait may have collected a child that was ended before the
+            // program could know it: its creating thread was killed by an exec
+            // in another one, which goes on with the children. Ask again.
+            const WNOWAIT: u64 = 0x0100_0000;
+            let collected = match task.syscall {
+                61 if registers.rax as i64 > 0 => Some(registers.rax as u32),
+                247 if registers.rax == 0
+                    && task.waitid_info != 0
+                    && registers.r10 & WNOWAIT == 0 =>
+                {
+                    read_tracee_u32(host_pid, task.waitid_info as usize + 16)
+                }
+                _ => None,
+            };
+            if collected.is_some_and(|child| {
+                child != 0
+                    && !tasks
+                        .iter()
+                        .flatten()
+                        .any(|candidate| candidate.host_pid == child as usize)
+            }) {
+                if task.syscall == 247 {
+                    registers.rsi = task.waitid_selector;
+                }
+                if task.translated_rdi != 0 {
+                    registers.rdi = task.translated_rdi;
+                }
+                registers.rax = task.syscall;
+                registers.rip -= 2;
+                task.translated_rdi = 0;
+                task.waitid_info = 0;
+                task.awaiting_exit = false;
+                task.override_exit = false;
+                tasks[task_index] = Some(task);
+                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                    || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
+                {
+                    native_fail(instance, pid, b"native wait continuation failed");
+                }
+                continue;
+            }
             if task.syscall == 247 && registers.rax as i64 == 0 && task.waitid_info != 0 {
                 let address = task.waitid_info as usize + 16;
                 let translated = match read_tracee_u32(host_pid, address) {
@@ -8491,7 +8609,6 @@ fn supervise_native(
             // return a host PID that no longer has a managed translation.
             // A wait4 that cannot store its status or rusage has reaped the
             // child too, and does not say which.
-            const WNOWAIT: u64 = 0x0100_0000;
             if (task.syscall == 247 && registers.r10 & WNOWAIT == 0)
                 || (task.syscall == 61 && registers.rax as i64 == -EFAULT)
             {
@@ -14258,30 +14375,6 @@ fn native_group_thread(
     })
 }
 
-/// Whether another thread in the group of `thread` is inside an exec. Linux
-/// kills the rest of the group only once that exec can no longer return. The
-/// host runs an exec as the call phase of its path replay; in the phases
-/// around it `syscall` can still name an earlier, failed exec.
-fn native_group_exec_pending(
-    tasks: &[Option<NativeSupervisorTask>; 128],
-    processes: &ProcessTable<128>,
-    thread: TaskId,
-) -> bool {
-    let Ok(view) = processes.view(thread) else {
-        return false;
-    };
-    tasks.iter().flatten().any(|other| {
-        other.virtual_id != thread
-            && other.tracing
-            && other.awaiting_exit
-            && other.syscall == 59
-            && other.path_call.phase == native_path::Phase::Call
-            && processes
-                .view(other.virtual_id)
-                .is_ok_and(|other_view| other_view.tgid == view.tgid)
-    })
-}
-
 /// Drop the private snapshots of a task that died in the middle of a replay.
 /// They go away with the address space. Where another task still uses that
 /// space they stay there, read-only and in the reserved range, until the
@@ -14291,6 +14384,7 @@ fn native_abandon_snapshots(
     task: &mut NativeSupervisorTask,
     paths: &mut u128,
     networks: &mut u128,
+    clones: &mut u128,
 ) {
     if task.path_call.phase != native_path::Phase::Idle {
         *paths |= 1u128 << task.path_snapshot_slot;
@@ -14299,6 +14393,10 @@ fn native_abandon_snapshots(
     if task.network_call.phase != native_network::Phase::Idle {
         *networks |= 1u128 << slot;
         task.network_call = native_network::Pending::empty();
+    }
+    if task.clone_call.phase != native_clone::Phase::Idle {
+        *clones |= 1u128 << slot;
+        task.clone_call = native_clone::Pending::empty();
     }
 }
 
@@ -14354,13 +14452,17 @@ fn native_clone_start_child(task: &mut NativeSupervisorTask) -> Option<()> {
         return Some(());
     }
     let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
-    if ptrace(
+    let read = ptrace(
         PTRACE_GETREGS,
         task.host_pid,
         0,
         registers.as_mut_ptr() as usize,
-    ) < 0
-    {
+    );
+    if read == -ESRCH as isize {
+        // Killed in its first stop: it never runs.
+        return Some(());
+    }
+    if read < 0 {
         return None;
     }
     let mut registers = unsafe { registers.assume_init() };

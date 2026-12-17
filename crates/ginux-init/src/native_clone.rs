@@ -120,6 +120,12 @@ impl Pending {
         // path can map into the reserved range; the mapping is born read-only.
         set_call(regs, 9, [self.address, PAGE, 1, 0x100022, u64::MAX, 0]);
     }
+    /// Map over the snapshot that a killed task left in this slot. Only a
+    /// program file that loads into the reserved range could have anything else
+    /// there.
+    pub fn map_replace(&self, regs: &mut UserRegs) {
+        self.replay(regs, 9, [self.address, PAGE, 1, 0x32, u64::MAX, 0]);
+    }
     pub fn mapped(&mut self, pid: usize, regs: &mut UserRegs) -> Result<(), MapError> {
         if regs.rax != self.address {
             return Err(MapError::Elsewhere(regs.rax));
@@ -178,6 +184,7 @@ impl Pending {
         regs.rip == self.rip
             && match self.phase {
                 Phase::Call => regs.orig_rax == 435 && regs.rdi == self.address && regs.rsi == 88,
+                Phase::Map => regs.orig_rax == 9 && regs.rdi == self.address,
                 Phase::Unmap => regs.orig_rax == 11 && regs.rdi == self.address && regs.rsi == PAGE,
                 _ => false,
             }

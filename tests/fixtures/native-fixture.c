@@ -1244,32 +1244,38 @@ static void thread_exec_again(void)
     call3(59, (word)argv[0], (word)argv, 0);
 }
 
-static void thread_exec_busy(void)
+static void thread_exec_open(void)
 {
-    for (;;) call3(39, 0, 0, 0);
+    for (;;) call3(3, call3(2, (word)"/scenario", 0, 0), 0, 0);
 }
 
-/* Programs of four threads, ROUNDS times: the main thread waits, one makes
- * calls all the time, one sleeps, and one execs. FLAGS says what they share.
- * Returns how often the exec's program ended as it should and a directory
- * could be made and removed here afterwards. */
-static long thread_exec_rounds(word flags, long rounds)
+/* Programs of five threads, ROUNDS times: the main thread waits, one opens a
+ * file again and again, one sleeps, and one or two exec. FLAGS says what they
+ * share. Returns how often the exec's program ended as it should and a
+ * directory could be made and removed here afterwards. With KILLED the whole
+ * process is killed at some moment, and only the directory counts. */
+static long thread_exec_rounds(word flags, int killed, long rounds)
 {
     /* Thread N starts at the end of stack N - 1. */
-    static char stacks[4][8192] __attribute__((aligned(16)));
+    static char stacks[5][8192] __attribute__((aligned(16)));
     static volatile long unused;
     long good = 0;
     for (long round = 0; round < rounds; ++round) {
         int status = 0;
         long child = call3(57, 0, 0, 0);
         if (child == 0) {
-            native_thread_run(flags, (word)stacks[1], 0, thread_exec_busy);
+            native_thread_run(flags, (word)stacks[1], 0, thread_exec_open);
             native_thread_call(flags, (word)stacks[2], 34 /* pause */, 0, 0, &unused);
             native_thread_run(flags, (word)stacks[3], 0, thread_exec_again);
+            if (round % 2) native_thread_run(flags, (word)stacks[4], 0, thread_exec_again);
             for (;;) call3(34, 0, 0, 0);
         }
+        if (killed) {
+            for (volatile long spin = 0; spin < round % 40 * 20000; ++spin) {}
+            call3(62, child, 9, 0);
+        }
         if (call4(61, child, (word)&status, 0, 0) != child) break;
-        good += status == 9 << 8 && call3(83, (word)"/tmp/thread-exec-free", 0755, 0) == 0
+        good += (killed || status == 9 << 8) && call3(83, (word)"/tmp/thread-exec-free", 0755, 0) == 0
                 && call3(84, (word)"/tmp/thread-exec-free", 0, 0) == 0;
     }
     return good;
@@ -1935,6 +1941,58 @@ static int kill_send(struct kill_task *task)
     return call3(46, kill_socket, (word)&message, 0) == -107 /* ENOTCONN */;
 }
 
+static void kill_nothing(void *argument)
+{
+    (void)argument;
+}
+
+static int kill_clone_thread(struct kill_task *task)
+{
+    task->joined = 1;
+    long thread = robust_thread_run(JOINED_THREAD, (word)(task->inner + sizeof task->inner),
+                                    &task->unused, &task->joined, kill_nothing, 0);
+    return thread > 0 && wait_changed(&task->joined, 1);
+}
+
+static int kill_clone3_thread(struct kill_task *task)
+{
+    static volatile long go = 1;
+    volatile long alive = 0;
+    struct {
+        word flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls,
+            set_tid, set_tid_size, cgroup;
+    } arguments = {.flags = JOINED_THREAD, .child_tid = (word)&task->joined,
+                   .parent_tid = (word)&task->unused, .stack = (word)task->inner,
+                   .stack_size = sizeof task->inner};
+    task->joined = 1;
+    long thread = native_clone3_thread_hold(&arguments, sizeof arguments, &go, 0, &alive);
+    return thread > 0 && wait_changed(&task->joined, 1) && alive == 1;
+}
+
+static int kill_fork(struct kill_task *task)
+{
+    (void)task;
+    long child = call3(57, 0, 0, 0);
+    if (child == 0) call3(231, 0, 0, 0);
+    return reaped_with(child, 0);
+}
+
+static int kill_clone3(struct kill_task *task)
+{
+    word arguments[11] = {[4] = 17 /* exit_signal */};
+    (void)task;
+    long child = call3(435, (word)arguments, sizeof arguments, 0);
+    if (child == 0) call3(231, 0, 0, 0);
+    return reaped_with(child, 0);
+}
+
+static int kill_vfork(struct kill_task *task)
+{
+    long child = robust_thread_run(0x4111, (word)(task->inner + sizeof task->inner), 0, 0,
+                                   kill_nothing, 0);
+    return reaped_with(child, 0);
+}
+
 static void kill_loop(void *argument)
 {
     struct kill_task *task = argument;
@@ -2043,6 +2101,17 @@ long native_fixture_main(const word *stack)
         if (*marker == 0 && *argument == 0) {
             robust_query_none(0);
             return !robust_none;
+        }
+        argument = (const char *)stack[2];
+        marker = "reap-all";
+        while (*marker && *argument == *marker) ++argument, ++marker;
+        if (*marker == 0 && *argument == 0) {
+            int information[32] = {0};
+            long waited = call5(247, 0 /* P_ALL */, 0, (word)information, 4 /* WEXITED */, 0);
+            if (waited != 0 && waited != -10) return 2;
+            while ((waited = call4(61, (word)-1, 0, 0, 0)) > 0)
+                ;
+            return waited != -10 /* ECHILD */;
         }
         /* "robust-exec": take the robust lock in the memory open on
          * descriptor 200 and end, owning it. */
@@ -6289,9 +6358,11 @@ long native_fixture_main(const word *stack)
         if (*argument == 'h') return 9;
         if (scenario[1] == 'r') {
             print_result("GINUX_FIXTURE: thread-exec-shared-table=",
-                         thread_exec_rounds(0x50f00, 140));
+                         thread_exec_rounds(0x50f00, 0, 140));
             print_result("GINUX_FIXTURE: thread-exec-own-table=",
-                         thread_exec_rounds(0x50b00, 140));
+                         thread_exec_rounds(0x50b00, 0, 140));
+            print_result("GINUX_FIXTURE: thread-exec-killed=",
+                         thread_exec_rounds(0x50f00, 1, 80) + thread_exec_rounds(0x50b00, 1, 80));
             return 0;
         }
         if (*argument == 'a') {
@@ -6445,6 +6516,36 @@ long native_fixture_main(const word *stack)
         const char which = scenario[1];
         if (which == 'o') kill_rounds("open", kill_open, 40);
         if (which == 'm') kill_rounds("sendmsg", kill_send, 40);
+        if (which == 't') kill_rounds("clone-thread", kill_clone_thread, 40);
+        if (which == '3') kill_rounds("clone3-thread", kill_clone3_thread, 40);
+        if (which == 'f') kill_rounds("fork", kill_fork, 40);
+        if (which == 'c') kill_rounds("clone3", kill_clone3, 40);
+        if (which == 'v') kill_rounds("vfork", kill_vfork, 40);
+        if (which == 'x') {
+            /* An exec ends the other threads one by one, while they create
+             * processes. The new program has whatever children were made.
+             * Threads with descriptors of their own do not hold the exec up
+             * while they are inside a fork. */
+            static struct kill_task busy[2];
+            long waited = 0;
+            for (int round = 0; round < 60; ++round) {
+                long child = call3(57, 0, 0, 0);
+                if (child == 0) {
+                    char *const program[] = {(char *)"/usr/bin/bash", (char *)"reap-all", 0};
+                    for (int at = 0; at < 2; ++at) {
+                        busy[at].call = at ? kill_fork : kill_clone3;
+                        robust_thread_run(0x10b00, (word)(busy[at].stack + sizeof busy[at].stack),
+                                          0, 0, kill_loop, &busy[at]);
+                    }
+                    wait_changed(&busy[round % 2].ready, 0);
+                    kill_delay(round);
+                    call3(59, (word)program[0], (word)program, 0);
+                    call3(231, 1, 0, 0);
+                }
+                waited += reaped_with(child, 0);
+            }
+            print_result("GINUX_FIXTURE: exec-among-forks=", waited);
+        }
         print_result("GINUX_FIXTURE: fork-after=", hidden_fork_round());
         return 0;
     }

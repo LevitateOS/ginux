@@ -1183,11 +1183,15 @@ The native runtime reserves `0x600000000000` through `0x600000080000` for
 transient clone snapshots (one 4 KiB page per active task slot, within existing
 memory and task limits). Workloads cannot map, discard, move or change
 permissions in this range. Parent and child remove their snapshots before
-returning to workload code. A pre-existing mapping is never overwritten;
-allocation errors propagate. Death during the private protocol fails the
-instance closed so a shared address space cannot retain a stale snapshot,
-except when an exec in the same thread group caused it, since that address
-space goes with it.
+returning to workload code. A mapping that is already there is not overwritten;
+allocation errors propagate. Once a task was killed during this protocol, its
+snapshot can stay in a shared address space, read-only and unused. So the next
+task with the same slot replaces whatever is mapped at that page.
+
+A creator can also be killed after the kernel made its child and before Ginux
+learns of it. The child is traced and its calls are filtered from its creation
+on. A new process that nobody can name any more is ended, as if its creator had
+been killed just before the call; a new thread ends with its process.
 Ginux copies the caller's structure with the host's `process_vm_readv`, and
 through ptrace where the kernel refuses that call, as it does for a program that
 cleared its dumpable flag or runs a file it may not read. If the structure

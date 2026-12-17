@@ -673,14 +673,16 @@ sys_read = ["/"]
               and (root / "tmp/thread-exec-child").is_dir()
               and (root / "tmp/thread-exec-init").is_dir()
               and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
-        # The same in many processes one after another, with a busy thread,
-        # with and without a common descriptor table. More rounds than there
-        # are task slots show that nothing of the old threads stays behind.
+        # The same in many processes one after another, with threads that are
+        # busy or exec too, with and without a common descriptor table, and
+        # with the process killed at any moment. More rounds than there are
+        # task slots show that nothing of the old threads stays behind.
         code, out = run(">rounds-of-thread-exec", configured)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("threads exec in many processes", code == 0 and fixture == [
             "GINUX_FIXTURE: thread-exec-shared-table=140",
-            "GINUX_FIXTURE: thread-exec-own-table=140"]
+            "GINUX_FIXTURE: thread-exec-own-table=140",
+            "GINUX_FIXTURE: thread-exec-killed=160"]
               and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
 
         code, out = run("ysinfo")
@@ -1984,7 +1986,9 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # A program that ends while one of its tasks is inside a call the
         # supervisor runs in several steps does not end the instance, and
         # what it leaves in a shared address space disturbs nobody.
-        for case, call in (("o", "open"), ("m", "sendmsg")):
+        for case, call in (("o", "open"), ("m", "sendmsg"), ("t", "clone-thread"),
+                           ("3", "clone3-thread"), ("f", "fork"), ("c", "clone3"),
+                           ("v", "vfork")):
             code, out = run(f",{case}", hidden_config, configured_launch=True)
             fixture_lines = [line for line in out.splitlines()
                              if line.startswith("GINUX_FIXTURE: ")]
@@ -1994,6 +1998,11 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                         for what in ("killed-in", "killed-in-shared", "right-after")),
                       "GINUX_FIXTURE: fork-after=1"]
                   and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
+        code, out = run(",x", hidden_config, configured_launch=True)
+        fixture_lines = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("an exec ends threads that are creating processes", code == 0
+              and fixture_lines == ["GINUX_FIXTURE: exec-among-forks=60",
+                                    "GINUX_FIXTURE: fork-after=1"], code, out)
 
         # The source address of an instance is set through a duplicate of the
         # program's socket, which the kernel refuses as well: the send fails
