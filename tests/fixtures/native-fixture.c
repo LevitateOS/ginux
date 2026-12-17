@@ -1446,6 +1446,337 @@ static void hidden_calls(const char *path)
     print_result("GINUX_FIXTURE: hidden-recvmsg-empty=", hidden_message(47, pair[1], 0, 0, 0));
 }
 
+/* Calls whose result another thread takes away while they run: it unmaps the
+ * page of the result, hides the memory of the program, or ends it. The thread
+ * has a descriptor table of its own, because Ginux holds the stops of those
+ * that share the table of a pipe2 or recvmsg until that call is over. */
+
+enum { RACE_ROUNDS = 200, RACE_SPINS = 1 << 27 };
+static char *race_page;
+static volatile int race_round, race_done, race_cell;
+static volatile long race_started;
+
+static void short_sleep(long milliseconds)
+{
+    const word time[2] = {0, milliseconds * 1000000};
+    call4(230, 1 /* CLOCK_MONOTONIC */, 0, (word)time, 0);
+}
+
+static void race_spin(volatile int *value, int until)
+{
+    for (long spins = 0; *value != until && spins < RACE_SPINS; ++spins)
+        __asm__ volatile("pause");
+}
+
+/* Start work() in a thread of its own descriptor table. */
+static long race_thread(void (*work)(void))
+{
+    static char stack[8192] __attribute__((aligned(16)));
+    hidden_thread_work = work;
+    race_cell = -1;
+    /* VM|FS|SIGHAND|THREAD|SYSVSEM|PARENT_SETTID|CHILD_CLEARTID */
+    return native_hidden_clone(56, 0x350b00, (word)(stack + sizeof stack), (word)&race_cell,
+                               (word)&race_cell, 0);
+}
+
+static void race_join(void)
+{
+    const word timeout[2] = {1, 0};
+    for (int tid, tries = 0; (tid = race_cell) != 0 && tries < 5; ++tries)
+        call4(202, (word)&race_cell, 0 /* FUTEX_WAIT */, (word)tid, (word)timeout);
+}
+
+static void race_unmap(void)
+{
+    for (int round = 1; round <= RACE_ROUNDS; ++round) {
+        race_spin(&race_round, round);
+        for (int delay = round % 50 * 20; delay; --delay) __asm__ volatile("pause");
+        call3(11, (word)race_page, 4096, 0);
+        race_done = round;
+    }
+}
+
+static void race_hide(void)
+{
+    short_sleep(100);
+    call3(157, 4 /* PR_SET_DUMPABLE */, 0, 0);
+}
+
+static void race_unmap_later(void)
+{
+    short_sleep(100);
+    call3(11, (word)race_page, 4096, 0);
+}
+
+static word race_stat[18];
+static long race_file;
+static void race_stat_loop(void)
+{
+    race_started = 1;
+    for (int at = 0; at < 100000; ++at) call3(5, race_file, (word)race_stat, 0);
+}
+
+static void race_map(int protection)
+{
+    race_page = (char *)call6(9, (word)race_page, 4096, protection,
+                              race_page ? 0x32 /* PRIVATE|ANONYMOUS|FIXED */ : 0x22, (word)-1, 0);
+}
+
+struct race_message { word name, name_length, vector, count, control, control_length, flags; };
+
+/* A call that stores its result at `result`, of which the kernel writes the
+ * first bytes named here: its return value is 1 for a right result. */
+static long race_call(char which, char *result, const int *sockets, int *fault)
+{
+    static unsigned length;
+    static char byte;
+    static word vector[2];
+    int *value = (int *)result;
+    long child, answer;
+    *fault = 0;
+    switch (which) {
+    case 'p':
+        answer = call3(293, (word)result, 0, 0);
+        break;
+    case 'w':
+    case 'i':
+        child = call3(57, 0, 0, 0);
+        if (child == 0) call3(231, 7, 0, 0);
+        answer = which == 'w' ? call4(61, child, (word)result, 0, 0) - child
+                              : call5(247, 1, child, (word)result, 4 /* WEXITED */, 0);
+        if (answer + (which == 'w' ? child : 0) == -14) answer = -14;
+        /* The child is reaped in any case. */
+        if (call4(61, child, 0, 0, 0) != -10) return -2;
+        break;
+    case 'g':
+        length = 4;
+        answer = call3(51, sockets[0], (word)result, (word)&length);
+        break;
+    case 'c':
+        length = 12;
+        answer = call5(55, sockets[0], 1, 17 /* SO_PEERCRED */, (word)result, (word)&length);
+        break;
+    case 's':
+        answer = call3(5, race_file, (word)result, 0);
+        break;
+    default: {
+        struct race_message *message = (struct race_message *)result;
+        vector[0] = (word)&byte;
+        vector[1] = 1;
+        message->vector = (word)vector;
+        message->count = 1;
+        call3(1, sockets[1], (word)"m", 1);
+        race_round = race_round + 1;
+        answer = call3(47, sockets[0], (word)result, 0) - 1;
+        if (answer + 1 == -14) answer = -14;
+    }
+    }
+    *fault = answer == -14;
+    if (answer) return answer;
+    if (race_round) return 1;
+    switch (which) {
+    case 'p': return call3(3, value[0], 0, 0) == 0 && call3(3, value[1], 0, 0) == 0;
+    case 'w': return value[0] == 7 << 8;
+    case 'g': return (unsigned)value[0] == 0xa1460002 /* port 18081 */;
+    case 'c': return value[0] == call3(39, 0, 0, 0);
+    }
+    return 1;
+}
+
+/* First the result at the very end of a mapping, then rounds in which the
+ * thread unmaps the page at about the time the call returns. */
+static long race_unmapped_result(char which)
+{
+    int sockets[2] = {-1, -1}, fault;
+    long edge = 1;
+    const word size = which == 'p' ? 8 : which == 'c' ? 12 : 4;
+    if (which == 'g') {
+        struct { unsigned short family, port; unsigned address, zero[2]; } name = {
+            2, 0xa146 /* 18081 */, 0, {0, 0}};
+        sockets[0] = (int)call3(41, 2, 2, 0);
+        if (call3(49, sockets[0], (word)&name, sizeof name)) return -1;
+    } else {
+        call4(53, 1, 1, 0, (word)sockets);
+    }
+    if (which == 'p' || which == 'w' || which == 'g' || which == 'c')
+        edge = race_call(which, hidden_page_end() - size, sockets, &fault);
+    print_result("GINUX_FIXTURE: page-end-result=", edge);
+    race_map(3);
+    if (race_thread(race_unmap) <= 0) return -2;
+    long right = 0;
+    for (int round = 1; round <= RACE_ROUNDS; ++round) {
+        race_map(3);
+        if (which != 'r') race_round = round;
+        long result = race_call(which, race_page, sockets, &fault);
+        right += result == 1 || fault;
+        race_spin(&race_done, round);
+    }
+    race_join();
+    return right;
+}
+
+/* Receive a descriptor from a program outside the instance while the header of
+ * the message is read-only ('o'), or is unmapped ('u') or hidden ('h') by a
+ * thread during the call. Print the answer and whether the descriptor is
+ * there. The peer answers 'p' with a byte, 'r' with a byte and a descriptor,
+ * and 'l' likewise a little later. */
+static long race_receive(char which)
+{
+    static const struct { unsigned short family; char path[108]; } server = {
+        1 /* AF_UNIX */, "/tmp/late-rights.sock"};
+    static char byte, control[24] __attribute__((aligned(8)));
+    static word vector[2] = {0, 1};
+    const long peer = call3(41, 1, 1 /* SOCK_STREAM */, 0);
+    if (call3(42, peer, (word)&server, sizeof server)) return 1;
+    const long next = call3(32, 0, 0, 0);
+    call3(3, next, 0, 0);
+    vector[0] = (word)&byte;
+    race_map(3);
+    struct race_message *message = (struct race_message *)race_page;
+    message->vector = (word)vector;
+    message->count = 1;
+    message->control = (word)control;
+    message->control_length = sizeof control;
+    if (which == 'o') {
+        /* A wrong address is a plain EFAULT, and so is a message without
+         * descriptors, whatever the unused buffer for them holds. */
+        for (word at = 0; at < sizeof control; ++at) control[at] = 0x55;
+        call3(10, (word)race_page, 4096, 1 /* PROT_READ */);
+        print_result("GINUX_FIXTURE: no-header=", call3(47, peer, 8, 0));
+        call3(1, peer, (word)"p", 1);
+        print_result("GINUX_FIXTURE: read-only-header=", call3(47, peer, (word)message, 0));
+        call3(1, peer, (word)"r", 1);
+    } else {
+        if (race_thread(which == 'u' ? race_unmap_later : race_hide) <= 0) return 2;
+        call3(1, peer, (word)"l", 1);
+    }
+    print_result("GINUX_FIXTURE: passed-descriptor=", call3(47, peer, (word)message, 0));
+    print_result("GINUX_FIXTURE: descriptor-there=", call3(72, next, 1 /* F_GETFD */, 0) >= 0);
+    if (which != 'o') race_join();
+    return 0;
+}
+
+/* wait4 with a status word while a thread hides the memory of the program. */
+static long race_hidden_wait(void)
+{
+    int status = -1;
+    long child = call3(57, 0, 0, 0);
+    if (child == 0) {
+        short_sleep(300);
+        call3(231, 7, 0, 0);
+    }
+    if (race_thread(race_hide) <= 0) return 1;
+    long waited = call4(61, child, (word)&status, 0, 0);
+    race_join();
+    print_result("GINUX_FIXTURE: hidden-wait=", waited == child ? status : waited);
+    return 0;
+}
+
+static long race_process(long (*work)(char), char which)
+{
+    int status = -1;
+    long child = call3(57, 0, 0, 0);
+    if (child == 0) call3(231, work(which), 0, 0);
+    long waited = call4(61, child, (word)&status, 0, 0);
+    return waited == child ? status : waited;
+}
+
+static long race_unmapped_message(char which)
+{
+    return race_unmapped_result(which) != RACE_ROUNDS;
+}
+
+static long race_killed(char which)
+{
+    (void)which;
+    race_started = 0;
+    race_thread(race_stat_loop);
+    for (long spins = 0; !race_started && spins < RACE_SPINS; ++spins) __asm__ volatile("pause");
+    return 0;
+}
+
+static void race_toggle(void)
+{
+    for (int at = 0; at < 100000 && !race_done; ++at) call3(157, 4, at & 1, 0);
+}
+
+/* Calls that Ginux copies at their start and replays from a page of its own,
+ * while a thread hides and shows the memory of the program: each does its work
+ * or answers EFAULT. The path under /proc may also get EACCES, as for any
+ * hidden program, or ENOENT when it can no longer be recognized. */
+static long race_replays(char which)
+{
+    char name[64];
+    int pair[2], lengths = 0;
+    char byte = 0;
+    word vector[2] = {(word)&byte, 1};
+    struct { struct race_message message; word length; } messages[2] = {
+        {{0, 0, (word)vector, 1, 0, 0, 0}, 0}, {{0, 0, (word)vector, 1, 0, 0, 0}, 0}};
+    long right = 0;
+    (void)which;
+    call4(53, 1, 1, 0, (word)pair);
+    fd_path(name, "/proc/self/fd/", (word)race_file);
+    if (race_thread(race_toggle) <= 0) return 1;
+    for (int round = 0; round < RACE_ROUNDS; ++round) {
+        long opened = call3(2, (word)"/large", 0, 0);
+        long reopened = call3(2, (word)name, 0, 0);
+        long child = call3(57, 0, 0, 0);
+        if (child == 0) call3(231, 0, 0, 0);
+        long reaped = child > 0 ? call4(61, child, 0, 0, 0) : child;
+        long sent = call4(307, pair[0], (word)messages, 2, 0x40 /* MSG_DONTWAIT */);
+        for (long left = sent; left > 0; --left) lengths += call3(0, pair[1], (word)&byte, 1);
+        right += (opened >= 0 || opened == -14)
+            && (reopened >= 0 || reopened == -14 || reopened == -13 || reopened == -2)
+            && reaped == child && (child > 0 || child == -14) && (sent > 0 || sent == -14);
+        if (opened >= 0) call3(3, opened, 0, 0);
+        if (reopened >= 0) call3(3, reopened, 0, 0);
+    }
+    race_done = 1;
+    race_join();
+    return right != RACE_ROUNDS;
+}
+
+static long race_wait(char which)
+{
+    (void)which;
+    return race_hidden_wait();
+}
+
+static long race_main(char which)
+{
+    race_file = call3(2, (word)"/large", 0, 0);
+    if (which == 'f') {
+        /* More children than Ginux has task slots, each reaped by a wait4
+         * that cannot store the status. */
+        long reaped = 0;
+        for (int round = 0; round < 140; ++round) {
+            long child = call3(57, 0, 0, 0);
+            if (child == 0) call3(231, 0, 0, 0);
+            reaped += call4(61, child, 8, 0, 0) == -14 && call4(61, child, 0, 0, 0) == -10;
+        }
+        print_result("GINUX_FIXTURE: reaped-unseen=", reaped);
+    } else if (which == 'k') {
+        long ended = 0;
+        for (int round = 0; round < 1000; ++round) ended += race_process(race_killed, which) == 0;
+        print_result("GINUX_FIXTURE: ended-during-call=", ended);
+    } else if (which == 'h') {
+        print_result("GINUX_FIXTURE: wait-end=", race_process(race_wait, which));
+        print_result("GINUX_FIXTURE: receiver-end=", race_process(race_receive, which));
+    } else if (which == 't') {
+        print_result("GINUX_FIXTURE: replays-end=", race_process(race_replays, which));
+    } else if (which == 'o' || which == 'u') {
+        print_result("GINUX_FIXTURE: receiver-end=", race_process(race_receive, which));
+    } else if (which == 'r') {
+        /* Ends by itself, or is ended because nobody can tell what it got. */
+        long status = race_process(race_unmapped_message, which);
+        print_result("GINUX_FIXTURE: receiver-end=", status == 0 || status == 9);
+    } else {
+        print_result("GINUX_FIXTURE: right-rounds=", race_unmapped_result(which));
+    }
+    print_result("GINUX_FIXTURE: fork-after=", hidden_fork_round());
+    return 0;
+}
+
 long native_fixture_main(const word *stack)
 {
     /* A posix-spawn-loop child execs this fixture as /usr/bin/bash with this
@@ -5213,7 +5544,9 @@ long native_fixture_main(const word *stack)
          * end, 's' does so and sends to the network, 'x' runs a program file of
          * mode 0111. The process that started them stays ordinary and checks
          * that it is still treated so. With 't' nothing is hidden: worker
-         * threads send to the network. */
+         * threads send to the network. 'm' takes the result of a call away
+         * while it runs; a third letter names the case (see race_main). */
+        if (scenario[1] == 'm') return race_main(scenario[2]);
         if (scenario[1] == 't') {
             source_socket = call3(41, 2, 2, 0);
             source_connect = source_address = -1000;

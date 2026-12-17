@@ -88,6 +88,15 @@ use, because a waiting task keeps its place there. For an execve only the first
 four locks of the list are handled; a program that holds more than that when it
 execs leaves the others locked.
 
+Receiving a descriptor in an `SCM_RIGHTS` message is refused after the fact: the
+kernel has installed it when recvmsg or recvmmsg returns, and Ginux closes it
+and fails the call. A call that failed with `EFAULT` while the kernel stored the
+message header, or whose message went out of reach, no longer leaves a
+descriptor behind unnoticed: the program is ended. But received descriptors are
+not refused in every case. The check relies on reading the message in the
+program's memory, which the program can arrange or change so that a descriptor
+is missed; a program outside the instance has to send the file.
+
 ## Trusted and excluded components
 
 The Host kernel and ptrace implementation, CPU and hardware, boot chain,

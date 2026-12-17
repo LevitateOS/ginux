@@ -6,7 +6,9 @@
 //! bounded sendmsg calls because Linux writes `msg_len` into the caller's
 //! array.
 
-use crate::supervisor::{poke_tracee_bytes, read_tracee_memory, UserRegs, EFAULT, EINVAL, EPERM};
+use crate::supervisor::{
+    poke_replay_bytes, poke_tracee_bytes, read_tracee_memory, UserRegs, EFAULT, EINVAL, EPERM,
+};
 
 const BASE: u64 = 0x6100_0000_0000;
 const SNAPSHOT_SIZE: usize = 16 * 1024;
@@ -73,7 +75,7 @@ pub struct ReceivedRights {
 }
 
 impl ReceivedRights {
-    const fn empty() -> Self {
+    pub const fn empty() -> Self {
         Self {
             fds: [-1; MAX_RECEIVED_RIGHTS],
             count: 0,
@@ -445,21 +447,29 @@ impl Pending {
         if regs.rax != self.address {
             return Err(regs.rax as i64);
         }
-        poke_tracee_bytes(pid, self.address as usize, &buffer.bytes[..buffer.used])?;
+        poke_replay_bytes(pid, self.address as usize, &buffer.bytes[..buffer.used])?;
         self.phase = Phase::Call;
         self.replay_current(regs);
         Ok(())
     }
 
     pub fn completed_call(&mut self, pid: usize, regs: &mut UserRegs) -> Result<bool, i64> {
-        let result = regs.rax as i64;
+        let mut result = regs.rax as i64;
         if self.original_syscall == SYS_SENDMMSG && result >= 0 {
             let length = u32::try_from(result).map_err(|_| -EINVAL)?;
-            poke_tracee_bytes(
+            if poke_tracee_bytes(
                 pid,
                 self.message_output[self.current] as usize,
                 &length.to_ne_bytes(),
-            )?;
+            )
+            .is_err()
+            {
+                // Like Linux: a message whose length cannot be stored ends
+                // the call and is not counted.
+                result = -EFAULT;
+            }
+        }
+        if self.original_syscall == SYS_SENDMMSG && result >= 0 {
             self.current += 1;
             if self.current < self.message_count {
                 self.replay_current(regs);
@@ -477,7 +487,7 @@ impl Pending {
         Ok(true)
     }
 
-    fn unmap(&mut self, regs: &mut UserRegs, result: i64) {
+    pub fn unmap(&mut self, regs: &mut UserRegs, result: i64) {
         self.result = result;
         self.phase = Phase::Unmap;
         self.replay(regs, 11, [self.address, SNAPSHOT_SIZE as u64, 0, 0, 0, 0]);
@@ -616,6 +626,33 @@ pub fn recvmsg_scm_rights(pid: usize, address: u64) -> Result<ReceivedRights, i6
     let mut rights = ReceivedRights::empty();
     append_received_rights(pid, address, &mut rights)?;
     Ok(rights)
+}
+
+/// Whether the message of a recvmsg or recvmmsg that answered `EFAULT` shows
+/// received descriptors or can no longer be read. The kernel installs them,
+/// then stores the rest of the message header and answers `EFAULT` when it
+/// cannot: the header is read-only or gone by then. It writes the control
+/// messages from the start of their buffer, so what follows the first invalid
+/// one is the caller's own content. This believes the program's memory: a
+/// message that is arranged or changed to show no descriptor is not found.
+pub fn faulted_call_may_hold_rights(pid: usize, address: u64) -> bool {
+    let mut buffer = Buffer::empty();
+    let Ok(header) = buffer.copy_from_tracee(pid, address, 56, 8) else {
+        return true;
+    };
+    let pointer = buffer.read_u64(header + 32) as usize;
+    let length = (buffer.read_u64(header + 40) as usize).min(MAX_CONTROL);
+    if pointer == 0 || length == 0 {
+        return false;
+    }
+    let mut control = [0u8; MAX_CONTROL];
+    let Ok(count) = usize::try_from(read_tracee_memory(pid, pointer, &mut control[..length]))
+    else {
+        return true;
+    };
+    let mut rights = ReceivedRights::empty();
+    let _ = append_ancillary_rights(&control[..count], &mut rights);
+    rights.count != 0
 }
 
 pub fn recvmmsg_scm_rights(pid: usize, address: u64, count: u64) -> Result<ReceivedRights, i64> {

@@ -5,7 +5,7 @@
 //! Policy and the host kernel therefore consume the same bounded bytes even
 //! when another task shares the caller's address space.
 
-use crate::supervisor::{poke_tracee_bytes, ptrace, UserRegs, EFAULT, EINVAL, PTRACE_PEEKDATA};
+use crate::supervisor::{poke_replay_bytes, ptrace, UserRegs, EFAULT, EINVAL, PTRACE_PEEKDATA};
 
 const BASE: u64 = 0x6200_0000_0000;
 const SNAPSHOT_SIZE: usize = 16 * 1024;
@@ -163,7 +163,7 @@ impl Pending {
         if regs.rax != self.address {
             return Err(regs.rax as i64);
         }
-        poke_tracee_bytes(pid, self.address as usize, &buffer.bytes[..buffer.used])?;
+        poke_replay_bytes(pid, self.address as usize, &buffer.bytes[..buffer.used])?;
         self.phase = Phase::Call;
         set_replay(regs, self.rip, self.syscall, self.replay);
         Ok(())
@@ -226,12 +226,16 @@ impl Pending {
             return Err(-7);
         }
         let address = self.address + TRANSLATED_STRING_OFFSET as u64;
-        poke_tracee_bytes(pid, address as usize, bytes)?;
+        poke_replay_bytes(pid, address as usize, bytes)?;
         self.replay[argument] = address;
         let mut args = arguments(regs);
         args[argument] = address;
         set_call(regs, self.syscall, args);
         Ok(())
+    }
+
+    pub fn syscall(&self) -> u64 {
+        self.syscall
     }
 
     pub fn unmap(&mut self, regs: &mut UserRegs, result: i64) {

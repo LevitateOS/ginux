@@ -1853,14 +1853,18 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         unprivileged.write_text(deny_config.read_text().replace(
             'control = "paranoid"', 'control = "selective"'))
         (root / "scenario").write_text("#r")
-        proc = subprocess.run(
-            ["setpriv", "--bounding-set", "-sys_ptrace", "--inh-caps", "-sys_ptrace",
-             str(work / "ginux"), "native", str(unprivileged), str(root), "configured"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
-        code, out = proc.returncode, (proc.stdout + proc.stderr).decode(errors="replace")
+
+        def run_unprivileged():
+            proc = subprocess.run(
+                ["setpriv", "--bounding-set", "-sys_ptrace", "--inh-caps", "-sys_ptrace",
+                 str(work / "ginux"), "native", str(unprivileged), str(root), "configured"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            return proc.returncode, (proc.stdout + proc.stderr).decode(errors="replace")
+
+        code, out = run_unprivileged()
         fixture_lines = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
-        refused = {"clone-thread": 13, "waitid-pid": 0, "robust-thread": 0, "robust-child": 0,
-                   "robust-killed": 0, "unix-listen": -22}
+        refused = {"fork": 0, "clone-thread": 13, "waitid-pid": 0, "robust-thread": 0,
+                   "robust-child": 0, "robust-killed": 0, "pipe": 0, "unix-listen": -22}
         check("a hidden program out of reach gets errors and the instance lives", code == 0
               and fixture_lines == first + hidden_lines(
                   ("prctl", 0), ("dumpable", 0),
@@ -1870,6 +1874,97 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                   ("still-dumpable", 0), ("end", 0)) + ordinary
               and out.count("GINUX_NATIVE_PROCESS_AUDIT: tid store fault") == 4
               and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
+
+        # One program never ends the instance by taking the result of its own
+        # call away: the result lies at the end of a mapping, or a thread
+        # unmaps it, hides it or ends the program at that moment. The call
+        # answers what Linux would, or EFAULT when Ginux cannot translate the
+        # result. Every case ends with an ordinary fork.
+        alive = "GINUX_FIXTURE: fork-after=1"
+        for case, name, config in (
+                ("p", "pipe2", deny_config), ("w", "wait4", deny_config),
+                ("i", "waitid", deny_config), ("g", "getsockname", alias_config),
+                ("c", "SO_PEERCRED", deny_config), ("s", "fstat", deny_config)):
+            code, out = run(f"#m{case}", config, configured_launch=True)
+            fixture_lines = [line for line in out.splitlines()
+                             if line.startswith("GINUX_FIXTURE: ")]
+            check(f"a result of {name} taken away ends nothing", code == 0 and fixture_lines == [
+                "GINUX_FIXTURE: page-end-result=1", "GINUX_FIXTURE: right-rounds=200", alive],
+                code, out)
+        for case, name, expected in (
+                ("r", "a message taken away ends at most its reader",
+                 ["page-end-result=1", "receiver-end=1"]),
+                ("f", "children reaped by a failed wait4 free their slots",
+                 ["reaped-unseen=140"]),
+                ("k", "a program ended during its calls ends nothing else",
+                 ["ended-during-call=1000"])):
+            code, out = run(f"#m{case}", deny_config, configured_launch=True)
+            fixture_lines = [line for line in out.splitlines()
+                             if line.startswith("GINUX_FIXTURE: ")]
+            check(name, code == 0 and fixture_lines == [
+                f"GINUX_FIXTURE: {line}" for line in expected] + [alive], code, out)
+
+        # A descriptor from outside is closed again in these cases, also when
+        # the program hid its memory meanwhile. Where the kernel installed it
+        # and then could not store the message header, or where the message
+        # went out of reach, the program ends, and only that one.
+        late_path = root / "tmp/late-rights.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as late_server:
+            late_server.bind(str(late_path))
+            late_path.chmod(0o777)
+            late_server.listen(4)
+            late_server.settimeout(10)
+
+            def send_late():
+                try:
+                    connection, _ = late_server.accept()
+                    with connection:
+                        connection.settimeout(10)
+                        while request := connection.recv(1):
+                            if request == b"l":
+                                time.sleep(0.3)
+                            if request == b"p":
+                                connection.send(b"p")
+                            else:
+                                socket.send_fds(connection, [b"r"], [0])
+                except OSError:
+                    pass  # The receiver was ended.
+
+            ended = ["receiver-end=9"]
+            for case, name, unprivileged_run, expected in (
+                    ("h", "hidden meanwhile is closed", False,
+                     ["hidden-wait=1792", "wait-end=0", "passed-descriptor=-1",
+                      "descriptor-there=0", "receiver-end=0"]),
+                    ("h", "hidden for good ends the receiver", True,
+                     ["hidden-wait=1792", "wait-end=0"] + ended),
+                    ("o", "with a read-only header ends the receiver", False,
+                     ["no-header=-14", "read-only-header=-14"] + ended),
+                    ("u", "with an unmapped header ends the receiver", False, ended)):
+                sender = threading.Thread(target=send_late)
+                sender.start()
+                try:
+                    if unprivileged_run:
+                        (root / "scenario").write_text(f"#m{case}")
+                        code, out = run_unprivileged()
+                    else:
+                        code, out = run(f"#m{case}", deny_config, configured_launch=True)
+                finally:
+                    sender.join(timeout=12)
+                fixture_lines = [line for line in out.splitlines()
+                                 if line.startswith("GINUX_FIXTURE: ")]
+                check(f"a received descriptor {name}", code == 0 and not sender.is_alive()
+                      and fixture_lines == [f"GINUX_FIXTURE: {line}" for line in expected]
+                      + [alive]
+                      and out.count("action=kill reason=received-descriptors-out-of-reach")
+                      == (expected[-1:] == ended), code, out)
+
+        # Calls that are replayed from a copy answer EFAULT when the program
+        # is out of reach before the copy is in place.
+        (root / "scenario").write_text("#mt")
+        code, out = run_unprivileged()
+        fixture_lines = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("a program that hides during a replayed call ends nothing", code == 0
+              and fixture_lines == ["GINUX_FIXTURE: replays-end=0", alive], code, out)
     print("test-native-supervision: PASS")
 
 

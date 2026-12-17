@@ -60,6 +60,7 @@ pub const PTRACE_SETREGS: usize = 13;
 pub const PTRACE_SYSCALL: usize = 24;
 pub const PTRACE_SYSEMU: usize = 31;
 pub const PTRACE_SETOPTIONS: usize = 0x4200;
+pub const PTRACE_SETSIGMASK: usize = 0x420b;
 pub const PTRACE_GETEVENTMSG: usize = 0x4201;
 pub const PTRACE_O_TRACESYSGOOD: usize = 1;
 pub const PTRACE_O_TRACEFORK: usize = 1 << 1;
@@ -341,7 +342,12 @@ pub fn ptrace(request: usize, pid: usize, addr: usize, data: usize) -> isize {
     if result == -ESRCH as isize
         && matches!(
             request,
-            PTRACE_CONT | PTRACE_SYSCALL | PTRACE_SETREGS | PTRACE_POKEDATA | PTRACE_POKETEXT
+            PTRACE_CONT
+                | PTRACE_SYSCALL
+                | PTRACE_SETREGS
+                | PTRACE_POKEDATA
+                | PTRACE_POKETEXT
+                | PTRACE_SETSIGMASK
         )
     {
         // One write to the supervisor's diagnostics stream (stderr, like the
@@ -559,7 +565,7 @@ fn ptrace_word(address: usize) -> usize {
 
 /// Read `output.len()` bytes of tracee memory with `PTRACE_PEEKDATA`, which
 /// ignores page protections. The result is that of [`read_tracee_memory`].
-fn peek_tracee_bytes(pid: usize, address: usize, output: &mut [u8]) -> i64 {
+pub fn peek_tracee_bytes(pid: usize, address: usize, output: &mut [u8]) -> i64 {
     let mut index = 0;
     while index < output.len() {
         let Some(current) = address.checked_add(index) else {
@@ -590,6 +596,18 @@ pub fn poke_tracee_bytes(pid: usize, address: usize, bytes: &[u8]) -> Result<(),
     }
 }
 
+/// [`poke_tracee_bytes`] into a page Ginux mapped to replay a call from. A task
+/// killed out of its stop never runs that call: as for every request that only
+/// changes a stopped task (see [`ptrace`]), the write is reported as accepted.
+/// The page is there, so any other failure means that the program hid its
+/// memory from a trace without `CAP_SYS_PTRACE`: `EFAULT`.
+pub fn poke_replay_bytes(pid: usize, address: usize, bytes: &[u8]) -> Result<(), i64> {
+    poke_tracee_bytes(pid, address, bytes).or_else(|error| match -error {
+        ESRCH => Ok(()),
+        _ => Err(fault_errno(error)),
+    })
+}
+
 /// [`poke_tracee_bytes`] with the number of bytes written before the first
 /// failure, and its errno or 0.
 ///
@@ -612,9 +630,11 @@ fn poke_tracee_prefix(pid: usize, address: usize, bytes: &[u8]) -> (usize, i64) 
         let lane = current - start;
         let count = (8 - lane).min(bytes.len() - index);
         let mut word = 0usize;
-        let result = ptrace(PTRACE_PEEKDATA, pid, start, &mut word as *mut _ as usize);
-        if result < 0 {
-            return (index, result as i64);
+        if count < 8 {
+            let result = ptrace(PTRACE_PEEKDATA, pid, start, &mut word as *mut _ as usize);
+            if result < 0 {
+                return (index, result as i64);
+            }
         }
         let mut lanes = word.to_ne_bytes();
         lanes[lane..lane + count].copy_from_slice(&bytes[index..index + count]);

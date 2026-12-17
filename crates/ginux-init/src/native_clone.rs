@@ -1,6 +1,6 @@
 //! Native clone3 argument ownership. The host reads only a private read-only
 //! anonymous snapshot, never a validated-then-reused caller structure.
-use crate::supervisor::{poke_tracee_bytes, read_tracee_memory, UserRegs, EFAULT, EINVAL};
+use crate::supervisor::{poke_replay_bytes, read_tracee_memory, UserRegs, EFAULT, EINVAL};
 
 const BASE: u64 = 0x6000_0000_0000;
 const PAGE: u64 = 4096;
@@ -126,7 +126,7 @@ impl Pending {
         }
         // ptrace intentionally writes this supervisor-owned, read-only page.
         // No process_vm_writev fallback or caller-memory write is involved.
-        poke_tracee_bytes(pid, self.address as usize, &self.args).map_err(MapError::Write)?;
+        poke_replay_bytes(pid, self.address as usize, &self.args).map_err(MapError::Write)?;
         self.phase = Phase::Call;
         self.replay(
             regs,

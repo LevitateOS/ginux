@@ -84,7 +84,7 @@ virtual-object, and instance limits remain enforced.
 | FS-007 | Two-path policy checks both endpoints and parents; mutations take an exclusive lease. | FS-T02, FS-T03 |
 | FS-008 | Follow and no-follow forms have separate inventory semantics and resolver tests. | FS-T01, FS-T03 |
 | FS-009 | Descriptor routes require the current instance, lifetime, table generation, and API-equivalent rights; mutation is serialized. | FS-T04, FS-T06 |
-| FS-010 | Launch closes inherited descriptors; imports, `SCM_RIGHTS`, pidfd import, and proc-fd reopening are mediated or denied. | native supervision; FS-T04, FS-T05 |
+| FS-010 | Launch closes inherited descriptors; imports, sending `SCM_RIGHTS`, pidfd import, and proc-fd reopening are mediated or denied. A received `SCM_RIGHTS` descriptor is closed as far as the message in the program's memory still shows it ([limits](security-boundary.md)). | native supervision; FS-T04, FS-T05 |
 | FS-011 | chdir/fchdir serialize filesystem context; fork/clone descriptor inheritance and exec cleanup remain supervised. | process/native tests; FS-T04, FS-T08 |
 | FS-012 | Proc/sys are synthetic; magic-link and opaque-handle transitions are virtualized or denied without host paths. | kernel-view tests; FS-T05 |
 | FS-013 | Device and mount identity is typed; privileged namespace and alias interfaces are virtualized or explicitly denied. | device/kernel-view tests; FS-T05 |

@@ -136,7 +136,6 @@ const MS_REC: u64 = 16384;
 const CLOCK_REALTIME: usize = 0;
 const GINUX_ABI_RELEASE: &[u8] = b"6.12.0-ginux-abi1";
 const GINUX_VERSION: &str = concat!("Ginux userspace kernel ", env!("CARGO_PKG_VERSION"));
-const PTRACE_POKEDATA: usize = 5;
 const PTRACE_PEEKDATA: usize = 2;
 const SYS_IOCTL_HOST: usize = 16;
 const TIOCSCTTY: u64 = 0x540e;
@@ -2771,6 +2770,45 @@ fn native_publish_tid(host_pid: usize, user_tid: usize, tid: u32, cell: &[u8]) {
     }
 }
 
+/// Answer a call with `EFAULT` because its result, which names things of the
+/// host, could not be translated: while the call ran, another thread unmapped
+/// the buffer or hid the memory. The caller must not take the host's values
+/// for its own. Nothing Ginux recorded depends on them.
+fn native_result_out_of_reach(host_pid: usize, registers: &mut UserRegs) -> bool {
+    write_all(b"GINUX_NATIVE_PROCESS_AUDIT: result out of reach syscall=");
+    write_u64(registers.orig_rax);
+    write_all(b" result=-");
+    write_u64(EFAULT as u64);
+    write_all(b"\n");
+    registers.rax = (-EFAULT) as u64;
+    ptrace(PTRACE_SETREGS, host_pid, 0, registers as *const _ as usize) >= 0
+}
+
+/// Turn the replayed call at its entry stop into an `EFAULT`: the program hid
+/// its memory since the call was read, so its translated path cannot be put
+/// into the replay's own mapping.
+fn native_refuse_replay(task: &mut NativeSupervisorTask, registers: &mut UserRegs) {
+    registers.orig_rax = u64::MAX;
+    task.override_exit = true;
+    task.override_result = -EFAULT;
+}
+
+/// End the program of `task` and every other one that shares its descriptor
+/// table. Their children and the rest of the instance go on.
+fn native_end_descriptor_holders(
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    task: NativeSupervisorTask,
+) {
+    write_all(b"GINUX_NATIVE_PROCESS_AUDIT: action=kill reason=received-descriptors-out-of-reach virtual-pid=");
+    write_u64(task.virtual_id.pid as u64);
+    write_all(b"\n");
+    for holder in tasks.iter().flatten() {
+        if holder.tracing && holder.descriptor_table == task.descriptor_table {
+            let _ = unsafe { syscall2(SYS_KILL, holder.host_pid, SIGKILL) };
+        }
+    }
+}
+
 fn process_native_fail(instance: &mut Instance, _root_pid: usize, reason: &[u8]) -> ! {
     // Every caller runs after PTRACE_SETOPTIONS set PTRACE_O_EXITKILL, which
     // fork, vfork and clone children inherit, so the exit below kills every
@@ -3619,7 +3657,6 @@ struct NativeSupervisorTask {
     pending_mountinfo_open: bool,
     mountinfo_fd: i64,
     pending_recvmsg: usize,
-    pending_recvmsg_count: u32,
     scm_rights_cleanup: NativeScmRightsCleanup,
     pending_peercred: usize,
     // The result buffer of an admitted stat-family call whose owner is
@@ -3632,7 +3669,6 @@ struct NativeSupervisorTask {
     close_range_split: NativeCloseRangeSplit,
     syscall: u64,
     translated_rdi: u64,
-    wait_status: u64,
     waitid_info: u64,
     waitid_selector: u64,
     initial_stop_pending: bool,
@@ -3694,9 +3730,8 @@ const EMPTY_REPLAY_SIGNAL_MASK: NativeReplaySignalMask = NativeReplaySignalMask 
 };
 
 fn native_signal_mask_set(host_pid: usize, mask: u64) -> bool {
-    const PTRACE_SETSIGMASK: usize = 0x420b;
     ptrace(
-        PTRACE_SETSIGMASK,
+        supervisor::PTRACE_SETSIGMASK,
         host_pid,
         core::mem::size_of_val(&mask),
         &mask as *const _ as usize,
@@ -3705,13 +3740,14 @@ fn native_signal_mask_set(host_pid: usize, mask: u64) -> bool {
 
 fn native_signal_mask_get_and_block(host_pid: usize, caller: &mut u64) -> bool {
     const PTRACE_GETSIGMASK: usize = 0x420a;
-    if ptrace(
+    let read = ptrace(
         PTRACE_GETSIGMASK,
         host_pid,
         core::mem::size_of_val(caller),
         caller as *mut _ as usize,
-    ) < 0
-    {
+    );
+    // A task killed out of its stop needs no mask: it never runs again.
+    if read < 0 && read != -ESRCH as isize {
         return false;
     }
     native_signal_mask_set(host_pid, u64::MAX)
@@ -6674,7 +6710,6 @@ fn supervise_native(
         pending_mountinfo_open: false,
         mountinfo_fd: -1,
         pending_recvmsg: 0,
-        pending_recvmsg_count: 0,
         scm_rights_cleanup: EMPTY_SCM_RIGHTS_CLEANUP,
         pending_peercred: 0,
         pending_stat: 0,
@@ -6684,7 +6719,6 @@ fn supervise_native(
         close_range_split: NativeCloseRangeSplit::IDLE,
         syscall: 0,
         translated_rdi: 0,
-        wait_status: 0,
         waitid_info: 0,
         waitid_selector: 0,
         initial_stop_pending: false,
@@ -7246,7 +7280,6 @@ fn supervise_native(
                 pending_mountinfo_open: false,
                 mountinfo_fd: task.mountinfo_fd,
                 pending_recvmsg: 0,
-                pending_recvmsg_count: 0,
                 scm_rights_cleanup: EMPTY_SCM_RIGHTS_CLEANUP,
                 pending_peercred: 0,
                 pending_stat: 0,
@@ -7256,7 +7289,6 @@ fn supervise_native(
                 close_range_split: NativeCloseRangeSplit::IDLE,
                 syscall: 0,
                 translated_rdi: 0,
-                wait_status: 0,
                 waitid_info: 0,
                 waitid_selector: 0,
                 initial_stop_pending: pending_child_slot.is_none(),
@@ -8018,11 +8050,28 @@ fn supervise_native(
         {
             use native_path::Phase;
             match task.path_call.phase {
-                Phase::Map => {
+                Phase::Map if registers.rax as i64 >= 0 || registers.rax as i64 == -EEXIST => {
                     if let Err(error) =
                         task.path_call
                             .mapped(host_pid, &path_buffers[task_index], &mut registers)
                     {
+                        if error == -EFAULT {
+                            // Hidden since its path was read: the call never
+                            // runs and only the mapping is taken down.
+                            task.syscall = task.path_call.syscall();
+                            task.path_call.unmap(&mut registers, -EFAULT);
+                            sequence += 1;
+                            line(b"emulate surface=immutable-filesystem-path result=-14");
+                            task.awaiting_exit = false;
+                            tasks[task_index] = Some(task);
+                            if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize)
+                                < 0
+                                || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
+                            {
+                                native_fail(instance, pid, b"native path cleanup start failed");
+                            }
+                            continue;
+                        }
                         if error != -EEXIST
                             || abandoned_path_slots & (1u128 << task.path_snapshot_slot) == 0
                         {
@@ -8075,8 +8124,15 @@ fn supervise_native(
                     }
                     continue;
                 }
-                Phase::Unmap => {
-                    if registers.rax as i64 != 0 {
+                Phase::Map | Phase::Unmap => {
+                    if task.path_call.phase == Phase::Map {
+                        // The program has no room for the mapping; the call
+                        // never runs.
+                        task.syscall = task.path_call.syscall();
+                        task.path_call.result = registers.rax as i64;
+                        sequence += 1;
+                        line(b"emulate surface=immutable-filesystem-path result=unmapped");
+                    } else if registers.rax as i64 != 0 {
                         native_fail(instance, pid, b"native path snapshot cleanup failed");
                     }
                     let _reissued = task.path_call.restore(&mut registers);
@@ -8098,11 +8154,21 @@ fn supervise_native(
             use native_network::Phase;
             match task.network_call.phase {
                 Phase::Map if registers.rax as i64 >= 0 => {
-                    task.network_call
-                        .mapped(host_pid, &network_buffers[task_index], &mut registers)
-                        .unwrap_or_else(|_| {
+                    match task.network_call.mapped(
+                        host_pid,
+                        &network_buffers[task_index],
+                        &mut registers,
+                    ) {
+                        Ok(()) => {}
+                        // Hidden since its arguments were read: the call never
+                        // runs and only the mapping is taken down.
+                        Err(error) if error == -EFAULT => {
+                            task.network_call.unmap(&mut registers, -EFAULT)
+                        }
+                        Err(_) => {
                             native_fail(instance, pid, b"native network snapshot write failed")
-                        });
+                        }
+                    }
                     task.awaiting_exit = false;
                     tasks[task_index] = Some(task);
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
@@ -8155,6 +8221,11 @@ fn supervise_native(
                     task.clone_call
                         .mapped(host_pid, &mut registers)
                         .unwrap_or_else(|error| match error {
+                            // Hidden since its arguments were read: the call
+                            // never runs and only the mapping is taken down.
+                            native_clone::MapError::Write(errno) if errno == -EFAULT => {
+                                task.clone_call.unmap(&mut registers, -EFAULT)
+                            }
                             native_clone::MapError::Write(errno) => native_fail_number(
                                 instance,
                                 pid,
@@ -8213,44 +8284,32 @@ fn supervise_native(
                 _ => {}
             }
             if task.syscall == 247 && registers.rax as i64 == 0 && task.waitid_info != 0 {
-                let mut identity = 0u64;
-                if ptrace(
-                    PTRACE_PEEKDATA,
-                    host_pid,
-                    task.waitid_info as usize + 16,
-                    &mut identity as *mut _ as usize,
-                ) < 0
-                {
-                    native_fail(instance, pid, b"native waitid result read failed");
-                }
-                let waited_host = identity as u32 as usize;
-                if waited_host != 0 {
-                    let Some(waited_task) = tasks
+                let address = task.waitid_info as usize + 16;
+                let translated = match read_tracee_u32(host_pid, address) {
+                    Some(0) => true, // WNOHANG and no child
+                    Some(waited_host) => tasks
                         .iter()
                         .flatten()
-                        .find(|candidate| candidate.host_pid == waited_host)
-                        .copied()
-                    else {
-                        native_fail(instance, pid, b"native waitid result unknown");
-                    };
-                    let translated =
-                        (identity & !u32::MAX as u64) | u64::from(waited_task.virtual_id.pid);
-                    if ptrace(
-                        PTRACE_POKEDATA,
-                        host_pid,
-                        task.waitid_info as usize + 16,
-                        translated as usize,
-                    ) < 0
-                    {
-                        native_fail(instance, pid, b"native waitid result translation failed");
-                    }
+                        .find(|candidate| candidate.host_pid == waited_host as usize)
+                        .is_some_and(|waited| {
+                            let virtual_pid = waited.virtual_id.pid.to_ne_bytes();
+                            write_tracee_bytes(host_pid, address, &virtual_pid)
+                        }),
+                    None => false,
+                };
+                if !translated && !native_result_out_of_reach(host_pid, &mut registers) {
+                    native_fail(instance, pid, b"native waitid result override failed");
                 }
             }
             // WNOWAIT intentionally leaves a waitable child behind. Retiring
             // its virtual identity after the peek makes the following reap
             // return a host PID that no longer has a managed translation.
+            // A wait4 that cannot store its status or rusage has reaped the
+            // child too, and does not say which.
             const WNOWAIT: u64 = 0x0100_0000;
-            if task.syscall == 247 && registers.r10 & WNOWAIT == 0 {
+            if (task.syscall == 247 && registers.r10 & WNOWAIT == 0)
+                || (task.syscall == 61 && registers.rax as i64 == -EFAULT)
+            {
                 for slot in 0..tasks.len() {
                     let Some(child) = tasks[slot] else {
                         continue;
@@ -8305,15 +8364,13 @@ fn supervise_native(
                 else {
                     native_fail(instance, pid, b"native wait result unknown");
                 };
-                let wait_status = if task.wait_status == 0 {
-                    0
-                } else {
-                    read_tracee_u32(host_pid, task.wait_status as usize).unwrap_or_else(|| {
-                        native_fail(instance, pid, b"native wait status read failed")
-                    })
-                };
-                let child_state_only =
-                    waited_task.job_stopped || wait_status & 0xff == 0x7f || wait_status == 0xffff;
+                // Whether the child is gone or only stopped or continued is
+                // asked of the kernel: the status word is the program's own
+                // memory, which another thread may have changed or unmapped.
+                let child_state_only = !native_pidfd_reaped(waited_task.lifetime_pidfd)
+                    .unwrap_or_else(|| {
+                        native_fail(instance, pid, b"native child lifetime check failed")
+                    });
                 if !child_state_only
                     && !native_retire_credential(
                         waited_task,
@@ -8588,27 +8645,49 @@ fn supervise_native(
                 }
                 task.pending_cgroup_procs_open = false;
             }
+            // A result the program took out of reach before it was translated.
+            let mut out_of_reach = false;
             if task.pending_recvmsg != 0 {
-                if registers.rax as i64 >= 0 {
-                    let received = if task.syscall == 47 {
-                        native_network::recvmsg_scm_rights(host_pid, task.pending_recvmsg as u64)
-                    } else if task.syscall == 299
-                        && registers.rax <= u64::from(task.pending_recvmsg_count)
-                    {
-                        native_network::recvmmsg_scm_rights(
-                            host_pid,
-                            task.pending_recvmsg as u64,
-                            registers.rax,
-                        )
+                let result = registers.rax as i64;
+                // Only an AF_UNIX socket, which an untracked one may be,
+                // carries descriptors.
+                let may_carry_rights = matches!(
+                    native_socket_family(table, &socket_objects, registers.rdi),
+                    Some(1) | None
+                );
+                let received = if result == -EFAULT {
+                    if native_network::faulted_call_may_hold_rights(
+                        host_pid,
+                        task.pending_recvmsg as u64,
+                    ) {
+                        Err(-EFAULT)
                     } else {
-                        Err(-EINVAL)
+                        Ok(native_network::ReceivedRights::empty())
                     }
-                    .unwrap_or_else(|_| {
-                        native_fail(instance, pid, b"native SCM_RIGHTS result invalid")
-                    });
+                } else if result < 0 {
+                    Ok(native_network::ReceivedRights::empty())
+                } else if task.syscall == 47 {
+                    native_network::recvmsg_scm_rights(host_pid, task.pending_recvmsg as u64)
+                } else {
+                    native_network::recvmmsg_scm_rights(
+                        host_pid,
+                        task.pending_recvmsg as u64,
+                        registers.rax,
+                    )
+                };
+                if received.is_err() && may_carry_rights {
+                    // The program may hold descriptors nobody judged, under
+                    // numbers it took out of reach. They cannot be closed, so
+                    // it ends, with whoever shares its descriptor table. The
+                    // kill itself takes it out of this stop; a resume could
+                    // take it past its exit stop unseen.
+                    native_end_descriptor_holders(&tasks, task);
+                    tasks[task_index] = Some(task);
+                    continue;
+                }
+                if let Ok(received) = received {
                     if received.count != 0 {
                         task.pending_recvmsg = 0;
-                        task.pending_recvmsg_count = 0;
                         task.scm_rights_cleanup = NativeScmRightsCleanup {
                             active: true,
                             fds: received.fds,
@@ -8671,14 +8750,9 @@ fn supervise_native(
                         &processes,
                     )
                 {
-                    native_fail(
-                        instance,
-                        pid,
-                        b"native recvmsg credential translation failed",
-                    );
+                    out_of_reach = true;
                 }
                 task.pending_recvmsg = 0;
-                task.pending_recvmsg_count = 0;
             }
             if task.pending_peercred != 0 {
                 if registers.rax as i64 == 0
@@ -8691,7 +8765,7 @@ fn supervise_native(
                         &processes,
                     )
                 {
-                    native_fail(instance, pid, b"native peer credential translation failed");
+                    out_of_reach = true;
                 }
                 task.pending_peercred = 0;
             }
@@ -8707,7 +8781,7 @@ fn supervise_native(
                         tracee_host_owner,
                         (view.credentials.uid, view.credentials.gid),
                     ) {
-                        native_fail(instance, pid, b"native stat identity translation failed");
+                        out_of_reach = true;
                     }
                 }
                 task.pending_stat = 0;
@@ -8772,22 +8846,11 @@ fn supervise_native(
                         .and_then(|object| socket_objects.get(object))
                         .map_or(0, |object| object.internal_port);
                 if internal_port != 0 {
-                    let mut word = 0u64;
-                    if ptrace(
-                        PTRACE_PEEKDATA,
+                    out_of_reach |= !write_tracee_bytes(
                         host_pid,
-                        task.pending_getsockname,
-                        &mut word as *mut _ as usize,
-                    ) < 0
-                        || ptrace(
-                            PTRACE_POKEDATA,
-                            host_pid,
-                            task.pending_getsockname,
-                            native_sockaddr_with_port(word, internal_port) as usize,
-                        ) < 0
-                    {
-                        native_fail(instance, pid, b"native getsockname translation failed");
-                    }
+                        task.pending_getsockname + 2,
+                        &internal_port.to_be_bytes(),
+                    );
                 }
                 task.pending_getsockname = 0;
             }
@@ -8797,18 +8860,26 @@ fn supervise_native(
             {
                 let read_fd = read_tracee_u32(host_pid, task.pipefd_address);
                 let write_fd = read_tracee_u32(host_pid, task.pipefd_address + 4);
-                let Some((read_fd, write_fd)) = read_fd.zip(write_fd) else {
-                    native_fail(instance, pid, b"native pipe descriptor read failed");
-                };
+                // Numbers the program took out of reach by now stay unknown:
+                // `pipe_fds` only names the surface in the record of a close.
+                // For the same reason a number another thread wrote there
+                // must not change what is known of the console.
                 // `pipe` has no flags argument: rsi is not an input, so both
                 // ends start without close-on-exec, exactly as the kernel made
                 // them. `pipe2` mirrors its validated O_CLOEXEC onto the pair.
                 let cloexec = task.syscall == SYS_PIPE2 && registers.rsi & O_CLOEXEC != 0;
                 let table = &mut descriptor_tables[task.descriptor_table];
-                for pipe_fd in [read_fd as usize, write_fd as usize] {
+                for pipe_fd in [read_fd, write_fd].into_iter().flatten() {
+                    let pipe_fd = pipe_fd as usize;
+                    if native_fd_contains(&table.console_fds, pipe_fd) {
+                        continue;
+                    }
                     native_fd_set(&mut table.pipe_fds, pipe_fd);
                     native_fd_assign(&mut table.cloexec, pipe_fd, cloexec);
                 }
+            }
+            if out_of_reach && !native_result_out_of_reach(host_pid, &mut registers) {
+                native_fail(instance, pid, b"native result override failed");
             }
             if task.syscall == ginux_core::SYS_CLOSE_RANGE && registers.rax as i64 == 0 {
                 // Ranges without CLOSE_RANGE_CLOEXEC, with the bounds this
@@ -8919,7 +8990,6 @@ fn supervise_native(
             task.awaiting_exit = false;
             task.override_exit = false;
             task.translated_rdi = 0;
-            task.wait_status = 0;
             task.waitid_info = 0;
             task.pipefd_address = 0;
             task.pending_socket_family = 0;
@@ -9067,10 +9137,7 @@ fn supervise_native(
         // trace was set up without CAP_SYS_PTRACE (see read_tracee_memory).
         // Its call fails here, before it has an effect nobody could follow.
         // The call's own instruction is mapped, so only a refusal fails.
-        if matches!(
-            syscall,
-            5 | SYS_PIPE | SYS_PIPE2 | 46 | 47 | 51 | 55 | 61 | 247 | 299 | 307
-        ) && !(syscall == 61 && registers.rsi == 0)
+        if matches!(syscall, 5 | 46 | 47 | 51 | 55 | 247 | 299 | 307)
             && !tracee_memory_in_reach(host_pid, registers.rip as usize - 2)
         {
             write_all(b"emulate surface=hidden-tracee-memory result=-");
@@ -9085,6 +9152,29 @@ fn supervise_native(
                 || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
             {
                 native_fail(instance, pid, b"native hidden-memory refusal failed");
+            }
+            continue;
+        }
+        // A message header that cannot be read is an EFAULT before anything is
+        // received. Answered here, so that an EFAULT from the kernel means that
+        // the header went out of reach during the call (see below, where its
+        // descriptors are judged).
+        if mode == 3
+            && (syscall == 47 || syscall == 299 && registers.rdx as u32 != 0)
+            && supervisor::read_tracee_memory(host_pid, registers.rsi as usize, &mut [0; 56]) != 56
+        {
+            write_all(b"emulate surface=unreadable-message-header result=-");
+            write_u64(EFAULT as u64);
+            write_all(b"\n");
+            registers.orig_rax = u64::MAX;
+            task.awaiting_exit = true;
+            task.override_exit = true;
+            task.override_result = -EFAULT;
+            tasks[task_index] = Some(task);
+            if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+            {
+                native_fail(instance, pid, b"native message header refusal failed");
             }
             continue;
         }
@@ -10599,7 +10689,7 @@ fn supervise_native(
                     )
                     .is_err()
                 {
-                    native_fail(instance, pid, b"native proc fd open translation failed");
+                    native_refuse_replay(&mut task, &mut registers);
                 }
                 write_all(b"mediate surface=virtual-proc-fd result=pending\n");
                 task.awaiting_exit = true;
@@ -10721,11 +10811,7 @@ fn supervise_native(
                             )
                             .is_err()
                         {
-                            native_fail(
-                                instance,
-                                pid,
-                                b"native proc self exe open translation failed",
-                            );
+                            native_refuse_replay(&mut task, &mut registers);
                         }
                         line(b"mediate surface=virtual-proc-self-exe result=pending");
                         task.awaiting_exit = true;
@@ -12528,7 +12614,7 @@ fn supervise_native(
                     .install_translated_c_string(host_pid, 0, executor, &mut registers)
                     .is_err()
                 {
-                    native_fail(instance, pid, b"native executor path translation failed");
+                    native_refuse_replay(&mut task, &mut registers);
                 }
                 write_all(b"translate surface=immutable-systemd-executor result=pending\n");
                 task.awaiting_exit = true;
@@ -13091,7 +13177,7 @@ fn supervise_native(
                     )
                     .is_err()
                 {
-                    native_fail(instance, pid, b"native inotify path translation failed");
+                    native_refuse_replay(&mut task, &mut registers);
                 }
                 line(b"translate surface=virtual-inotify-path result=pending");
                 task.awaiting_exit = true;
@@ -13280,11 +13366,6 @@ fn supervise_native(
                 }
                 if mode == 3 && matches!(syscall, 47 | 299) {
                     task.pending_recvmsg = registers.rsi as usize;
-                    task.pending_recvmsg_count = if syscall == 47 {
-                        1
-                    } else {
-                        registers.rdx as u32
-                    };
                 }
                 if mode == 3 && syscall == 55 && registers.rsi == 1 && registers.rdx == 17 {
                     task.pending_peercred = registers.r10 as usize;
@@ -13397,7 +13478,7 @@ fn supervise_native(
                         )
                         .is_err()
                     {
-                        native_fail(instance, pid, b"native linkat fd target translation failed");
+                        native_refuse_replay(&mut task, &mut registers);
                     }
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
                         native_fail(instance, pid, b"native linkat register translation failed");
@@ -13505,7 +13586,6 @@ fn supervise_native(
                     }
                 }
                 if mode == 3 && syscall == 61 {
-                    task.wait_status = registers.rsi;
                     let selector = registers.rdi as u32 as i32;
                     if selector == -1 {
                         registers.rdi = u64::MAX;
@@ -15198,14 +15278,8 @@ fn native_limit_cpus(pid: usize, vcpus: u64) -> bool {
 }
 
 fn read_tracee_u32(pid: usize, address: usize) -> Option<u32> {
-    if address == 0 {
-        return None;
-    }
-    let mut word = 0u64;
-    if ptrace(PTRACE_PEEKDATA, pid, address, &mut word as *mut _ as usize) < 0 {
-        return None;
-    }
-    Some(u32::from_ne_bytes(word.to_ne_bytes()[..4].try_into().ok()?))
+    let mut value = [0u8; 4];
+    read_tracee_bytes(pid, address, &mut value).then(|| u32::from_ne_bytes(value))
 }
 
 fn virtual_console_stat() -> [u8; 144] {
@@ -16530,27 +16604,7 @@ fn write_uts_field(output: &mut [u8; 65 * 6], field: usize, value: &[u8]) {
 }
 
 fn read_tracee_bytes(pid: usize, address: usize, output: &mut [u8]) -> bool {
-    if address == 0 {
-        return false;
-    }
-    let mut offset = 0usize;
-    while offset < output.len() {
-        let mut word = 0u64;
-        if ptrace(
-            PTRACE_PEEKDATA,
-            pid,
-            address.saturating_add(offset),
-            &mut word as *mut _ as usize,
-        ) < 0
-        {
-            return false;
-        }
-        let bytes = word.to_ne_bytes();
-        let count = core::cmp::min(8, output.len() - offset);
-        output[offset..offset + count].copy_from_slice(&bytes[..count]);
-        offset += count;
-    }
-    true
+    address != 0 && supervisor::peek_tracee_bytes(pid, address, output) == output.len() as i64
 }
 
 /// The identity a stat-family result reports for an owner that is neither the
@@ -16777,40 +16831,7 @@ fn native_rewrite_recvmsg_credentials(
 }
 
 fn write_tracee_bytes(pid: usize, address: usize, input: &[u8]) -> bool {
-    if address == 0 {
-        return false;
-    }
-    let mut offset = 0usize;
-    while offset < input.len() {
-        let count = core::cmp::min(8, input.len() - offset);
-        let mut bytes = if count == 8 {
-            [0u8; 8]
-        } else {
-            let mut existing = 0u64;
-            if ptrace(
-                PTRACE_PEEKDATA,
-                pid,
-                address.saturating_add(offset),
-                &mut existing as *mut _ as usize,
-            ) < 0
-            {
-                return false;
-            }
-            existing.to_ne_bytes()
-        };
-        bytes[..count].copy_from_slice(&input[offset..offset + count]);
-        if ptrace(
-            PTRACE_POKEDATA,
-            pid,
-            address.saturating_add(offset),
-            u64::from_ne_bytes(bytes) as usize,
-        ) < 0
-        {
-            return false;
-        }
-        offset += count;
-    }
-    true
+    address != 0 && supervisor::poke_tracee_bytes(pid, address, input).is_ok()
 }
 
 fn read_tracee_u64_pair(pid: usize, address: usize) -> Option<[u64; 2]> {
