@@ -468,6 +468,16 @@ static void robust_thread_held(void *argument)
     wait_changed(&never, 0);
 }
 
+/* Whether get_robust_list says that the caller has no list. */
+static volatile int robust_none;
+
+static void robust_query_none(void *argument)
+{
+    word head = 1, length = 1;
+    (void)argument;
+    robust_none = call3(274, 0, (word)&head, (word)&length) == 0 && head == 0 && length == 24;
+}
+
 /* A thread that ends with a list of locks, and says so just before. */
 static struct robust_list robust_long_list;
 static volatile int robust_ending;
@@ -771,6 +781,44 @@ __asm__(".global native_clone3_thread_regs\n"
         "ud2\n"
         "1: ret\n");
 
+/* What the SA_SIGINFO handler of the timer scenarios saw last, and in which
+ * thread it ran. */
+static volatile long timer_hits, timer_code, timer_first, timer_thread;
+
+static void timer_handler(int signal, void *info, void *context)
+{
+    (void)signal;
+    (void)context;
+    timer_code = ((int *)info)[2];
+    timer_first = ((int *)info)[4];
+    timer_thread = call3(186, 0, 0, 0);
+    __sync_fetch_and_add(&timer_hits, 1);
+}
+
+/* timer_create(CLOCK_MONOTONIC) with the given event; the id or an errno. */
+static long make_timer(int notify, int signal, long thread, word value)
+{
+    struct { word value; int signal, notify, thread, unused[11]; } event = {
+        value, signal, notify, (int)thread, {0}};
+    int id = -1;
+    long result = call3(222, 1, (word)&event, (word)&id);
+    return result == 0 ? id : result;
+}
+
+static long arm_timer(long id, word nanoseconds)
+{
+    word setting[4] = {0, 0, nanoseconds / 1000000000, nanoseconds % 1000000000};
+    return call4(223, (word)id, 0, (word)setting, 0);
+}
+
+/* Sleep until *counter reaches WANTED, for at most five seconds. */
+static void await_count(const volatile long *counter, long wanted)
+{
+    const word step[2] = {0, 5000000};
+    for (int at = 0; at < 1000 && *counter < wanted; ++at)
+        call4(230, 1, 0, (word)step, 0);
+}
+
 /* clone3(args, size) of a CLONE_THREAD child that sets *alive, spins until
  * *go is nonzero, and exits. Both cells arrive in rdx and r8, which the
  * syscall ABI preserves. The caller gets the clone3 result. */
@@ -1055,6 +1103,22 @@ static void identity_join_thread(volatile int *cell)
     static const word step[2] = {0, 100000000};
     for (int at = 0; *cell && at < 30; ++at)
         call6(202, (word)cell, 0 /* FUTEX_WAIT */, 1, (word)step, 0, 0);
+}
+
+/* The second thread of the timer scenarios: one waits to be signalled, the
+ * other sleeps in rt_sigsuspend with only signal 34 let through. */
+static volatile long timer_waiter, timer_release, timer_suspended;
+
+static void timer_wait_thread(void)
+{
+    timer_waiter = call3(186, 0, 0, 0);
+    await_count(&timer_release, 1);
+}
+
+static void timer_suspend_thread(void)
+{
+    static const word only_realtime = ~(1UL << 33);
+    timer_suspended = call3(130, (word)&only_realtime, 8, 0);
 }
 
 static volatile long identity_pid = -1000, identity_tid = -1000, identity_priority = -1000;
@@ -1450,6 +1514,13 @@ static void hidden_calls(const char *path)
                  taken == 10 && information[4] != call3(39, 0, 0, 0) ? -1000 : taken);
     print_result("GINUX_FIXTURE: hidden-signal-left=",
                  call4(128, (word)&user, 0, (word)soon, 8));
+    const word limit[2] = {2, 0};
+    long timer = make_timer(0, 10, 0, 0);
+    if (timer >= 0) {
+        arm_timer(timer, 1000000);
+        timer = call4(128, (word)&user, (word)information, (word)limit, 8) == 10;
+    }
+    print_result("GINUX_FIXTURE: hidden-timer=", timer);
     call4(14, 2 /* SIG_SETMASK */, (word)&mask, 0, 8);
 
     long fd = call3(2, (word)"/large", 0, 0);
@@ -1844,6 +1915,13 @@ long native_fixture_main(const word *stack)
         const char *marker = "posix-spawn-true";
         while (*marker && *argument == *marker) ++argument, ++marker;
         if (*marker == 0 && *argument == 0) return 0;
+        argument = (const char *)stack[2];
+        marker = "robust-none";
+        while (*marker && *argument == *marker) ++argument, ++marker;
+        if (*marker == 0 && *argument == 0) {
+            robust_query_none(0);
+            return !robust_none;
+        }
         /* "robust-exec": take the robust lock in the memory open on
          * descriptor 200 and end, owning it. */
         argument = (const char *)stack[2];
@@ -2556,6 +2634,45 @@ long native_fixture_main(const word *stack)
             ended += reaped_with(child, 0);
         }
         print_result("GINUX_FIXTURE: robust-hostile-lists-ended=", ended);
+        return 0;
+    }
+    case '<': {
+        /* get_robust_list answers for the calling thread alone, with the list
+         * it registered: a new thread, a new process and a program after an
+         * exec have none. musl asks this before it makes a robust mutex. */
+        static char stack[1 << 14] __attribute__((aligned(16)));
+        static struct robust_list list;
+        static volatile int tid, joined = 1;
+        char *const program[] = {(char *)"/usr/bin/bash", (char *)"robust-none", 0};
+        char *const environment[] = {0};
+        word head = 1, length = 1;
+        list.first = &list;
+        print_result("GINUX_FIXTURE: robust-query-unset=",
+                     call3(274, 0, (word)&head, (word)&length));
+        print_result("GINUX_FIXTURE: robust-query-unset-answer=", head == 0 && length == 24);
+        call3(273, (word)&list, sizeof list, 0);
+        call3(273, 1, 8, 0); /* refused, so it changes nothing */
+        length = 1;
+        print_result("GINUX_FIXTURE: robust-query-self=",
+                     call3(274, call3(186, 0, 0, 0), (word)&head, (word)&length));
+        print_result("GINUX_FIXTURE: robust-query-self-answer=",
+                     head == (word)&list && length == 24);
+        print_result("GINUX_FIXTURE: robust-query-bad-head=", call3(274, 0, 16, (word)&length));
+        print_result("GINUX_FIXTURE: robust-query-bad-length=", call3(274, 0, (word)&head, 16));
+        robust_thread_run(JOINED_THREAD, (word)(stack + sizeof stack), &tid, &joined,
+                          robust_query_none, 0);
+        wait_changed(&joined, 1);
+        print_result("GINUX_FIXTURE: robust-query-new-thread=", robust_none);
+        long child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            robust_query_none(0);
+            if (!robust_none || call3(274, 1, (word)&head, (word)&length) != -1)
+                call3(231, 1, 0, 0);
+            call3(273, (word)&list, sizeof list, 0);
+            call3(59, (word)program[0], (word)program, (word)environment);
+            call3(231, 2, 0, 0);
+        }
+        print_result("GINUX_FIXTURE: robust-query-new-process-and-exec=", reaped_with(child, 0));
         return 0;
     }
     case 'v': {
@@ -3731,6 +3848,208 @@ long native_fixture_main(const word *stack)
         call3(62, me, 10, 0);
         print_result("GINUX_FIXTURE: waited-bad=",
                      call4(128, (word)&user, 8, (word)limit, 8));
+        return 0;
+    }
+    case ';': {
+        const word limit[2] = {2, 0};
+        const word alarm = 1UL << 13, realtime = 1UL << 33;
+        struct { word handler, flags, restorer, mask; } action = {
+            (word)timer_handler, 0x04000000 | 4 /* SA_SIGINFO */, (word)sigchld_restorer, 0};
+        int info[32], status = 0;
+        static char timer_stack[1 << 16] __attribute__((aligned(16)));
+        static volatile int timer_join = 1;
+        const word joined = 0x250f00; /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CHILD_CLEARTID */
+        if (scenario[1] == 'l') {
+            /* The life of a timer; its record names the timer, not a sender. */
+            word blocked = alarm | realtime, setting[4] = {0, 0, 0, 0};
+            int id = -1;
+            if (call4(14, 0, (word)&blocked, 0, 8) != 0) return 84;
+            print_result("GINUX_FIXTURE: timer-default=", call3(222, 0, 0, (word)&id));
+            print_result("GINUX_FIXTURE: timer-arm=", arm_timer(id, 20000000));
+            long taken = call4(128, (word)&alarm, (word)info, (word)limit, 8);
+            print_result("GINUX_FIXTURE: timer-default-signal=", taken == 14 && info[2] == -2
+                                                                   && info[6] == id);
+            long other = make_timer(0, 34, 0, 0x1234abcd);
+            arm_timer(other, 20000000);
+            taken = call4(128, (word)&realtime, (word)info, (word)limit, 8);
+            print_result("GINUX_FIXTURE: timer-event-signal=", taken == 34 && info[2] == -2
+                                                                 && info[6] == 0x1234abcd);
+            arm_timer(id, 100000000000);
+            long read = call3(224, (word)id, (word)setting, 0);
+            print_result("GINUX_FIXTURE: timer-gettime=", read == 0 && setting[0] == 0
+                                                            && setting[2] > 50
+                                                            && setting[2] <= 100);
+            print_result("GINUX_FIXTURE: timer-delete=", call3(226, (word)id, 0, 0));
+            print_result("GINUX_FIXTURE: timer-delete-again=", call3(226, (word)id, 0, 0));
+            print_result("GINUX_FIXTURE: timer-arm-deleted=", arm_timer(id, 1));
+            print_result("GINUX_FIXTURE: timer-none=", make_timer(1, 0, 0, 0) >= 0);
+            /* SIGCHLD through a handler is the signal the supervisor holds
+             * back unless a child of its own table has exited. */
+            if (call4(13, 17, (word)&action, 0, 8) != 0) return 84;
+            other = make_timer(0, 17, 0, 5);
+            arm_timer(other, 20000000);
+            await_count(&timer_hits, 1);
+            print_result("GINUX_FIXTURE: timer-sigchld=", timer_hits == 1 && timer_code == -2
+                                                            && timer_first == other);
+            print_result("GINUX_FIXTURE: timer-cpu-clock=", call3(222, 2, 0, (word)&id));
+            print_result("GINUX_FIXTURE: timer-coarse-clock=", call3(222, 6, 0, (word)&id));
+            print_result("GINUX_FIXTURE: timer-alarm-clock=", call3(222, 9, 0, (word)&id));
+            print_result("GINUX_FIXTURE: timer-process-clock=",
+                         call3(222, ~(word)1 << 3 | 2, 0, (word)&id));
+            print_result("GINUX_FIXTURE: timer-bad-event=", call3(222, 1, 8, (word)&id));
+            print_result("GINUX_FIXTURE: timer-bad-signal=", make_timer(0, 65, 0, 0));
+            print_result("GINUX_FIXTURE: timer-bad-notify=", make_timer(3, 14, 0, 0));
+            print_result("GINUX_FIXTURE: timer-stop-signal=", make_timer(0, 19, 0, 0));
+            print_result("GINUX_FIXTURE: timer-kill-signal=", make_timer(0, 9, 0, 0));
+            return 0;
+        }
+        if (scenario[1] == 't') {
+            /* SIGEV_THREAD_ID names a virtual thread of the own process.
+             * /host-tid holds this thread's host id, put there by the test. */
+            const word step[2] = {0, 10000000};
+            char digits[24] = {0};
+            if (call4(13, 34, (word)&action, 0, 8) != 0) return 84;
+            long thread = native_thread_run(joined, (word)(timer_stack + sizeof timer_stack),
+                                            (word)&timer_join, timer_wait_thread);
+            if (thread <= 0) return 85;
+            await_count(&timer_waiter, 1);
+            long id = make_timer(4, 34, thread, 0);
+            print_result("GINUX_FIXTURE: timer-thread=", id >= 0);
+            arm_timer(id, 20000000);
+            await_count(&timer_hits, 1);
+            print_result("GINUX_FIXTURE: timer-thread-arrived=", timer_hits == 1
+                                                                   && timer_code == -2
+                                                                   && timer_first == id
+                                                                   && timer_thread == thread);
+            print_result("GINUX_FIXTURE: timer-own-thread=",
+                         make_timer(4, 34, call3(186, 0, 0, 0), 0) >= 0);
+            long child = call3(57, 0, 0, 0);
+            if (child == 0) {
+                for (int at = 0; at < 1000; ++at) call4(230, 1, 0, (word)step, 0);
+                return 0;
+            }
+            print_result("GINUX_FIXTURE: timer-other-process=", make_timer(4, 34, child, 0));
+            call3(62, child, 9, 0);
+            call4(61, child, (word)&status, 0, 0);
+            print_result("GINUX_FIXTURE: timer-unknown-thread=", make_timer(4, 34, 0x7ffffff0, 0));
+            print_result("GINUX_FIXTURE: timer-ready=", 1);
+            long file = -1, host = 0;
+            for (int at = 0; at < 500 && file < 0; ++at) {
+                file = call3(2, (word)"/host-tid", 0, 0);
+                if (file < 0) call4(230, 1, 0, (word)step, 0);
+            }
+            if (file < 0 || call3(0, file, (word)digits, sizeof digits - 1) <= 0) return 86;
+            for (int at = 0; digits[at] >= '0' && digits[at] <= '9'; ++at)
+                host = host * 10 + digits[at] - '0';
+            print_result("GINUX_FIXTURE: timer-host-id-known=", host > 1);
+            print_result("GINUX_FIXTURE: timer-host-thread=", make_timer(4, 34, host, 0));
+            timer_release = 1;
+            identity_join_thread(&timer_join);
+            return 0;
+        }
+        if (scenario[1] == 'b') {
+            /* One instance holds at most 256 queue entries through timers,
+             * across processes, and a deleted timer counts for as long as its
+             * signal is queued. */
+            word blocked = realtime;
+            long made = 0, last = 0, first = -1;
+            if (call4(14, 0, (word)&blocked, 0, 8) != 0) return 84;
+            for (int at = 0; at < 1000 && (last = make_timer(0, 34, 0, 0)) >= 0; ++at) {
+                if (made++ == 0) first = last;
+            }
+            print_result("GINUX_FIXTURE: timers-made=", made);
+            print_result("GINUX_FIXTURE: timers-refused=", last);
+            long child = call3(57, 0, 0, 0);
+            if (child == 0) return make_timer(0, 34, 0, 0) == -11 ? 7 : 8;
+            call4(61, child, (word)&status, 0, 0);
+            print_result("GINUX_FIXTURE: timers-child-refused=", status == 7 << 8);
+            for (long at = 0; at < made; ++at) call3(226, (word)(first + at), 0, 0);
+            print_result("GINUX_FIXTURE: timers-deleted-then-made=", make_timer(0, 34, 0, 0) >= 0);
+            /* Three children, one after the other, use most of the allowance
+             * and exit with their timers. */
+            long collected = 0;
+            for (int at = 0; at < 3; ++at) {
+                child = call3(57, 0, 0, 0);
+                if (child == 0) {
+                    made = 0;
+                    while (made < 200 && make_timer(0, 34, 0, 0) >= 0) ++made;
+                    return made == 200 ? 7 : 8;
+                }
+                call4(61, child, (word)&status, 0, 0);
+                collected += status == 7 << 8;
+            }
+            print_result("GINUX_FIXTURE: timers-exited-children=", collected);
+            for (made = 0; made < 1000; ++made) {
+                long id = make_timer(0, 34, 0, 0);
+                if (id < 0) {
+                    last = id;
+                    break;
+                }
+                arm_timer(id, 1);
+                call3(226, (word)id, 0, 0);
+            }
+            print_result("GINUX_FIXTURE: timers-queued=", made > 200 && made <= 256);
+            print_result("GINUX_FIXTURE: timers-queued-refused=", last);
+            const word now[2] = {0, 0};
+            while (call4(128, (word)&realtime, 0, (word)now, 8) == 34) {}
+            print_result("GINUX_FIXTURE: timers-taken-then-made=", make_timer(0, 34, 0, 0) >= 0);
+            return 0;
+        }
+        /* rt_sigsuspend: woken by a timer and by a child's kill, with the
+         * caller's mask back afterwards. The child that only exits has no
+         * handler and must not end the wait. */
+        word blocked = alarm | realtime | 1UL << 9, mask = 0, only_alarm = ~alarm,
+             only_realtime = ~realtime;
+        const word moment[2] = {0, 20000000};
+        for (int signal = 14; signal <= 34; signal += 20)
+            if (call4(13, (word)signal, (word)&action, 0, 8) != 0) return 84;
+        if (call4(14, 0, (word)&blocked, 0, 8) != 0) return 84;
+        long exits = call3(57, 0, 0, 0);
+        if (exits == 0) return 0;
+        arm_timer(make_timer(0, 14, 0, 0), 200000000);
+        long result = call3(130, (word)&only_alarm, 8, 0);
+        print_result("GINUX_FIXTURE: suspend-timer=", result == -4 && timer_hits == 1
+                                                          && timer_code == -2);
+        call4(14, 0, 0, (word)&mask, 8);
+        print_result("GINUX_FIXTURE: suspend-mask=", mask == blocked);
+        long me = call3(39, 0, 0, 0), child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            call4(230, 1, 0, (word)moment, 0);
+            call3(62, me, 34, 0);
+            return 0;
+        }
+        result = call3(130, (word)&only_realtime, 8, 0);
+        print_result("GINUX_FIXTURE: suspend-kill=", result == -4 && timer_hits == 2
+                                                         && timer_code == 0
+                                                         && timer_first == child);
+        mask = 0;
+        call4(14, 0, 0, (word)&mask, 8);
+        print_result("GINUX_FIXTURE: suspend-kill-mask=", mask == blocked);
+        print_result("GINUX_FIXTURE: suspend-reaped=",
+                     call4(61, exits, (word)&status, 0, 0) == exits
+                         && call4(61, child, (word)&status, 0, 0) == child);
+        print_result("GINUX_FIXTURE: suspend-size=", call3(130, (word)&only_alarm, 4, 0));
+        print_result("GINUX_FIXTURE: suspend-pointer=", call3(130, 8, 8, 0));
+        /* A suspended thread holds up nobody: descriptors and names stay
+         * usable for its siblings. */
+        long thread = native_thread_run(joined, (word)(timer_stack + sizeof timer_stack),
+                                        (word)&timer_join, timer_suspend_thread);
+        call4(230, 1, 0, (word)moment, 0);
+        long file = call3(2, (word)"/tmp/suspend", 0102 /* O_CREAT|O_RDWR */, 0600);
+        long copied = call3(33, (word)file, 20, 0);
+        call3(3, (word)file, 0, 0);
+        print_result("GINUX_FIXTURE: suspend-sibling-files=",
+                     copied == 20 && timer_suspended == 0 && call3(87, (word)"/tmp/suspend", 0, 0) == 0);
+        call5(234, (word)me, (word)thread, 34, 0, 0);
+        identity_join_thread(&timer_join);
+        print_result("GINUX_FIXTURE: suspend-thread=", timer_suspended == -4
+                                                           && timer_thread == thread);
+        child = call3(57, 0, 0, 0);
+        if (child == 0) return (int)call3(130, (word)&only_alarm, 8, 0);
+        call4(230, 1, 0, (word)moment, 0);
+        call3(62, child, 9, 0);
+        print_result("GINUX_FIXTURE: suspend-killed=",
+                     call4(61, child, (word)&status, 0, 0) == child && status == 9);
         return 0;
     }
     case 'C': {

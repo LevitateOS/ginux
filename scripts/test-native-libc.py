@@ -37,8 +37,6 @@ CASES = {
     "detached-thread": "42",
     "plain-fork": "5",
 }
-# musl asks for robust mutexes with get_robust_list, which is not admitted.
-GLIBC_ONLY = {case for case in CASES if case.startswith("robust-")}
 SHARED_NETWORK = {"dumpable-socket"}
 BUILD_ALLOW = ('allow = ["syscall.*", "filesystem.path.read", '
                 '"filesystem.path.write", "device.console.read", '
@@ -189,8 +187,6 @@ def main():
         (work / "ginux").chmod(0o755)
         for label, (libc, fixture) in fixtures.items():
             for case, value in CASES.items():
-                if libc != "gnu" and case in GLIBC_ONLY:
-                    continue
                 name = f"{case} ({label})"
                 root = work / "root"
                 shutil.rmtree(root, ignore_errors=True)

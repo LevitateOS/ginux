@@ -57,10 +57,29 @@ EINVAL or EFAULT. The native systemd-contract lane mediates `readv` the same
 way, as the `read` it is and under the same bounds; catalog membership and the
 balanced surface are unchanged.
 
+In the native backend, catalog 1002 serves `rt_sigsuspend` (130) and the POSIX
+timers `timer_create` (222), `timer_settime` (223), `timer_gettime` (224) and
+`timer_delete` (226), all decided as `signal.virtual.deliver`: without that
+grant they are ENOSYS, under its denial EPERM. A timer signals the process that
+created it and nothing else. `SIGEV_THREAD_ID` takes a virtual thread id of the
+caller's own process; any other id is EINVAL. The clocks are CLOCK_REALTIME,
+CLOCK_MONOTONIC, CLOCK_BOOTTIME and the caller's own CPU-time clocks; every
+other id is EINVAL. SIGKILL, SIGSTOP and SIGTRAP as the timer's signal are
+EOPNOTSUPP. The timers of one instance hold at most 256 entries of the host
+uid's RLIMIT_SIGPENDING allowance, after which `timer_create` is EAGAIN. The
+deleted timers of a process go on counting as long as any signal with a number
+that a timer of this process has used is pending for the process or one of its
+threads, and the timers of an exited process until that process is waited for.
+
 Catalog 1002 also serves `preadv`, `preadv2`, `readahead`, `fadvise64`,
 `sendfile`, `copy_file_range` and every xattr call, each with no authority
 beyond a call the instance already has on the same descriptor or path, and the
 same errno for the same refusal. Every catalog 1002 digest changed with them.
+
+`get_robust_list` (274) is in catalog 1002 for native supervision, where the
+supervisor answers it for the calling thread (pid 0 or its own tid) from the
+list that thread registered; the list of any other thread is EPERM. Private
+launch keeps ENOSYS. Every catalog 1002 digest changed with these calls.
 
 - `preadv` (295) and `preadv2` (327) are the `preadv` or `readv` they name: a
   negative offset other than `preadv2`'s -1 is EINVAL before the descriptor is

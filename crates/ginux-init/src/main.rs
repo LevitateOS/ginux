@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use ginux_contract::{
     Action as ContractAction, AuditBudget, AuditDisposition, EffectiveContract, EffectiveRule,
 };
+use ginux_core::native_timer;
 use ginux_core::{
     balanced_arguments_allowed, balanced_identity_result, balanced_mediated_result,
     balanced_surface, decide, decide_systemd, systemd_surface, Action, SYS_EXIT, SYS_EXIT_GROUP,
@@ -148,6 +149,7 @@ const SYS_CLOSE_RANGE_HOST: usize = 436;
 const FUTEX_WAIT: usize = 0;
 const FUTEX_WAKE: usize = 1;
 const EAFNOSUPPORT: i64 = 97;
+const EAGAIN: i64 = 11;
 const PR_SET_PDEATHSIG: usize = 1;
 const SECCOMP_IOCTL_NOTIF_RECV: usize = 0xc050_2100;
 const SECCOMP_IOCTL_NOTIF_SEND: usize = 0xc018_2101;
@@ -3672,6 +3674,8 @@ struct NativeSupervisorTask {
     // pending_statx, otherwise a struct stat.
     pending_stat: usize,
     pending_statx: bool,
+    // An in-flight timer_create counted in the instance's timers.
+    pending_timer: bool,
     close_range_first: i64,
     close_range_last: i64,
     close_range_split: NativeCloseRangeSplit,
@@ -6731,6 +6735,7 @@ fn supervise_native(
         core::array::from_fn(|_| native_network::Buffer::empty());
     let mut path_buffers: [native_path::Buffer; 128] =
         core::array::from_fn(|_| native_path::Buffer::empty());
+    let mut timers = native_timer::Timers::new();
     let mut retired_credentials = [EMPTY_RETIRED_CREDENTIAL; 128];
     let mut next_retired_credential = 0usize;
     let mut virtual_kernel_fds = [EMPTY_VIRTUAL_KERNEL_FD; NATIVE_VIRTUAL_KERNEL_FD_LIMIT];
@@ -6841,6 +6846,7 @@ fn supervise_native(
         pending_peercred: 0,
         pending_stat: 0,
         pending_statx: false,
+        pending_timer: false,
         close_range_first: -1,
         close_range_last: -1,
         close_range_split: NativeCloseRangeSplit::IDLE,
@@ -7126,6 +7132,9 @@ fn supervise_native(
             // occupies the table until the instance dies.
             if is_thread && processes.reap_thread(task.virtual_id).is_err() {
                 native_fail(instance, pid, b"native thread reap failed");
+            }
+            if !is_thread {
+                timers.exited(task.virtual_id.pid);
             }
             pid_map.remove(task.host_pid);
             task.tracing = false;
@@ -7417,6 +7426,7 @@ fn supervise_native(
                 pending_peercred: 0,
                 pending_stat: 0,
                 pending_statx: false,
+                pending_timer: false,
                 close_range_first: -1,
                 close_range_last: -1,
                 close_range_split: NativeCloseRangeSplit::IDLE,
@@ -7508,6 +7518,8 @@ fn supervise_native(
             task.override_exit = false;
             task.shared_vm = false;
             task.robust_list = 0;
+            timers.executed(native_task_process(&processes, task.virtual_id));
+            task.pending_timer = false;
             let _ = processes.exec(task.virtual_id);
             // Exec first unshares the descriptor table, then closes every
             // close-on-exec descriptor. Without its latest console open the
@@ -7610,7 +7622,7 @@ fn supervise_native(
                         view.parent == native_task_process(&processes, task.virtual_id)
                             && matches!(view.state, TaskState::Exited(_) | TaskState::Signaled(_))
                     })
-            });
+            }) || native_timer_signal(host_pid);
             let request = if task.awaiting_exit {
                 PTRACE_SYSCALL
             } else {
@@ -7628,7 +7640,12 @@ fn supervise_native(
             // Suppress a host notification that raced ahead of Ginux's
             // virtual exit record. The exit path queues a replacement after
             // the child is reportable.
-            let delivered_signal = if reportable_child { SIGCHLD } else { 0 };
+            // A program's own timer may use SIGCHLD too.
+            let delivered_signal = if reportable_child || native_timer_signal(host_pid) {
+                SIGCHLD
+            } else {
+                0
+            };
             // Preserve the hybrid loop's phase: a userspace delivery stop
             // has no syscall exit to collect, while a blocked call does.
             let request = if task.awaiting_exit {
@@ -8941,6 +8958,12 @@ fn supervise_native(
                     out_of_reach = true;
                 }
                 task.pending_peercred = 0;
+            }
+            if core::mem::take(&mut task.pending_timer) && registers.rax as i64 != 0 {
+                timers.refund(native_task_process(&processes, task.virtual_id));
+            }
+            if task.syscall == ginux_core::SYS_TIMER_DELETE && registers.rax as i64 == 0 {
+                timers.deleted(native_task_process(&processes, task.virtual_id));
             }
             if task.pending_stat != 0 {
                 if registers.rax as i64 == 0 {
@@ -12766,6 +12789,117 @@ fn supervise_native(
                     }
                 }
             }
+            Action::Mediate if mode == 3 && syscall == ginux_core::SYS_TIMER_CREATE => {
+                // The event is read once and the kernel gets that private
+                // copy, in which a named thread is the host thread. Only a
+                // running thread of the caller's own process has one.
+                let process = native_task_process(&processes, task.virtual_id);
+                let buffer = &mut network_buffers[task_index];
+                let call = if registers.rsi == 0 {
+                    Ok(None)
+                } else {
+                    native_network::Pending::snapshot_sigevent(
+                        host_pid, task_index, &registers, buffer,
+                    )
+                    .map(Some)
+                };
+                let call = call.and_then(|call| {
+                    if !native_timer::clock_allowed(registers.rdi) {
+                        return Err(-EINVAL);
+                    }
+                    let event = match call {
+                        Some(_) => native_timer::event(buffer.sigevent())?,
+                        None => native_timer::DEFAULT_EVENT,
+                    };
+                    if let Some(tid) = event.thread {
+                        let target = processes
+                            .thread_signal_target(task.virtual_id, Some(process), tid)
+                            .ok()
+                            .and_then(|(view, _)| {
+                                tasks.iter().flatten().find(|candidate| {
+                                    candidate.tracing && candidate.virtual_id == view.id
+                                })
+                            })
+                            .ok_or(-EINVAL)?;
+                        buffer.set_sigevent_thread(target.host_pid as u32);
+                    }
+                    let admitted = timers.reserve(
+                        process,
+                        event.signals,
+                        |process| processes.lookup(process).is_some(),
+                        |process, signals| {
+                            tasks.iter().flatten().any(|candidate| {
+                                native_task_process(&processes, candidate.virtual_id) == process
+                                    && crate::task_signals::Signals::read(candidate.host_pid)
+                                        .map_or(candidate.tracing, |held| held.queued(signals))
+                            })
+                        },
+                    );
+                    if admitted {
+                        Ok(call)
+                    } else {
+                        Err(-EAGAIN)
+                    }
+                });
+                task.awaiting_exit = true;
+                match call {
+                    Ok(call) => {
+                        line(b"mediate surface=own-process-timer result=pending");
+                        task.pending_timer = true;
+                        if let Some(call) = call {
+                            task.network_call = call;
+                            if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
+                                native_fail(instance, pid, b"native timer mask block failed");
+                            }
+                            task.network_call.map(&mut registers);
+                        }
+                    }
+                    Err(result) => {
+                        write_all(b"emulate surface=own-process-timer result=");
+                        write_i64(result);
+                        write_all(b"\n");
+                        registers.orig_rax = u64::MAX;
+                        task.override_exit = true;
+                        task.override_result = result;
+                    }
+                }
+                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                {
+                    native_fail(instance, pid, b"native timer setup failed");
+                }
+            }
+            Action::Mediate if mode == 3 && syscall == SYS_GET_ROBUST_LIST => {
+                // The caller's own list, from the supervisor's record, in the
+                // kernel's order: the length, then the head. A thread of the
+                // instance is not told about another one's.
+                let own = registers.rdi as u32 == 0 || registers.rdi as u32 == task.virtual_id.pid;
+                let store = |address: u64, value: u64| {
+                    write_tracee_bytes_result(host_pid, address as usize, &value.to_ne_bytes())
+                };
+                let result = if !own {
+                    -EPERM
+                } else if store(registers.rdx, ginux_process::robust_list::HEAD_BYTES as u64)
+                    .and_then(|()| store(registers.rsi, task.robust_list))
+                    .is_err()
+                {
+                    -EFAULT
+                } else {
+                    0
+                };
+                write_all(b"emulate surface=own-robust-list result=");
+                write_i64(result);
+                write_all(b"\n");
+                registers.orig_rax = u64::MAX;
+                task.awaiting_exit = true;
+                task.override_exit = true;
+                task.override_result = result;
+                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                {
+                    native_fail(instance, pid, b"native robust list query failed");
+                }
+            }
             Action::Mediate if mode == 3 && syscall == 62 => {
                 const SYSTEMD_SIGRTMIN_POWER_OFF: u64 = 38;
                 let privileged = processes
@@ -14419,6 +14553,12 @@ fn native_arguments_allowed(pid: usize, syscall: u64, registers: &UserRegs, mode
                     && registers.r10 & !(0x100 | 0x400 | 0x800 | 0x1000) == 0
             }
             128 => registers.rdi != 0 && registers.r10 == 8,
+            // The kernel judges the mask size and the timer id, which names
+            // only a timer of the caller's own process.
+            ginux_core::SYS_RT_SIGSUSPEND
+            | ginux_core::SYS_TIMER_SETTIME
+            | ginux_core::SYS_TIMER_GETTIME
+            | ginux_core::SYS_TIMER_DELETE => true,
             133 => {
                 const S_IFMT: u64 = 0o170000;
                 const S_IFIFO: u64 = 0o010000;
@@ -17048,6 +17188,16 @@ fn native_exited_child(
     })
 }
 
+/// The `si_code` of a POSIX timer's signal. Its record names the timer where a
+/// sender would stand.
+const SI_TIMER: i32 = -2;
+
+/// Whether a task is at the delivery stop of a POSIX timer's signal.
+fn native_timer_signal(host_pid: usize) -> bool {
+    let mut info = [0u64; 16];
+    ptrace(0x4202, host_pid, 0, info.as_mut_ptr() as usize) >= 0 && info[1] as i32 == SI_TIMER
+}
+
 /// Rewrites the sender recorded in a signal-delivery stop from host to virtual
 /// identity. The kernel stores the sender's host thread-group id and host uid;
 /// a program that compares `si_pid` with its own `getpid()` (glibc does for
@@ -17126,7 +17276,7 @@ fn native_virtual_sender(
     processes: &ProcessTable<128>,
 ) -> bool {
     let code = i32::from_ne_bytes(bytes[8..12].try_into().unwrap());
-    if signal != SIGCHLD as u8 && !matches!(code, 0 | -1 | -6) {
+    if code == SI_TIMER || signal != SIGCHLD as u8 && !matches!(code, 0 | -1 | -6) {
         return false;
     }
     let source = u32::from_ne_bytes(bytes[16..20].try_into().unwrap()) as usize;

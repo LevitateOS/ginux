@@ -102,6 +102,11 @@ impl Signals {
         })
     }
 
+    /// Whether one of this signal set is queued for this task or its process.
+    pub fn queued(&self, signals: u64) -> bool {
+        self.pending & signals != 0
+    }
+
     /// Whether delivering `signal` runs a handler in this task.
     pub fn handled(&self, signal: usize) -> bool {
         (1..=64).contains(&signal) && self.caught & (1u64 << (signal - 1)) != 0

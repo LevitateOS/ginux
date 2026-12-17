@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod native_timer;
+
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_STAT: u64 = 4;
 pub const SYS_LSTAT: u64 = 6;
@@ -23,10 +25,16 @@ pub const SYS_SETRESUID: u64 = 117;
 pub const SYS_SETRESGID: u64 = 119;
 pub const SYS_GETPPID: u64 = 110;
 pub const SYS_GETPGRP: u64 = 111;
+pub const SYS_RT_SIGSUSPEND: u64 = 130;
 pub const SYS_TKILL: u64 = 200;
 pub const SYS_FUTEX: u64 = 202;
 pub const SYS_SET_TID_ADDRESS: u64 = 218;
+pub const SYS_TIMER_CREATE: u64 = 222;
+pub const SYS_TIMER_SETTIME: u64 = 223;
+pub const SYS_TIMER_GETTIME: u64 = 224;
+pub const SYS_TIMER_DELETE: u64 = 226;
 pub const SYS_TGKILL: u64 = 234;
+pub const SYS_GET_ROBUST_LIST: u64 = 274;
 pub const SYS_GETPRIORITY: u64 = 140;
 pub const SYS_SETPRIORITY: u64 = 141;
 pub const SYS_REBOOT: u64 = 169;
@@ -209,6 +217,12 @@ pub const fn decide_systemd(syscall: u64, shared_network: bool) -> Decision {
         | SYS_MEMFD_CREATE
         | SYS_TKILL
         | SYS_TGKILL
+        | SYS_RT_SIGSUSPEND
+        | SYS_TIMER_CREATE
+        | SYS_TIMER_SETTIME
+        | SYS_TIMER_GETTIME
+        | SYS_TIMER_DELETE
+        | SYS_GET_ROBUST_LIST
         | SYS_PIDFD_SEND_SIGNAL
         | SYS_PIDFD_OPEN
         | 435
@@ -337,6 +351,12 @@ pub const fn systemd_surface(syscall: u64, shared_network: bool) -> BalancedSurf
             | SYS_PIPE
             | SYS_TKILL
             | SYS_TGKILL
+            | SYS_RT_SIGSUSPEND
+            | SYS_TIMER_CREATE
+            | SYS_TIMER_SETTIME
+            | SYS_TIMER_GETTIME
+            | SYS_TIMER_DELETE
+            | SYS_GET_ROBUST_LIST
             | 317
             | SYS_PIDFD_SEND_SIGNAL
             | SYS_PIDFD_OPEN
@@ -2200,6 +2220,30 @@ mod tests {
             // The balanced contract has no sleep surface and still denies.
             assert_eq!(decide_balanced(syscall).action, Action::Deny(38));
         }
+    }
+
+    #[test]
+    fn configured_timers_and_sigsuspend_are_mediated_natively() {
+        // coreutils' `timeout` arms a timer and sleeps in rt_sigsuspend; with
+        // either one missing it never ends. alarm (37), setitimer (38) and
+        // timer_getoverrun (225) stay out.
+        for syscall in [130, 222, 223, 224, 226] {
+            assert_eq!(decide_systemd(syscall, false).action, Action::Mediate);
+            assert_eq!(systemd_surface(syscall, false), BalancedSurface::Task);
+            assert_eq!(decide_balanced(syscall).action, Action::Deny(38));
+        }
+        for syscall in [37, 38, 225] {
+            assert_eq!(decide_systemd(syscall, false).action, Action::Deny(38));
+        }
+    }
+
+    #[test]
+    fn configured_robust_list_query_is_mediated_natively() {
+        // musl asks for its own list before it makes a robust mutex.
+        let query = SYS_GET_ROBUST_LIST;
+        assert_eq!(decide_systemd(query, false).action, Action::Mediate);
+        assert_eq!(systemd_surface(query, false), BalancedSurface::Task);
+        assert_eq!(decide_balanced(query).action, Action::Deny(38));
     }
 
     #[test]

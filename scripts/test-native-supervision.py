@@ -471,6 +471,81 @@ sys_read = ["/"]
             "GINUX_FIXTURE: waited-reaped-sender=1", "GINUX_FIXTURE: waited-null=10",
             "GINUX_FIXTURE: waited-bad=-14"], code, out)
 
+        # Catalog 1002 serves POSIX timers and rt_sigsuspend, which coreutils'
+        # `timeout` waits with. A timer reaches only the process that made it.
+        code, out = run(";life", catalog, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("a timer signals its own process and allows only known clocks",
+              code == 0 and fixture == [
+                  "GINUX_FIXTURE: timer-default=0", "GINUX_FIXTURE: timer-arm=0",
+                  "GINUX_FIXTURE: timer-default-signal=1", "GINUX_FIXTURE: timer-event-signal=1",
+                  "GINUX_FIXTURE: timer-gettime=1", "GINUX_FIXTURE: timer-delete=0",
+                  "GINUX_FIXTURE: timer-delete-again=-22", "GINUX_FIXTURE: timer-arm-deleted=-22",
+                  "GINUX_FIXTURE: timer-none=1", "GINUX_FIXTURE: timer-sigchld=1",
+                  "GINUX_FIXTURE: timer-cpu-clock=0", "GINUX_FIXTURE: timer-coarse-clock=-22",
+                  "GINUX_FIXTURE: timer-alarm-clock=-22", "GINUX_FIXTURE: timer-process-clock=-22",
+                  "GINUX_FIXTURE: timer-bad-event=-14", "GINUX_FIXTURE: timer-bad-signal=-22",
+                  "GINUX_FIXTURE: timer-bad-notify=-22", "GINUX_FIXTURE: timer-stop-signal=-95",
+                  "GINUX_FIXTURE: timer-kill-signal=-95"],
+              code, out)
+        code, out = run(";bound", catalog, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("the timers of an instance are bounded", code == 0 and fixture == [
+            "GINUX_FIXTURE: timers-made=256", "GINUX_FIXTURE: timers-refused=-11",
+            "GINUX_FIXTURE: timers-child-refused=1",
+            "GINUX_FIXTURE: timers-deleted-then-made=1",
+            "GINUX_FIXTURE: timers-exited-children=3", "GINUX_FIXTURE: timers-queued=1",
+            "GINUX_FIXTURE: timers-queued-refused=-11",
+            "GINUX_FIXTURE: timers-taken-then-made=1"], code, out)
+        code, out = run(";suspend", catalog, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("rt_sigsuspend wakes on a signal and restores the mask", code == 0 and fixture == [
+            "GINUX_FIXTURE: suspend-timer=1", "GINUX_FIXTURE: suspend-mask=1",
+            "GINUX_FIXTURE: suspend-kill=1", "GINUX_FIXTURE: suspend-kill-mask=1",
+            "GINUX_FIXTURE: suspend-reaped=1", "GINUX_FIXTURE: suspend-size=-22",
+            "GINUX_FIXTURE: suspend-pointer=-14", "GINUX_FIXTURE: suspend-sibling-files=1",
+            "GINUX_FIXTURE: suspend-thread=1", "GINUX_FIXTURE: suspend-killed=1"], code, out)
+
+        # A timer may name a thread, by its virtual id and in its own process
+        # only. The workload's host id is looked up from outside and handed in:
+        # it must mean nothing to the program.
+        def children(pid):
+            found = []
+            for listing in Path(f"/proc/{pid}/task").glob("*/children"):
+                for child in listing.read_text().split():
+                    found += [int(child), *children(int(child))]
+            return found
+
+        host_tid = root / "host-tid"
+        (root / "scenario").write_text(";thread")
+        with (work / "timer-thread-output").open("w+b") as output:
+            proc = subprocess.Popen(
+                [str(work / "ginux"), "native", str(catalog), str(root), "configured"],
+                stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+            try:
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline and proc.poll() is None:
+                    if b"GINUX_FIXTURE: timer-ready=1\n" in os.pread(output.fileno(), 1 << 20, 0):
+                        # The workload's only process is the last descendant.
+                        (work / "host-tid").write_text(f"{children(proc.pid)[-1]}\n")
+                        (work / "host-tid").chmod(0o644)
+                        (work / "host-tid").rename(host_tid)
+                        break
+                    time.sleep(0.02)
+                code = proc.wait(timeout=20)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                host_tid.unlink(missing_ok=True)
+            output.seek(0)
+            out = output.read().decode(errors="replace")
+        check("a timer names only a thread of its own process",
+              code == 0 and all(f"GINUX_FIXTURE: {line}\n" in out for line in (
+                  "timer-thread=1", "timer-thread-arrived=1", "timer-own-thread=1",
+                  "timer-other-process=-22", "timer-unknown-thread=-22",
+                  "timer-host-id-known=1", "timer-host-thread=-22")), code, out)
+
         # Catalog 1002 exact-allows the path xattr calls as well, and the same
         # gap answered ENOSYS, which Python's shutil.copystat does not
         # tolerate: `meson install` died. The descriptor forms had an arm, but
@@ -857,6 +932,20 @@ sys_read = ["/"]
                   "GINUX_FIXTURE: robust-fill-2048=400",
                   "GINUX_FIXTURE: robust-fill-processes=6",
                   "GINUX_FIXTURE: robust-together-freed=800"], code, out)
+        # musl refuses robust mutexes when get_robust_list fails, so the
+        # supervisor answers it for the calling thread from its own record.
+        # A catalog-1002 addition; another thread's list stays refused.
+        code, out = run("<robust-query", catalog, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("a thread can ask for its own robust list", code == 0 and fixture == [
+            "GINUX_FIXTURE: robust-query-unset=0",
+            "GINUX_FIXTURE: robust-query-unset-answer=1",
+            "GINUX_FIXTURE: robust-query-self=0",
+            "GINUX_FIXTURE: robust-query-self-answer=1",
+            "GINUX_FIXTURE: robust-query-bad-head=-14",
+            "GINUX_FIXTURE: robust-query-bad-length=-14",
+            "GINUX_FIXTURE: robust-query-new-thread=1",
+            "GINUX_FIXTURE: robust-query-new-process-and-exec=1"], code, out)
         # posix_spawn, as Rust's Command uses, creates its child with
         # clone(CLONE_VM|CLONE_VFORK|SIGCHLD), no CLONE_THREAD, then execs.
         # Those children are processes, not threads: each must be waitable
@@ -1852,8 +1941,8 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         hidden_calls = [
             ("fork", 1), ("clone-thread", 15), ("clone3-thread", 15), ("waitid", 0),
             ("waitid-pid", 1), ("robust-thread", 1), ("robust-child", 1), ("robust-killed", 1),
-            ("sigtimedwait", 10), ("signal-left", -11), ("open", 1), ("fstat", 0), ("exe-link", -13), ("fd-link", -13),
-            ("fd-reopen", -13), ("proc-stat", 1), ("pipe", 0), ("unix-bind", 0),
+            ("sigtimedwait", 10), ("signal-left", -11), ("timer", 1), ("open", 1), ("fstat", 0),
+            ("exe-link", -13), ("fd-link", -13), ("fd-reopen", -13), ("proc-stat", 1), ("pipe", 0), ("unix-bind", 0),
             ("unix-bind-denied", -1), ("unix-listen", 0), ("unix-connect", 0), ("unix-byte", 1),
             ("peercred", 0), ("peercred-pid", 1), ("sendmsg", 1), ("recvmsg", 1),
             ("recvmsg-pid", 1), ("scm-rights", -1), ("recvmsg-empty", -11)]
@@ -1865,6 +1954,12 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             return [f"GINUX_FIXTURE: hidden-{name}={value}" for name, value in results]
 
         (root / "denied").mkdir(exist_ok=True)
+        # Catalog 1002 has the timer calls.
+        hidden_config = work / "hidden.toml"
+        hidden_config.write_text(
+            deny_config.read_text().replace("catalog = 2", "catalog = 1002"))
+        if "catalog = 1002" not in hidden_config.read_text():
+            raise RuntimeError("hidden program config not derived")
         for scenario, name, before, after in (
                 ("#d", "a program that cleared its dumpable flag",
                  first + hidden_lines(("prctl", 0), ("dumpable", 0)),
@@ -1874,7 +1969,7 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                  ["GINUX_FIXTURE: unreadable-hidden=1"], [])):
             for path in ("tmp/hidden.sock", "tmp/unreadable.sock"):
                 (root / path).unlink(missing_ok=True)
-            code, out = run(scenario, deny_config, configured_launch=True)
+            code, out = run(scenario, hidden_config, configured_launch=True)
             fixture_lines = [line for line in out.splitlines()
                              if line.startswith("GINUX_FIXTURE: ")]
             check(f"{name} is supervised like any other", code == 0
@@ -1924,7 +2019,7 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         # duplicates a descriptor of the first process, which needs the
         # capability.
         unprivileged = work / "unprivileged.toml"
-        unprivileged.write_text(deny_config.read_text().replace(
+        unprivileged.write_text(hidden_config.read_text().replace(
             'control = "paranoid"', 'control = "selective"'))
         (root / "scenario").write_text("#r")
 

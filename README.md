@@ -536,8 +536,11 @@ It adds `lstat`, `readv`, `pipe`, `nanosleep`, `link`, `sched_getaffinity`,
 `clock_getres`, `faccessat`, `renameat2`, `execveat`, `tkill`, `tgkill`,
 `preadv`, `preadv2`, `readahead`, `fadvise64`, `sendfile`, `copy_file_range`,
 `getxattr`, `lgetxattr`, `listxattr`, `llistxattr`, `setxattr`, `lsetxattr`,
-`removexattr` and `lremovexattr` to upstream catalog 2; `tkill` and `tgkill`
-are also `signal.virtual.deliver`. `preadv`, `preadv2`, `readahead`,
+`removexattr`, `lremovexattr`, `rt_sigsuspend`, `timer_create`,
+`timer_settime`, `timer_gettime`, `timer_delete` and `get_robust_list` to
+upstream catalog 2; `tkill`, `tgkill`, `rt_sigsuspend` and the timer calls are
+also `signal.virtual.deliver`. The last six are served by the native backend
+only and stay ENOSYS in configured launch. `preadv`, `preadv2`, `readahead`,
 `fadvise64` and the xattr reads and lists (with catalog 2's `fgetxattr` and
 `flistxattr`) are also `filesystem.path.read`, and the xattr changes (with
 `fsetxattr` and `fremovexattr`) `filesystem.path.write`, as their plain

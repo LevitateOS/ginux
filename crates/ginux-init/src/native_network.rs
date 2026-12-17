@@ -4,7 +4,7 @@
 //! sendto, sendmsg, and sendmmsg into a private read-only tracee mapping, then
 //! makes the host syscall consume only that snapshot. sendmmsg is replayed as
 //! bounded sendmsg calls because Linux writes `msg_len` into the caller's
-//! array.
+//! array. timer_create's event goes the same way.
 
 use crate::supervisor::{
     poke_replay_bytes, poke_tracee_bytes, read_tracee_memory, UserRegs, EFAULT, EINVAL, EPERM,
@@ -25,6 +25,7 @@ const SYS_SENDMSG: u64 = 46;
 const SYS_SENDMMSG: u64 = 307;
 const SYS_CONNECT: u64 = 42;
 const SYS_BIND: u64 = 49;
+const SIGEVENT_SIZE: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -147,6 +148,16 @@ impl Buffer {
         Ok(offset)
     }
 
+    /// The event `Pending::snapshot_sigevent` copied.
+    pub fn sigevent(&self) -> &[u8; SIGEVENT_SIZE] {
+        self.bytes[..SIGEVENT_SIZE].try_into().unwrap()
+    }
+
+    /// Names the host thread in that event (`sigev_notify_thread_id`).
+    pub fn set_sigevent_thread(&mut self, host_tid: u32) {
+        self.bytes[16..20].copy_from_slice(&host_tid.to_ne_bytes());
+    }
+
     fn read_u32(&self, offset: usize) -> u32 {
         u32::from_ne_bytes(self.bytes[offset..offset + 4].try_into().unwrap())
     }
@@ -241,6 +252,30 @@ impl Pending {
         let offset = buffer.copy_from_tracee(pid, regs.rsi, regs.rdx as usize, 8)?;
         pending.message_count = 1;
         pending.sockaddr_offset = offset;
+        pending.replay[0] = [regs.rdi, pending.address + offset as u64, regs.rdx, 0, 0, 0];
+        Ok(pending)
+    }
+
+    /// Snapshot the `struct sigevent` of a timer_create, the second argument
+    /// like the address of a connect, so the event that was checked is the one
+    /// the kernel reads.
+    pub fn snapshot_sigevent(
+        pid: usize,
+        slot: usize,
+        regs: &UserRegs,
+        buffer: &mut Buffer,
+    ) -> Result<Self, i64> {
+        buffer.reset();
+        let mut pending = Self {
+            phase: Phase::Map,
+            original_syscall: regs.orig_rax,
+            original: arguments(regs),
+            rip: regs.rip,
+            address: BASE + slot as u64 * STRIDE,
+            ..Self::empty()
+        };
+        let offset = buffer.copy_from_tracee(pid, regs.rsi, SIGEVENT_SIZE, 8)?;
+        pending.message_count = 1;
         pending.replay[0] = [regs.rdi, pending.address + offset as u64, regs.rdx, 0, 0, 0];
         Ok(pending)
     }

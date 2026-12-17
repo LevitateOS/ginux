@@ -3,7 +3,7 @@
 use core::fmt;
 
 pub const CATALOG_VERSION: u32 = 2;
-pub const MAX_OPERATIONS: usize = 216;
+pub const MAX_OPERATIONS: usize = 224;
 pub const DIGEST_HEX_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -246,6 +246,14 @@ pub static CONFIGURED_OPERATIONS: &[Operation] = &[
         "test-launch-signals"
     ),
     syscall!(
+        "rt_sigsuspend",
+        130,
+        Partial,
+        Action::Mediate,
+        "calling thread signal mask",
+        "test-native-supervision"
+    ),
+    syscall!(
         "sigaltstack",
         131,
         Partial,
@@ -350,6 +358,38 @@ pub static CONFIGURED_OPERATIONS: &[Operation] = &[
         "test-launch-image-io"
     ),
     syscall!(
+        "timer_create",
+        222,
+        Partial,
+        Action::Mediate,
+        "own process; instance limit",
+        "test-native-supervision"
+    ),
+    syscall!(
+        "timer_settime",
+        223,
+        Partial,
+        Action::Mediate,
+        "own process timer",
+        "test-native-supervision"
+    ),
+    syscall!(
+        "timer_gettime",
+        224,
+        Partial,
+        Action::Mediate,
+        "own process timer",
+        "test-native-supervision"
+    ),
+    syscall!(
+        "timer_delete",
+        226,
+        Partial,
+        Action::Mediate,
+        "own process timer",
+        "test-native-supervision"
+    ),
+    syscall!(
         "clock_getres",
         229,
         Partial,
@@ -380,6 +420,14 @@ pub static CONFIGURED_OPERATIONS: &[Operation] = &[
         Action::Mediate,
         "instance path and access mode",
         "test-launch-storage"
+    ),
+    syscall!(
+        "get_robust_list",
+        274,
+        Partial,
+        Action::Mediate,
+        "calling thread; native supervision only",
+        "test-native-supervision"
     ),
     syscall!(
         "splice",
@@ -2130,8 +2178,16 @@ impl EffectiveContract {
     /// syscall is explicitly denied; otherwise the syscall's own rule decides,
     /// so a semantic allowance cannot grant a syscall the contract does not
     /// list or denies.
+    ///
+    /// A timer is a signal the caller sends itself later, so the timer calls
+    /// are decided as signal delivery, not as a clock read, where the catalog
+    /// has them. Where it has not, they stay unknown.
     pub fn runtime_rule(&self, number: u64, semantic: Option<&str>) -> Option<&EffectiveRule> {
         let syscall = self.syscall_rule(number);
+        let semantic = match number {
+            222..=224 | 226 if syscall.is_some() => Some("signal.virtual.deliver"),
+            _ => semantic,
+        };
         let explicit_deny = |rule: &EffectiveRule| {
             matches!(rule.action, Action::Deny(_)) && rule.provenance != Provenance::DefaultDeny
         };
@@ -2872,10 +2928,71 @@ mod tests {
             (424, "signal.virtual.deliver"),
             (200, "signal.virtual.deliver"),
             (234, "signal.virtual.deliver"),
+            (130, "signal.virtual.deliver"),
             (113, "credential.virtual.set"),
             (114, "credential.virtual.set"),
         ] {
             assert_eq!(syscall_semantic_operation(number, 0), Some(id));
+        }
+    }
+
+    #[test]
+    fn timers_and_sigsuspend_need_the_signal_grant() {
+        // Granted as syscalls only, they stay unavailable; a denied family
+        // or a denied call is refused as policy.
+        let resolved = |allow: &[&[u8]], deny: &[&[u8]]| {
+            resolve_recipe_catalog(
+                CONFIGURED_CATALOG_VERSION,
+                Recipe {
+                    allow,
+                    deny_all: deny,
+                    read: &[],
+                    write: &[],
+                    execute: &[],
+                    connect: &[],
+                    listen: &[],
+                    process: &[],
+                    system: &[],
+                    deny: &[],
+                    syscall_allow: &[],
+                    syscall_deny: &[],
+                },
+            )
+            .unwrap()
+        };
+        let action = |contract: &EffectiveContract, number| {
+            contract
+                .runtime_rule(number, syscall_semantic_operation(number, 0))
+                .unwrap()
+                .action
+        };
+        let syscalls = b"syscall.*".as_slice();
+        let signals = b"signal.virtual.deliver".as_slice();
+        for number in [130, 222, 223, 224, 226] {
+            let granted = resolved(&[syscalls, signals], &[]);
+            assert_eq!(action(&granted, number), Action::Mediate, "{number}");
+            let absent = resolved(&[syscalls], &[]);
+            assert_eq!(action(&absent, number), Action::Deny(38), "{number}");
+            let denied = resolved(&[syscalls, signals], &[signals]);
+            assert_eq!(action(&denied, number), Action::Deny(1), "{number}");
+            // Catalog 2 has none of them.
+            let base = resolve(b"gate9-systemd-v1", &[], &[], &[]).unwrap();
+            assert!(base.syscall_rule(number).is_none(), "{number}");
+        }
+        // Where signals are denied too, a timer call the catalog lacks is
+        // unknown, not refused; 225 is in no catalog.
+        let base = resolve(b"gate9-systemd-v1", &[], &[], &[signals]).unwrap();
+        let configured = resolved(&[syscalls, signals], &[signals]);
+        for number in 222..=226 {
+            let semantic = syscall_semantic_operation(number, 0);
+            assert!(base.runtime_rule(number, semantic).is_none(), "{number}");
+        }
+        assert!(configured
+            .runtime_rule(225, syscall_semantic_operation(225, 0))
+            .is_none());
+        for number in [37, 38, 225] {
+            assert!(!catalog_operations(CONFIGURED_CATALOG_VERSION)
+                .any(|operation| operation.abi_number == Some(number)));
         }
     }
 
