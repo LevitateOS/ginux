@@ -4206,14 +4206,16 @@ fn native_proc_self_path(path: &[u8]) -> bool {
 /// virtual kernel answers `/proc/self/exe`, `/proc/thread-self/exe` and the
 /// caller's own `/proc/<pid>/exe` from the caller's image, the path the
 /// instance launched it with. Every other `/proc/<pid>/exe` stays unexposed.
-fn native_proc_self_exe_path(path: &[u8], current: TaskId) -> bool {
+fn native_proc_self_exe_path(path: &[u8], current: TaskId, processes: &ProcessTable<128>) -> bool {
     let Some(rest) = path.strip_prefix(b"/proc/") else {
         return false;
     };
     let Some(id) = rest.strip_suffix(b"/exe") else {
         return false;
     };
-    id == b"self" || id == b"thread-self" || native_parse_u64(id) == Some(u64::from(current.pid))
+    id == b"self"
+        || id == b"thread-self"
+        || native_parse_u64(id).is_some_and(|pid| native_names_caller(processes, current, pid))
 }
 
 /// Whether an open of the caller's own executable link may be served by
@@ -4273,6 +4275,36 @@ fn native_virtual_kernel_writable(path: &[u8]) -> bool {
         || path.ends_with(b"/oom_score_adj")
 }
 
+/// Whether a pid argument names the caller: its process or, as on Linux, the
+/// thread itself.
+fn native_names_caller(processes: &ProcessTable<128>, current: TaskId, pid: u64) -> bool {
+    pid == u64::from(current.pid)
+        || processes
+            .view(current)
+            .is_ok_and(|view| pid == u64::from(view.tgid))
+}
+
+/// Copy the process group the table holds into the broker's map for every
+/// live task of thread group `tgid`. The group belongs to the process, and
+/// the broker signals the foreground group one task at a time.
+fn native_sync_process_group(
+    pid_map: &BrokerPidMap,
+    processes: &ProcessTable<128>,
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    tgid: u32,
+) -> bool {
+    tasks
+        .iter()
+        .flatten()
+        .filter(|task| task.tracing)
+        .all(|task| match processes.view(task.virtual_id) {
+            Ok(view) if view.tgid == tgid => {
+                pid_map.update_process_group(task.host_pid, view.process_group)
+            }
+            _ => true,
+        })
+}
+
 fn native_virtual_task<'p, 'a>(
     path: &'p [u8],
     current: TaskId,
@@ -4284,16 +4316,27 @@ fn native_virtual_task<'p, 'a>(
         .iter()
         .position(|byte| *byte == b'/')
         .unwrap_or(rest.len());
-    let virtual_pid = if &rest[..slash] == b"self" {
+    // The process id a worker thread gets from getpid() names the process;
+    // as /proc/self it answers for the calling thread, so both spellings
+    // reach the same task. Only the thread's own id shows it as a thread.
+    let named = native_parse_u64(&rest[..slash]);
+    let own_process = &rest[..slash] == b"self"
+        || named.is_some_and(|pid| {
+            pid != u64::from(current.pid) && native_names_caller(processes, current, pid)
+        });
+    let virtual_pid = if own_process {
         current.pid
     } else {
-        u32::try_from(native_parse_u64(&rest[..slash])?).ok()?
+        u32::try_from(named?).ok()?
     };
     let supervisor = tasks
         .iter()
         .flatten()
         .find(|task| task.tracing && task.virtual_id.pid == virtual_pid)?;
-    let view = processes.view(supervisor.virtual_id).ok()?;
+    let mut view = processes.view(supervisor.virtual_id).ok()?;
+    if own_process {
+        view.id.pid = view.tgid;
+    }
     let leaf = if slash == rest.len() {
         b"".as_slice()
     } else {
@@ -5635,12 +5678,13 @@ fn native_virtual_kernel_link(
     path: &[u8],
     current: TaskId,
     host_pid: usize,
+    processes: &ProcessTable<128>,
     output: &mut [u8],
 ) -> Option<usize> {
     let mut length = 0usize;
     if path == b"/proc/self" {
-        native_buffer_append_u32(output, &mut length, current.pid)?;
-    } else if native_proc_self_exe_path(path, current) {
+        native_buffer_append_u32(output, &mut length, processes.view(current).ok()?.tgid)?;
+    } else if native_proc_self_exe_path(path, current, processes) {
         // Rust's std::env::current_exe reads /proc/self/exe; rustc's linker
         // wrapper refuses to run when that read fails. The image link is the
         // caller's own executable as seen from the instance root, not a host
@@ -5663,8 +5707,15 @@ fn native_virtual_kernel_link(
 /// `/proc/self/fd/N`, `/proc/<own pid>/fd/N`, `/proc/thread-self/fd/N` and
 /// `/proc/{self,<own pid>}/task/<own tid>/fd/N`. Another task's descriptor
 /// is None.
-fn native_virtual_proc_fd_number(path: &[u8], current: TaskId) -> Option<usize> {
-    let own = |id: &[u8]| id == b"self" || native_parse_u64(id) == Some(u64::from(current.pid));
+fn native_virtual_proc_fd_number(
+    path: &[u8],
+    current: TaskId,
+    processes: &ProcessTable<128>,
+) -> Option<usize> {
+    let own = |id: &[u8]| {
+        id == b"self"
+            || native_parse_u64(id).is_some_and(|pid| native_names_caller(processes, current, pid))
+    };
     let rest = path.strip_prefix(b"/proc/")?;
     let rest = match rest.strip_prefix(b"thread-self/") {
         Some(rest) => rest,
@@ -9658,7 +9709,8 @@ fn supervise_native(
             && syscall == 257
             && virtual_path_len.is_some_and(|length| {
                 let path = &virtual_path[..length];
-                native_proc_self_path(path) || native_proc_self_exe_path(path, task.virtual_id)
+                native_proc_self_path(path)
+                    || native_proc_self_exe_path(path, task.virtual_id, &processes)
             })
             && registers.rdx & 3 == 0
             && registers.rdx & (O_CREATE_HOST | O_TRUNC_HOST) as u64 == 0
@@ -10240,7 +10292,11 @@ fn supervise_native(
                 if mode == 3
                     && matches!(syscall, 2 | 257)
                     && virtual_path_len.is_some_and(|length| {
-                        native_proc_self_exe_path(&virtual_path[..length], task.virtual_id)
+                        native_proc_self_exe_path(
+                            &virtual_path[..length],
+                            task.virtual_id,
+                            &processes,
+                        )
                     })
                     && native_proc_self_exe_read_only(if syscall == 2 {
                         registers.rsi
@@ -10358,7 +10414,9 @@ fn supervise_native(
                             .strip_prefix(b"/proc/")
                             .and_then(|rest| rest.strip_suffix(b"/mountinfo"))
                             .and_then(native_parse_u64)
-                            == Some(u64::from(task.virtual_id.pid)))
+                            .is_some_and(|pid| {
+                                native_names_caller(&processes, task.virtual_id, pid)
+                            }))
                 {
                     task.mountinfo_fd = result;
                 }
@@ -10834,31 +10892,38 @@ fn supervise_native(
             {
                 let path = &virtual_path[..virtual_path_len.unwrap_or(0)];
                 let mut target = [0u8; NATIVE_PATH_MAX];
-                let target_len =
-                    if let Some(fd) = native_virtual_proc_fd_number(path, task.virtual_id) {
-                        match native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64) {
-                            Some(descriptor) => {
-                                let count = core::cmp::min(descriptor.path_len, target.len());
-                                target[..count].copy_from_slice(&descriptor.path[..count]);
-                                Ok(count)
-                            }
-                            None => native_fd_link_answer(
-                                host_pid,
-                                fd,
-                                native_fd_contains(
-                                    &descriptor_tables[task.descriptor_table].console_fds,
-                                    fd,
-                                ),
-                                &mut target,
-                            ),
+                let target_len = if let Some(fd) =
+                    native_virtual_proc_fd_number(path, task.virtual_id, &processes)
+                {
+                    match native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64) {
+                        Some(descriptor) => {
+                            let count = core::cmp::min(descriptor.path_len, target.len());
+                            target[..count].copy_from_slice(&descriptor.path[..count]);
+                            Ok(count)
                         }
-                    } else if path.windows(4).any(|part| part == b"/fd/") {
-                        // Another task's descriptor: not one this task can see.
-                        Err(-2)
-                    } else {
-                        native_virtual_kernel_link(path, task.virtual_id, host_pid, &mut target)
-                            .ok_or(-22)
-                    };
+                        None => native_fd_link_answer(
+                            host_pid,
+                            fd,
+                            native_fd_contains(
+                                &descriptor_tables[task.descriptor_table].console_fds,
+                                fd,
+                            ),
+                            &mut target,
+                        ),
+                    }
+                } else if path.windows(4).any(|part| part == b"/fd/") {
+                    // Another task's descriptor: not one this task can see.
+                    Err(-2)
+                } else {
+                    native_virtual_kernel_link(
+                        path,
+                        task.virtual_id,
+                        host_pid,
+                        &processes,
+                        &mut target,
+                    )
+                    .ok_or(-22)
+                };
                 let (address, capacity) = if syscall == 89 {
                     (registers.rsi as usize, registers.rdx as usize)
                 } else {
@@ -11090,7 +11155,8 @@ fn supervise_native(
                         .view(task.virtual_id)
                         .unwrap_or_else(|_| native_fail(instance, pid, b"native identity failed"));
                     match syscall {
-                        SYS_GETPID | ginux_core::SYS_GETTID => view.id.pid as i64,
+                        SYS_GETPID => view.tgid as i64,
+                        ginux_core::SYS_GETTID => view.id.pid as i64,
                         ginux_core::SYS_GETPPID => view.parent as i64,
                         ginux_core::SYS_GETPGRP => view.process_group as i64,
                         ginux_core::SYS_GETUID | ginux_core::SYS_GETEUID => {
@@ -11119,7 +11185,8 @@ fn supervise_native(
             }
             Action::Emulate if mode == 3 && syscall == ginux_core::SYS_GETPRIORITY => {
                 let self_process = registers.rdi == 0
-                    && (registers.rsi == 0 || registers.rsi == u64::from(task.virtual_id.pid));
+                    && (registers.rsi == 0
+                        || native_names_caller(&processes, task.virtual_id, registers.rsi));
                 let result = if self_process { 20 } else { -EPERM };
                 write_all(b"emulate surface=virtual-priority result=");
                 write_i64(result);
@@ -11136,7 +11203,8 @@ fn supervise_native(
             }
             Action::Emulate if mode == 3 && syscall == ginux_core::SYS_SETPRIORITY => {
                 let no_op_self = registers.rdi == 0
-                    && (registers.rsi == 0 || registers.rsi == u64::from(task.virtual_id.pid))
+                    && (registers.rsi == 0
+                        || native_names_caller(&processes, task.virtual_id, registers.rsi))
                     && registers.rdx == 0;
                 let result = if no_op_self { 0 } else { -EPERM };
                 write_all(b"emulate surface=virtual-priority result=");
@@ -11153,8 +11221,8 @@ fn supervise_native(
                 }
             }
             Action::Mediate if mode == 3 && syscall == 302 => {
-                let self_process =
-                    registers.rdi == 0 || registers.rdi == u64::from(task.virtual_id.pid);
+                let self_process = registers.rdi == 0
+                    || native_names_caller(&processes, task.virtual_id, registers.rdi);
                 let resource = usize::try_from(registers.rsi).unwrap_or(usize::MAX);
                 let old_limit = if resource < task.limits.len() {
                     task.limits[resource]
@@ -11452,13 +11520,10 @@ fn supervise_native(
                     .create_session(task.virtual_id)
                     .map(i64::from)
                     .unwrap_or(-EPERM);
-                if result >= 0 {
-                    let task_view = processes.view(task.virtual_id).unwrap_or_else(|_| {
-                        native_fail(instance, pid, b"native session view failed")
-                    });
-                    if !pid_map.update_process_group(host_pid, task_view.process_group) {
-                        native_fail(instance, pid, b"native session PID map update failed");
-                    }
+                if result >= 0
+                    && !native_sync_process_group(pid_map, &processes, &tasks, result as u32)
+                {
+                    native_fail(instance, pid, b"native session PID map update failed");
                 }
                 write_all(b"emulate surface=virtual-session result=");
                 write_i64(result);
@@ -11535,20 +11600,7 @@ fn supervise_native(
                             .ok()
                     });
                 let result = if let Some(changed_task) = changed_task {
-                    let task_view = processes.view(changed_task).unwrap_or_else(|_| {
-                        native_fail(instance, pid, b"native process group view failed")
-                    });
-                    let changed_supervisor = tasks
-                        .iter()
-                        .flatten()
-                        .find(|candidate| candidate.virtual_id == changed_task)
-                        .copied()
-                        .unwrap_or_else(|| {
-                            native_fail(instance, pid, b"native process group task missing")
-                        });
-                    if !pid_map
-                        .update_process_group(changed_supervisor.host_pid, task_view.process_group)
-                    {
+                    if !native_sync_process_group(pid_map, &processes, &tasks, changed_task.pid) {
                         native_fail(instance, pid, b"native process group PID map update failed");
                     }
                     0
