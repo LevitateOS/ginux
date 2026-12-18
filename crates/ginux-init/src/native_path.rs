@@ -5,7 +5,9 @@
 //! Policy and the host kernel therefore consume the same bounded bytes even
 //! when another task shares the caller's address space.
 
-use crate::supervisor::{poke_tracee_bytes, ptrace, UserRegs, EFAULT, EINVAL, PTRACE_PEEKDATA};
+use crate::supervisor::{
+    poke_tracee_bytes, ptrace, read_tracee_bytes, UserRegs, EFAULT, EINVAL, PTRACE_PEEKDATA,
+};
 
 const BASE: u64 = 0x6200_0000_0000;
 const SNAPSHOT_SIZE: usize = 16 * 1024;
@@ -20,12 +22,14 @@ pub enum Phase {
     Idle,
     Map,
     Call,
-    Unmap,
 }
 
 #[derive(Clone, Copy)]
 pub struct Pending {
     pub phase: Phase,
+    /// True when this call entered via `Phase::Map` and blocked tracee signals
+    /// with `native_replay_signal_begin`.
+    pub signal_masked: bool,
     syscall: u64,
     original: [u64; 6],
     replay: [u64; 6],
@@ -57,6 +61,44 @@ impl Buffer {
             return Err(-EFAULT);
         }
         let start = self.used;
+        // Fast path: bulk-read up to the current page boundary via process_vm_readv
+        // (1 syscall instead of N PTRACE_PEEKDATA syscalls), falling back to
+        // PTRACE_PEEKDATA if process_vm_readv is unavailable or fails.
+        let mut cursor = address;
+        let mut read_len = 0usize;
+        let mut chunk = [0u8; 256];
+        let mut vm_read_ok = true;
+        while read_len < MAX_STRING {
+            let page_rem = 4096 - ((cursor as usize) & 4095);
+            let want = chunk.len().min(page_rem).min(MAX_STRING - read_len);
+            let got = read_tracee_bytes(pid, cursor as usize, &mut chunk[..want]);
+            if got <= 0 {
+                vm_read_ok = false;
+                break;
+            }
+            let n = got as usize;
+            for &byte in &chunk[..n] {
+                if self.used == self.bytes.len() {
+                    return Err(-7);
+                }
+                self.bytes[self.used] = byte;
+                self.used += 1;
+                read_len += 1;
+                if byte == 0 {
+                    return Ok(start);
+                }
+                if read_len == MAX_STRING {
+                    return Err(-36);
+                }
+            }
+            cursor = cursor.checked_add(n as u64).ok_or(-EFAULT)?;
+        }
+        if vm_read_ok {
+            return Err(-36);
+        }
+
+        // Fallback: word-by-word PTRACE_PEEKDATA.
+        self.used = start;
         for offset in (0..MAX_STRING).step_by(8) {
             let mut word = 0u64;
             if ptrace(
@@ -90,6 +132,7 @@ impl Pending {
     pub const fn empty() -> Self {
         Self {
             phase: Phase::Idle,
+            signal_masked: false,
             syscall: 0,
             original: [0; 6],
             replay: [0; 6],
@@ -128,6 +171,7 @@ impl Pending {
         }
         Ok(Self {
             phase: Phase::Map,
+            signal_masked: true,
             syscall: regs.orig_rax,
             original,
             replay,
@@ -135,6 +179,23 @@ impl Pending {
             address,
             result: 0,
         })
+    }
+
+    /// Snapshot pathname arguments directly into an already-mapped persistent
+    /// read-only slot and rewrite `regs` in-place, avoiding mmap/munmap and
+    /// four ptrace stops per pathname syscall.
+    pub fn snapshot_in_place(
+        pid: usize,
+        snapshot_slot: usize,
+        regs: &mut UserRegs,
+        buffer: &mut Buffer,
+    ) -> Result<Self, i64> {
+        let mut pending = Self::snapshot(pid, snapshot_slot, regs, buffer)?;
+        poke_tracee_bytes(pid, pending.address as usize, &buffer.bytes[..buffer.used])?;
+        pending.phase = Phase::Call;
+        pending.signal_masked = false;
+        set_call(regs, pending.syscall, pending.replay);
+        Ok(pending)
     }
 
     pub fn map(&self, regs: &mut UserRegs) {
@@ -160,11 +221,6 @@ impl Pending {
         regs.rip == self.rip
             && match self.phase {
                 Phase::Call => regs.orig_rax == self.syscall && arguments(regs) == self.replay,
-                Phase::Unmap => {
-                    regs.orig_rax == 11
-                        && regs.rdi == self.address
-                        && regs.rsi == SNAPSHOT_SIZE as u64
-                }
                 _ => false,
             }
     }
@@ -214,17 +270,6 @@ impl Pending {
         args[argument] = address;
         set_call(regs, self.syscall, args);
         Ok(())
-    }
-
-    pub fn unmap(&mut self, regs: &mut UserRegs, result: i64) {
-        self.result = result;
-        self.phase = Phase::Unmap;
-        set_replay(
-            regs,
-            self.rip,
-            11,
-            [self.address, SNAPSHOT_SIZE as u64, 0, 0, 0, 0],
-        );
     }
 
     pub fn restore(&mut self, regs: &mut UserRegs) -> bool {

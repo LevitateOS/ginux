@@ -3420,6 +3420,7 @@ struct NativeSupervisorTask {
     // its replay mapping in the siblings' old mm, so task-table slots cannot
     // safely double as reusable mapping identities.
     path_snapshot_slot: usize,
+    path_snapshot_mapped: bool,
     clone_call: native_clone::Pending,
     network_call: native_network::Pending,
     path_call: native_path::Pending,
@@ -6167,6 +6168,7 @@ fn supervise_native(
     tasks[0] = Some(NativeSupervisorTask {
         host_pid: pid,
         path_snapshot_slot: 0,
+        path_snapshot_mapped: false,
         clone_call: native_clone::Pending::empty(),
         network_call: native_network::Pending::empty(),
         path_call: native_path::Pending::empty(),
@@ -6558,6 +6560,7 @@ fn supervise_native(
             tasks[child_slot] = Some(NativeSupervisorTask {
                 host_pid: child_host_pid,
                 path_snapshot_slot: child_path_snapshot_slot,
+                path_snapshot_mapped: false,
                 clone_call: if task.clone_call.phase == native_clone::Phase::Call {
                     task.clone_call.child()
                 } else {
@@ -6670,6 +6673,7 @@ fn supervise_native(
             if task.path_call.phase != native_path::Phase::Idle {
                 task.path_call = native_path::Pending::empty();
             }
+            task.path_snapshot_mapped = false;
             if task.filesystem_lease != ginux_fs_policy::namespace_commit::Lease::None {
                 if !filesystem_barrier.release(task_index, task.host_pid, task.filesystem_lease) {
                     native_fail(instance, pid, b"native exec filesystem barrier lost");
@@ -7090,6 +7094,7 @@ fn supervise_native(
         let starts_path_snapshot = seccomp_entry
             && mode == 3
             && task.path_call.phase == native_path::Phase::Idle
+            && !task.path_snapshot_mapped
             && native_path::has_snapshot(registers.orig_rax);
         if seccomp_entry && !starts_path_snapshot {
             let syscall = registers.orig_rax;
@@ -7208,29 +7213,13 @@ fn supervise_native(
             }
             continue;
         }
-        if seccomp_entry
-            && matches!(
-                task.path_call.phase,
-                native_path::Phase::Call | native_path::Phase::Unmap
-            )
-        {
+        if seccomp_entry && task.path_call.phase == native_path::Phase::Call {
             if !task.path_call.matches_entry(&registers) {
                 native_fail(instance, pid, b"native path replay mismatch");
             }
-            if task.path_call.phase == native_path::Phase::Unmap {
-                task.awaiting_exit = true;
-                tasks[task_index] = Some(task);
-                if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_killed_or_fail(
-                        instance,
-                        pid,
-                        host_pid,
-                        b"native path cleanup resume failed",
-                    );
-                }
-                continue;
-            }
-            if !native_replay_signal_enter_call(host_pid, &mut task.replay_signal_mask) {
+            if task.path_call.signal_masked
+                && !native_replay_signal_enter_call(host_pid, &mut task.replay_signal_mask)
+            {
                 native_killed_or_fail(
                     instance,
                     pid,
@@ -7365,6 +7354,7 @@ fn supervise_native(
                         tasks[task_index] = Some(task);
                         continue;
                     }
+                    task.path_snapshot_mapped = true;
                     task.awaiting_exit = false;
                     tasks[task_index] = Some(task);
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
@@ -7380,51 +7370,21 @@ fn supervise_native(
                     continue;
                 }
                 Phase::Call => {
-                    if !native_replay_signal_enter_private(host_pid, &mut task.replay_signal_mask) {
-                        native_killed_or_fail(
-                            instance,
-                            pid,
-                            host_pid,
-                            b"native path cleanup mask failed",
-                        );
-                        tasks[task_index] = Some(task);
-                        continue;
-                    }
+                    // Keep the per-slot PROT_READ mapping resident for subsequent
+                    // path syscalls by this task instead of unmapping every call.
                     let result = if task.override_exit {
                         task.override_result
                     } else {
                         registers.rax as i64
                     };
-                    task.path_call.unmap(&mut registers, result);
-                    task.awaiting_exit = false;
-                    task.override_exit = false;
-                    tasks[task_index] = Some(task);
-                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                        || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
-                    {
-                        native_killed_or_fail(
-                            instance,
-                            pid,
-                            host_pid,
-                            b"native path cleanup start failed",
-                        );
-                    }
-                    continue;
-                }
-                Phase::Unmap => {
-                    if registers.rax as i64 != 0 {
-                        native_fail(instance, pid, b"native path snapshot cleanup failed");
-                    }
+                    let was_signal_masked = task.path_call.signal_masked;
+                    task.path_call.result = result;
                     let _reissued = task.path_call.restore(&mut registers);
-                    if !native_replay_signal_finish(host_pid, &mut task.replay_signal_mask) {
-                        native_killed_or_fail(
-                            instance,
-                            pid,
-                            host_pid,
-                            b"native path mask restore failed",
-                        );
-                        tasks[task_index] = Some(task);
-                        continue;
+                    if was_signal_masked {
+                        // `native_replay_signal_enter_call` already restored the
+                        // caller's signal mask when entering `Phase::Call`; retire
+                        // the bookkeeping without an unmap phase.
+                        task.replay_signal_mask = EMPTY_REPLAY_SIGNAL_MASK;
                     }
                     task.override_exit = true;
                     task.override_result = registers.rax as i64;
@@ -8390,60 +8350,106 @@ fn supervise_native(
             && task.path_call.phase == native_path::Phase::Idle
             && native_path::has_snapshot(registers.orig_rax)
         {
-            match native_path::Pending::snapshot(
-                host_pid,
-                task.path_snapshot_slot,
-                &registers,
-                &mut path_buffers[task_index],
-            ) {
-                Ok(snapshot) => {
-                    task.path_call = snapshot;
-                    if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
-                        native_killed_or_fail(
-                            instance,
-                            pid,
-                            host_pid,
-                            b"native path mask block failed",
-                        );
-                        task.path_call = native_path::Pending::empty();
+            if task.path_snapshot_mapped {
+                match native_path::Pending::snapshot_in_place(
+                    host_pid,
+                    task.path_snapshot_slot,
+                    &mut registers,
+                    &mut path_buffers[task_index],
+                ) {
+                    Ok(snapshot) => {
+                        task.path_call = snapshot;
+                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                        {
+                            native_killed_or_fail(
+                                instance,
+                                pid,
+                                host_pid,
+                                b"native path in-place register update failed",
+                            );
+                            task.path_call = native_path::Pending::empty();
+                            tasks[task_index] = Some(task);
+                            continue;
+                        }
+                    }
+                    Err(error) => {
+                        sequence += 1;
+                        task.syscall = registers.orig_rax;
+                        registers.orig_rax = u64::MAX;
+                        task.awaiting_exit = true;
+                        task.override_exit = true;
+                        task.override_result = error;
+                        line(b"emulate surface=immutable-filesystem-path result=invalid");
                         tasks[task_index] = Some(task);
+                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                            || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                        {
+                            native_killed_or_fail(
+                                instance,
+                                pid,
+                                host_pid,
+                                b"native path snapshot denial failed",
+                            );
+                        }
                         continue;
                     }
-                    task.path_call.map(&mut registers);
-                    task.awaiting_exit = true;
-                    tasks[task_index] = Some(task);
-                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                        || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
-                    {
-                        native_killed_or_fail(
-                            instance,
-                            pid,
-                            host_pid,
-                            b"native path snapshot setup failed",
-                        );
-                    }
-                    continue;
                 }
-                Err(error) => {
-                    sequence += 1;
-                    task.syscall = registers.orig_rax;
-                    registers.orig_rax = u64::MAX;
-                    task.awaiting_exit = true;
-                    task.override_exit = true;
-                    task.override_result = error;
-                    line(b"emulate surface=immutable-filesystem-path result=invalid");
-                    tasks[task_index] = Some(task);
-                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                        || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
-                    {
-                        native_killed_or_fail(
-                            instance,
-                            pid,
-                            host_pid,
-                            b"native path snapshot denial failed",
-                        );
+            } else {
+                match native_path::Pending::snapshot(
+                    host_pid,
+                    task.path_snapshot_slot,
+                    &registers,
+                    &mut path_buffers[task_index],
+                ) {
+                    Ok(snapshot) => {
+                        task.path_call = snapshot;
+                        if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
+                            native_killed_or_fail(
+                                instance,
+                                pid,
+                                host_pid,
+                                b"native path mask block failed",
+                            );
+                            task.path_call = native_path::Pending::empty();
+                            tasks[task_index] = Some(task);
+                            continue;
+                        }
+                        task.path_call.map(&mut registers);
+                        task.awaiting_exit = true;
+                        tasks[task_index] = Some(task);
+                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                            || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                        {
+                            native_killed_or_fail(
+                                instance,
+                                pid,
+                                host_pid,
+                                b"native path snapshot setup failed",
+                            );
+                        }
+                        continue;
                     }
-                    continue;
+                    Err(error) => {
+                        sequence += 1;
+                        task.syscall = registers.orig_rax;
+                        registers.orig_rax = u64::MAX;
+                        task.awaiting_exit = true;
+                        task.override_exit = true;
+                        task.override_result = error;
+                        line(b"emulate surface=immutable-filesystem-path result=invalid");
+                        tasks[task_index] = Some(task);
+                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                            || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                        {
+                            native_killed_or_fail(
+                                instance,
+                                pid,
+                                host_pid,
+                                b"native path snapshot denial failed",
+                            );
+                        }
+                        continue;
+                    }
                 }
             }
         }

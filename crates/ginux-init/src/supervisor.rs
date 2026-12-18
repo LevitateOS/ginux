@@ -340,6 +340,37 @@ pub fn fault_errno(error: i64) -> i64 {
     }
 }
 
+/// Bulk-read up to `out.len()` bytes from a tracee's address space using
+/// `process_vm_readv` (syscall 310), returning the byte count or a negative
+/// errno on failure.
+pub fn read_tracee_bytes(pid: usize, address: usize, out: &mut [u8]) -> isize {
+    const SYS_PROCESS_VM_READV: usize = 310;
+    #[repr(C)]
+    struct IoVec {
+        iov_base: usize,
+        iov_len: usize,
+    }
+    let local = IoVec {
+        iov_base: out.as_mut_ptr() as usize,
+        iov_len: out.len(),
+    };
+    let remote = IoVec {
+        iov_base: address,
+        iov_len: out.len(),
+    };
+    unsafe {
+        syscall6(
+            SYS_PROCESS_VM_READV,
+            pid,
+            &local as *const IoVec as usize,
+            1,
+            &remote as *const IoVec as usize,
+            1,
+            0,
+        )
+    }
+}
+
 /// Merge `bytes` into the tracee's aligned words with `PTRACE_PEEKDATA` and
 /// `PTRACE_POKEDATA`, preserving every neighboring byte. Ptrace writes ignore
 /// page protections. Returns the raw negative errno of the first failed
