@@ -12985,22 +12985,53 @@ fn supervise_native(
                 } else {
                     balanced_surface(syscall)
                 }));
-                task.awaiting_exit = true;
-                if mode != 3 {
-                    if let Some(result) = balanced_mediated_result(syscall) {
-                        task.override_exit = true;
-                        task.override_result = result;
+                let skip_exit = mode == 3
+                    && !task.override_exit
+                    && task.path_call.phase == native_path::Phase::Idle
+                    && task.network_call.phase == native_network::Phase::Idle
+                    && task.clone_call.phase == native_clone::Phase::Idle
+                    && task.filesystem_lease == ginux_fs_policy::namespace_commit::Lease::None
+                    && task.descriptor_barrier == usize::MAX
+                    && task.close_range_split.stage == NativeCloseRangeStage::Idle
+                    && !task.scm_rights_cleanup.active
+                    && task.pending_device_arguments.is_none()
+                    && task.waitid_info == 0
+                    && task.pipe2_address == 0
+                    && task.pending_socket_type == 0
+                    && task.pending_getsockname == 0
+                    && task.translated_rdi == 0
+                    && native_syscall_can_skip_exit(syscall);
+                if skip_exit {
+                    task.awaiting_exit = false;
+                    task.entry_call = None;
+                    if ptrace(PTRACE_CONT, host_pid, 0, 0) < 0 {
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native mediated syscall resume failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
-                }
-                if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_killed_or_fail(
-                        instance,
-                        pid,
-                        host_pid,
-                        b"native mediated syscall failed",
-                    );
-                    tasks[task_index] = Some(task);
-                    continue;
+                } else {
+                    task.awaiting_exit = true;
+                    if mode != 3 {
+                        if let Some(result) = balanced_mediated_result(syscall) {
+                            task.override_exit = true;
+                            task.override_result = result;
+                        }
+                    }
+                    if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native mediated syscall failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
+                    }
                 }
             }
             Action::Mediate => {
@@ -13042,6 +13073,39 @@ fn supervise_native(
         }
         tasks[task_index] = Some(task);
     }
+}
+
+/// Mode-3 mediated syscalls that have no post-exit supervisor bookkeeping and
+/// cannot return ERESTART_RESTARTBLOCK, so the supervisor can resume with
+/// PTRACE_CONT instead of stopping again on syscall exit.
+const fn native_syscall_can_skip_exit(syscall: u64) -> bool {
+    matches!(
+        syscall,
+        0   // read
+        | 1 // write
+        | 8 // lseek
+        | 10 // mprotect
+        | 12 // brk
+        | 13 // rt_sigaction
+        | 14 // rt_sigprocmask
+        | 15 // rt_sigreturn
+        | 17 // pread64
+        | 18 // pwrite64
+        | 19 // readv
+        | 20 // writev
+        | 28 // madvise
+        | 74 // fsync
+        | 75 // fdatasync
+        | 77 // ftruncate
+        | 96 // gettimeofday
+        | 131 // sigaltstack
+        | 217 // getdents64
+        | 228 // clock_gettime
+        | 229 // clock_getres
+        | 285 // fallocate
+        | 306 // syncfs
+        | 318 // getrandom
+    )
 }
 
 fn native_clone_start_child(task: &mut NativeSupervisorTask) -> Option<()> {
