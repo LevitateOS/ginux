@@ -35,6 +35,7 @@ mod fs_hooks;
 mod launch;
 mod launch_storage;
 mod launch_tasks;
+mod memory_cgroup;
 mod native_clone;
 mod native_network;
 mod native_path;
@@ -89,8 +90,8 @@ use ginux_devices::{
     Partition, IOCTL_CONSOLE_GET_SIZE,
 };
 use ginux_instance::{
-    DispatchMode, ExecutionBackend, ExecutionProfile, Instance, InstanceConfig, NetworkBackend,
-    NetworkProtocol,
+    DispatchMode, ExecutionBackend, ExecutionProfile, FilesystemChange, Instance, InstanceConfig,
+    NetworkBackend, NetworkProtocol,
 };
 use ginux_kernel_views::{
     CgroupFs, IdentityFs, IdentityView, MemoryView, MountView, NamespaceView, ProcFs, SysFs,
@@ -303,8 +304,13 @@ extern "C" fn rust_main(initial_stack: *const usize) -> ! {
         Some(Command::Native(config_path, root_path, mode)) => {
             native_main(config_path, root_path, mode, None)
         }
-        Some(Command::NativeResult(config_path, root_path, result_path)) => {
-            native_result::set(result_path);
+        Some(Command::NativeConfigured(config_path, root_path, result_path, memory_cgroup)) => {
+            if !result_path.is_null() {
+                native_result::set(result_path);
+            }
+            if !memory_cgroup.is_null() {
+                memory_cgroup::set(memory_cgroup);
+            }
             native_main(config_path, root_path, 3, None)
         }
         Some(Command::NativeHook(config_path, root_path, index)) => {
@@ -3444,6 +3450,10 @@ fn native_tracee(
     } < 0
     {
         native_tracee_setup_fail(127);
+    }
+    if !memory_cgroup::join() {
+        write_all(b"GINUX_MEMORY_CGROUP: result=failed\n");
+        native_tracee_setup_fail(119);
     }
     let null_fd = unsafe {
         syscall4(
@@ -8046,11 +8056,7 @@ fn supervise_native(
                 task.filesystem_wait
             } else if mode == 3
                 && syscall == 49
-                && !instance
-                    .config()
-                    .filesystem_write_deny
-                    .as_slice()
-                    .is_empty()
+                && instance.config().filesystem_changes_restricted()
                 && matches!(
                     native_socket_family(
                         &descriptor_tables[task.descriptor_table],
@@ -9619,11 +9625,7 @@ fn supervise_native(
         // that is no AF_UNIX address is replayed unchanged, so the kernel
         // answers it exactly as before (EINVAL, ENOTSOCK, an Internet bind).
         let mut unix_address = None;
-        let deny_list = !instance
-            .config()
-            .filesystem_write_deny
-            .as_slice()
-            .is_empty();
+        let deny_list = instance.config().filesystem_changes_restricted();
         let unix_socket_family = if mode == 3 && matches!(syscall, 42 | 49) {
             native_socket_family(
                 &descriptor_tables[task.descriptor_table],
@@ -10160,6 +10162,11 @@ fn supervise_native(
                         AT_FDCWD as u64,
                         registers.rdi as usize,
                         true,
+                        if registers.rsi & O_CREATE_HOST as u64 != 0 {
+                            PathChange::OpenCreate
+                        } else {
+                            PathChange::Write
+                        },
                     )
                 }
                 76 | 83 | 84 | 85 | 87 | 90 | 133 => native_write_path_denied(
@@ -10169,6 +10176,11 @@ fn supervise_native(
                     AT_FDCWD as u64,
                     registers.rdi as usize,
                     matches!(syscall, 76 | 85 | 90),
+                    match syscall {
+                        83 | 133 => PathChange::CreateNew,
+                        85 => PathChange::OpenCreate,
+                        _ => PathChange::Write,
+                    },
                 ),
                 82 | 86 => {
                     native_write_path_denied(
@@ -10178,6 +10190,7 @@ fn supervise_native(
                         AT_FDCWD as u64,
                         registers.rdi as usize,
                         false,
+                        PathChange::Write,
                     ) || native_write_path_denied(
                         instance.config(),
                         root_descriptor,
@@ -10185,6 +10198,7 @@ fn supervise_native(
                         AT_FDCWD as u64,
                         registers.rsi as usize,
                         false,
+                        PathChange::Create,
                     )
                 }
                 88 => native_write_path_denied(
@@ -10194,6 +10208,7 @@ fn supervise_native(
                     AT_FDCWD as u64,
                     registers.rsi as usize,
                     false,
+                    PathChange::CreateNew,
                 ),
                 // The console has no instance path; any other descriptor,
                 // standard streams included, is judged by its file.
@@ -10213,6 +10228,11 @@ fn supervise_native(
                         registers.rdi,
                         registers.rsi as usize,
                         true,
+                        if registers.rdx & O_CREATE_HOST as u64 != 0 {
+                            PathChange::OpenCreate
+                        } else {
+                            PathChange::Write
+                        },
                     )
                 }
                 258 | 259 | 263 | 268 => native_write_path_denied(
@@ -10222,6 +10242,11 @@ fn supervise_native(
                     registers.rdi,
                     registers.rsi as usize,
                     syscall == 268,
+                    if matches!(syscall, 258 | 259) {
+                        PathChange::CreateNew
+                    } else {
+                        PathChange::Write
+                    },
                 ),
                 452 => native_at_write_denied(
                     instance.config(),
@@ -10240,6 +10265,7 @@ fn supervise_native(
                     AT_FDCWD as u64,
                     registers.rdi as usize,
                     true,
+                    PathChange::Write,
                 ),
                 189 | 198 => native_write_path_denied(
                     instance.config(),
@@ -10248,6 +10274,7 @@ fn supervise_native(
                     AT_FDCWD as u64,
                     registers.rdi as usize,
                     false,
+                    PathChange::Write,
                 ),
                 // An ioctl may change the inode of the descriptor's file
                 // whatever its access mode; only known queries pass unjudged.
@@ -10297,6 +10324,7 @@ fn supervise_native(
                         registers.rdi,
                         registers.rsi as usize,
                         false,
+                        PathChange::Write,
                     ) || native_write_path_denied(
                         instance.config(),
                         root_descriptor,
@@ -10304,6 +10332,7 @@ fn supervise_native(
                         registers.rdx,
                         registers.r10 as usize,
                         false,
+                        PathChange::Create,
                     )
                 }
                 265 => {
@@ -10330,6 +10359,7 @@ fn supervise_native(
                         registers.rdx,
                         registers.r10 as usize,
                         false,
+                        PathChange::CreateNew,
                     )
                 }
                 266 => native_write_path_denied(
@@ -10339,6 +10369,7 @@ fn supervise_native(
                     registers.rsi,
                     registers.rdx as usize,
                     false,
+                    PathChange::CreateNew,
                 ),
                 // A bind of an AF_UNIX socket to a path creates the socket's
                 // inode there: judged from the copied address.
@@ -10749,10 +10780,25 @@ fn supervise_native(
                 continue;
             }
         }
+        // clone3 is judged where its arguments are copied.
+        let task_limit_reached = mode == 3
+            && !bootstrap_phase
+            && matches!(syscall, 56..=58)
+            && native_task_limit_reached(
+                instance.config(),
+                &processes,
+                creators & !(1u128 << task_index),
+                if syscall == 56 { registers.rdi } else { 0 },
+            );
         let decision = if local_policy_denied || descriptor_authority_denied {
             ginux_core::Decision {
                 syscall,
                 action: Action::Deny(EPERM as i32),
+            }
+        } else if task_limit_reached && !matches!(contract_action, ContractAction::Deny(_)) {
+            ginux_core::Decision {
+                syscall,
+                action: Action::Deny(EAGAIN as i32),
             }
         } else {
             match contract_action {
@@ -13918,6 +13964,16 @@ fn supervise_native(
                         {
                             return Err(error);
                         }
+                        if !bootstrap_phase
+                            && native_task_limit_reached(
+                                instance.config(),
+                                &processes,
+                                creators & !(1u128 << task_index),
+                                snapshot.flags(),
+                            )
+                        {
+                            return Err(-EAGAIN);
+                        }
                         if snapshot.flags() & 0x2_0000_0000 != 0 {
                             let owned = native_virtual_kernel_fd(
                                 &virtual_kernel_fds,
@@ -14317,6 +14373,25 @@ fn native_end_task(task: &mut NativeSupervisorTask) -> bool {
     }
     let _ = ptrace(PTRACE_CONT, task.host_pid, 0, 0);
     true
+}
+
+/// Whether one more task would exceed `max_processes` or `max_threads` (which
+/// counts every task, a process's first thread included). Ended processes
+/// count until they are waited for, as in the kernel. `creating` holds the
+/// other tasks inside a fork or clone, whose children are not in the table yet;
+/// each counts as a process, so a limit is never exceeded.
+fn native_task_limit_reached(
+    config: &InstanceConfig,
+    processes: &ProcessTable<128>,
+    creating: u128,
+    clone_flags: u64,
+) -> bool {
+    let creating = u64::from(creating.count_ones());
+    if processes.active() as u64 + creating >= config.process_max_threads {
+        return true;
+    }
+    clone_flags & crate::process_hooks::CLONE_THREAD == 0
+        && processes.active_processes() as u64 + creating >= config.process_max_processes
 }
 
 /// Whether three quarters of the task table are in use. The instance ends when
@@ -16177,7 +16252,7 @@ fn native_proc_fd_link_denied(
     target: Option<&[u8]>,
     follow_final: bool,
 ) -> bool {
-    if config.filesystem_write_deny.as_slice().is_empty() {
+    if !config.filesystem_changes_restricted() {
         return false;
     }
     let Some(target) = target else {
@@ -16189,7 +16264,8 @@ fn native_proc_fd_link_denied(
     else {
         return true;
     };
-    let denied = config.filesystem_write_denied(&resolved[..resolved_len]);
+    let denied =
+        config.filesystem_change_denied(&resolved[..resolved_len], FilesystemChange::Write);
     if denied {
         write_all(b"GINUX_POLICY_PATH: requested=");
         write_all(target);
@@ -16469,8 +16545,90 @@ fn native_resolve_instance_path(
     Some(length)
 }
 
-/// Whether a write to the path argument is refused by the filesystem deny
-/// list. With no deny entries this returns at once, without touching the
+/// What a call does to the path it names.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PathChange {
+    /// Changes, renames away or removes what is there.
+    Write,
+    /// An open that makes the file if it is missing and writes it otherwise.
+    OpenCreate,
+    /// Puts a name there, replacing what has it (a rename).
+    Create,
+    /// Makes a new name, and fails without effect if it exists.
+    CreateNew,
+}
+
+/// Whether `resolved`, a link-free path in the instance root, may not be
+/// changed as `call` does. Where only the missing grant refuses it and the
+/// call can have no effect (making a name that exists, changing one that does
+/// not), it is left to the kernel, whose EEXIST or ENOENT programs rely on:
+/// nobody in the instance may make or remove that name in between. An
+/// explicit deny always refuses.
+fn native_change_denied(
+    config: &InstanceConfig,
+    root_descriptor: usize,
+    resolved: &[u8],
+    call: PathChange,
+) -> bool {
+    if config.filesystem_write_denied(resolved) {
+        return true;
+    }
+    let denied = |change| config.filesystem_change_denied(resolved, change);
+    let exists = || native_instance_name_exists(root_descriptor, resolved);
+    match call {
+        PathChange::Write => {
+            denied(FilesystemChange::Write)
+                && (ginux_instance::is_standard_device(resolved) || exists())
+        }
+        PathChange::Create => {
+            denied(FilesystemChange::Create) || (denied(FilesystemChange::Write) && exists())
+        }
+        PathChange::CreateNew => denied(FilesystemChange::Create) && !exists(),
+        // The supervisor serves the standard devices itself, so they need no
+        // file in the root.
+        PathChange::OpenCreate if ginux_instance::is_standard_device(resolved) => {
+            denied(FilesystemChange::Write)
+        }
+        PathChange::OpenCreate => {
+            let (write, create) = (
+                denied(FilesystemChange::Write),
+                denied(FilesystemChange::Create),
+            );
+            if write == create || exists() {
+                write
+            } else {
+                create
+            }
+        }
+    }
+}
+
+fn native_instance_name_exists(root_descriptor: usize, resolved: &[u8]) -> bool {
+    const SYS_NEWFSTATAT_HOST: usize = 262;
+    const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+    let relative = resolved.strip_prefix(b"/").unwrap_or(resolved);
+    let mut name = [0u8; NATIVE_PATH_MAX + 1];
+    if relative.is_empty() {
+        return true;
+    }
+    if relative.len() >= name.len() {
+        return false;
+    }
+    name[..relative.len()].copy_from_slice(relative);
+    let mut stat = [0u8; 144];
+    unsafe {
+        syscall4(
+            SYS_NEWFSTATAT_HOST,
+            root_descriptor,
+            name.as_ptr() as usize,
+            stat.as_mut_ptr() as usize,
+            AT_SYMLINK_NOFOLLOW,
+        ) == 0
+    }
+}
+
+/// Whether a write to the path argument is refused by the filesystem and
+/// device lists. With no such rules this returns at once, without touching the
 /// buffers native_write_path_resolved_denied needs. `follow_final` is false
 /// for calls that act on the final name itself (unlink, rmdir, rename,
 /// link, symlink, mkdir, mknod), so a link to a denied file can be removed or
@@ -16482,8 +16640,9 @@ fn native_write_path_denied(
     dirfd: u64,
     address: usize,
     follow_final: bool,
+    call: PathChange,
 ) -> bool {
-    if config.filesystem_write_deny.as_slice().is_empty() {
+    if !config.filesystem_changes_restricted() {
         return false;
     }
     native_write_path_resolved_denied(
@@ -16493,6 +16652,7 @@ fn native_write_path_denied(
         dirfd,
         address,
         follow_final,
+        call,
     )
 }
 
@@ -16504,6 +16664,7 @@ fn native_write_path_resolved_denied(
     dirfd: u64,
     address: usize,
     follow_final: bool,
+    call: PathChange,
 ) -> bool {
     let mut path = [0u8; 2 * NATIVE_PATH_MAX];
     let Some(length) = native_instance_path(host_pid, dirfd, address, &mut path) else {
@@ -16518,7 +16679,7 @@ fn native_write_path_resolved_denied(
     ) else {
         return true;
     };
-    let denied = config.filesystem_write_denied(&resolved[..resolved_len]);
+    let denied = native_change_denied(config, root_descriptor, &resolved[..resolved_len], call);
     if denied {
         write_all(b"GINUX_POLICY_PATH: requested=");
         write_all(&path[..length]);
@@ -16538,14 +16699,14 @@ fn native_write_path_resolved_denied(
 /// always served as a copy of N (NativeReopen::by_path), and a copy cannot
 /// give more access than N already has.
 fn native_reopen_write_denied(config: &InstanceConfig, reopen: &NativeReopen) -> bool {
-    if config.filesystem_write_deny.as_slice().is_empty() || !reopen.write_intent() {
+    if !config.filesystem_changes_restricted() || !reopen.write_intent() {
         return false;
     }
     let Some(target) = reopen.target() else {
         return false;
     };
     let target = target.strip_suffix(b" (deleted)").unwrap_or(target);
-    let denied = config.filesystem_write_denied(target);
+    let denied = config.filesystem_change_denied(target, FilesystemChange::Write);
     if denied {
         write_all(b"GINUX_POLICY_PATH: requested=/dev/fd/");
         write_u64(reopen.fd as u64);
@@ -16568,7 +16729,7 @@ fn native_fd_write_denied(
     fd: u64,
     console: bool,
 ) -> bool {
-    if config.filesystem_write_deny.as_slice().is_empty() {
+    if !config.filesystem_changes_restricted() {
         return false;
     }
     native_fd_resolved_write_denied(config, host_pid, Some(fd as u32), console)
@@ -16593,7 +16754,7 @@ fn native_fd_resolved_write_denied(
     };
     let target = &target[..length];
     let target = target.strip_suffix(b" (deleted)").unwrap_or(target);
-    let denied = config.filesystem_write_denied(target);
+    let denied = config.filesystem_change_denied(target, FilesystemChange::Write);
     if denied {
         match fd {
             Some(fd) => {
@@ -16666,7 +16827,7 @@ fn native_ioctl_write_denied(
     fd: u64,
     console: bool,
 ) -> bool {
-    if config.filesystem_write_deny.as_slice().is_empty() {
+    if !config.filesystem_changes_restricted() {
         return false;
     }
     let exempt = console || !native_fd_names_file(host_pid, fd as u32 as usize);
@@ -16712,7 +16873,7 @@ fn native_fd_resize_denied(
     fd: u64,
     console: bool,
 ) -> bool {
-    if config.filesystem_write_deny.as_slice().is_empty() {
+    if !config.filesystem_changes_restricted() {
         return false;
     }
     let exempt = console || native_fd_is_memfd(host_pid, fd as u32 as usize);
@@ -16765,7 +16926,7 @@ fn native_at_write_denied(
     empty_path: bool,
     console: bool,
 ) -> bool {
-    if config.filesystem_write_deny.as_slice().is_empty() {
+    if !config.filesystem_changes_restricted() {
         return false;
     }
     if empty_path && tracee_string_equals(host_pid, address, b"") {
@@ -16782,6 +16943,7 @@ fn native_at_write_denied(
         dirfd,
         address,
         follow_final,
+        PathChange::Write,
     )
 }
 
@@ -16798,7 +16960,7 @@ fn native_write_name_denied(
     host_pid: usize,
     name: &[u8],
 ) -> bool {
-    if config.filesystem_write_deny.as_slice().is_empty() {
+    if !config.filesystem_changes_restricted() {
         return false;
     }
     if name.is_empty() {
@@ -16826,7 +16988,8 @@ fn native_write_name_denied(
     else {
         return true;
     };
-    let denied = config.filesystem_write_denied(&resolved[..resolved_len]);
+    let denied =
+        config.filesystem_change_denied(&resolved[..resolved_len], FilesystemChange::Create);
     if denied {
         write_all(b"GINUX_POLICY_PATH: requested=");
         write_all(&path[..length]);

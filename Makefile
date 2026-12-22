@@ -515,6 +515,7 @@ build-launch-fixture:
 	mkdir -p .artifacts/launch
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/launch-fixture.c -o .artifacts/launch/launch-fixture
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/native-fixture.c -o .artifacts/launch/native-fixture
+	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/native-enforcement-fixture.c -o .artifacts/launch/native-enforcement-fixture
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/launch-contract-fixture.c -o .artifacts/launch/launch-contract-fixture
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror -DCLONE_SNAPSHOT_COLLISION -Wl,--section-start=.ginux_clone_collision=0x600000000000 tests/fixtures/native-fixture.c -o .artifacts/launch/native-clone-collision-fixture
 	rustc --edition 2021 -O --target x86_64-unknown-linux-gnu tests/fixtures/native-libc-fixture.rs -o .artifacts/launch/native-libc-fixture-gnu
@@ -529,6 +530,7 @@ test-launch:
 
 test-native-supervision:
 	python3 scripts/test-native-supervision.py $(GINUX) .artifacts/launch/native-fixture
+	python3 scripts/test-native-enforcement.py $(GINUX) .artifacts/launch/native-enforcement-fixture
 	python3 scripts/test-native-yield-broker.py $(GINUX) .artifacts/launch/native-fixture
 	python3 scripts/test-native-clone-snapshot.py $(GINUX) .artifacts/launch/native-fixture .artifacts/launch/native-clone-collision-fixture
 	python3 scripts/test-native-clone-restart.py $(GINUX) .artifacts/launch/native-fixture

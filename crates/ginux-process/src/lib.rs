@@ -877,6 +877,15 @@ impl<const TASKS: usize> ProcessTable<TASKS> {
         self.tasks.iter().filter(|task| task.occupied).count()
     }
 
+    /// Processes, ended ones not yet waited for included, without their
+    /// further threads.
+    pub fn active_processes(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|task| task.occupied && task.id.pid == task.tgid)
+            .count()
+    }
+
     pub fn views(&self, output: &mut [TaskView]) -> usize {
         let mut count = 0usize;
         for task in self.tasks.iter().filter(|task| task.occupied) {
