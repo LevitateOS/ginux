@@ -346,6 +346,57 @@ __asm__(".global native_thread_flag\n"
         "1: pop %r12\n"
         "ret\n");
 
+/* Thread bodies for scenario '&'. Each child stores its gettid in out[0] and,
+ * for the legacy form, what it reads in its own child-tid cell in out[1],
+ * sets out[2] and waits until the parent sets out[3] before it exits. */
+#define TID_THREAD_BODY \
+        "mov $186, %eax\n" \
+        "syscall\n" \
+        "mov %rax, (%r12)\n" \
+        "test %r10, %r10\n" \
+        "jz 2f\n" \
+        "movslq (%r10), %rax\n" \
+        "mov %rax, 8(%r12)\n" \
+        "2: movq $1, 16(%r12)\n" \
+        "3: cmpq $0, 24(%r12)\n" \
+        "jne 4f\n" \
+        "mov $24, %eax\n" \
+        "syscall\n" \
+        "jmp 3b\n" \
+        "4: mov $60, %eax\n" \
+        "xor %edi, %edi\n" \
+        "syscall\n" \
+        "ud2\n"
+
+long native_tid_thread(word flags, word stack, word ptid, word ctid, volatile long *out);
+__asm__(".global native_tid_thread\n"
+        "native_tid_thread:\n"
+        "push %r12\n"
+        "mov %r8, %r12\n"
+        "mov %rcx, %r10\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        TID_THREAD_BODY
+        "1: pop %r12\n"
+        "ret\n");
+
+long native_clone3_tid_thread(void *args, word size, volatile long *out);
+__asm__(".global native_clone3_tid_thread\n"
+        "native_clone3_tid_thread:\n"
+        "push %r12\n"
+        "mov %rdx, %r12\n"
+        "xor %r10d, %r10d\n"
+        "mov $435, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        TID_THREAD_BODY
+        "1: pop %r12\n"
+        "ret\n");
+
 static volatile long descriptor_mutation_start;
 static volatile long descriptor_mutation_entered;
 static volatile long descriptor_mutation_result = -1000;
@@ -2649,6 +2700,90 @@ long native_fixture_main(const word *stack)
         waited = call4(61, holder, (word)&status, 0, 0);
         print_result("GINUX_FIXTURE: deferred-holder-status=",
                      waited == holder ? (status >> 8) & 0xff : -1);
+        return 0;
+    }
+    case '&': {
+        /* The tid cells of clone and clone3 hold the virtual tid that gettid
+         * reports, not the host tid the kernel stored there. A cell is only
+         * written when its own flag is set, and a child's cell is corrected
+         * in the child's own address space. Every thread is joined through its
+         * CHILD_CLEARTID cell before the scenario goes on. Waits are bounded
+         * polls of 1 ms, at most 1 s each. */
+        static volatile long out_a[4], out_b[4], out_c[4];
+        static volatile int ptid_a, join_a, ptid_b, ctid_b, ptid_c, ctid_c, fork_cell;
+        static const word tid_pause[2] = {0, 1000000};
+        static int tid_pause_word;
+        const int marker = 0x5a5a5a5a;
+        /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM */
+        const word thread = 0x50f00;
+        word stack = call6(9, 0, 3 * 16384, 3, 0x22, -1, 0);
+
+        /* Legacy clone: child_tid names a join cell without CHILD_SETTID. */
+        ptid_a = marker;
+        join_a = marker;
+        long created = native_tid_thread(thread | 0x100000 | 0x200000 /* PARENT_SETTID|CHILD_CLEARTID */,
+                                         stack + 16384, (word)&ptid_a, (word)&join_a, out_a);
+        for (int at = 0; at < 1000 && created > 0 && !out_a[2]; ++at)
+            call6(202, (word)&tid_pause_word, 128 /* FUTEX_WAIT_PRIVATE */, 0, (word)tid_pause, 0, 0);
+        print_result("GINUX_FIXTURE: a-thread-ready=", created > 0 && out_a[2]);
+        print_result("GINUX_FIXTURE: a-parent-cell-is-clone-result=", created > 0 && ptid_a == created);
+        print_result("GINUX_FIXTURE: a-parent-cell-is-gettid=", out_a[0] > 0 && ptid_a == out_a[0]);
+        print_result("GINUX_FIXTURE: a-join-cell-keeps-marker=", out_a[1] == marker && join_a == marker);
+        out_a[3] = 1;
+        for (int at = 0; at < 1000 && created > 0 && join_a; ++at)
+            call6(202, (word)&tid_pause_word, 128, 0, (word)tid_pause, 0, 0);
+        print_result("GINUX_FIXTURE: a-join-cell-after-exit=", join_a);
+
+        ptid_b = marker;
+        ctid_b = marker;
+        created = native_tid_thread(thread | 0x100000 | 0x1000000 | 0x200000
+                                        /* PARENT_SETTID|CHILD_SETTID|CHILD_CLEARTID */,
+                                    stack + 2 * 16384, (word)&ptid_b, (word)&ctid_b, out_b);
+        for (int at = 0; at < 1000 && created > 0 && !out_b[2]; ++at)
+            call6(202, (word)&tid_pause_word, 128, 0, (word)tid_pause, 0, 0);
+        print_result("GINUX_FIXTURE: b-thread-ready=", created > 0 && out_b[2]);
+        print_result("GINUX_FIXTURE: b-parent-cell-is-gettid=", out_b[0] > 0 && ptid_b == out_b[0]);
+        print_result("GINUX_FIXTURE: b-child-cell-read-by-thread-is-gettid=",
+                     out_b[0] > 0 && out_b[1] == out_b[0]);
+        print_result("GINUX_FIXTURE: b-child-cell-is-gettid=", out_b[0] > 0 && ctid_b == out_b[0]);
+        out_b[3] = 1;
+        for (int at = 0; at < 1000 && created > 0 && ctid_b; ++at)
+            call6(202, (word)&tid_pause_word, 128, 0, (word)tid_pause, 0, 0);
+        print_result("GINUX_FIXTURE: b-child-cell-after-exit=", ctid_b);
+
+        /* clone3 as glibc 2.44 calls it: child_tid names another word that is
+         * cleared at exit and holds other state, so it must keep its value. */
+        struct {
+            word flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls,
+                set_tid, set_tid_size, cgroup;
+        } args = {0};
+        args.flags = thread | 0x100000 | 0x200000; /* PARENT_SETTID|CHILD_CLEARTID */
+        args.child_tid = (word)&ctid_c;
+        args.parent_tid = (word)&ptid_c;
+        args.stack = stack + 2 * 16384;
+        args.stack_size = 16384;
+        ptid_c = marker;
+        ctid_c = marker;
+        created = native_clone3_tid_thread(&args, sizeof args, out_c);
+        for (int at = 0; at < 1000 && created > 0 && !out_c[2]; ++at)
+            call6(202, (word)&tid_pause_word, 128, 0, (word)tid_pause, 0, 0);
+        print_result("GINUX_FIXTURE: c-thread-ready=", created > 0 && out_c[2]);
+        print_result("GINUX_FIXTURE: c-parent-cell-is-gettid=", out_c[0] > 0 && ptid_c == out_c[0]);
+        print_result("GINUX_FIXTURE: c-child-cell-keeps-marker=", ctid_c == marker);
+        out_c[3] = 1;
+        for (int at = 0; at < 1000 && created > 0 && ctid_c; ++at)
+            call6(202, (word)&tid_pause_word, 128, 0, (word)tid_pause, 0, 0);
+        print_result("GINUX_FIXTURE: c-child-cell-after-exit=", ctid_c);
+
+        /* A child with its own address space holds its own copy of the cell. */
+        int status = 0;
+        fork_cell = marker;
+        long pid = call5(56, 0x1000000 | 17 /* CHILD_SETTID|SIGCHLD */, 0, 0, (word)&fork_cell, 0);
+        if (pid == 0) call3(231, fork_cell > 0 && fork_cell == call3(39, 0, 0, 0), 0, 0);
+        long waited = pid > 0 ? call4(61, pid, (word)&status, 0, 0) : -1;
+        print_result("GINUX_FIXTURE: d-child-cell-is-getpid=",
+                     waited == pid && ((status >> 8) & 0xff) == 1);
+        print_result("GINUX_FIXTURE: d-parent-cell-keeps-marker=", fork_cell == marker);
         return 0;
     }
     default:

@@ -94,6 +94,22 @@ impl Pending {
     pub fn exit_signal(&self) -> u64 {
         u64::from_ne_bytes(self.args[32..40].try_into().unwrap())
     }
+    /// The cell the kernel writes the child's tid to for CLONE_PARENT_SETTID,
+    /// or 0. Callers pass child_tid for CLONE_CHILD_CLEARTID alone, so each
+    /// cell counts only when its own flag is set.
+    pub fn parent_tid(&self) -> u64 {
+        if self.flags() & crate::process_hooks::CLONE_PARENT_SETTID == 0 {
+            return 0;
+        }
+        u64::from_ne_bytes(self.args[24..32].try_into().unwrap())
+    }
+    /// The child's cell for CLONE_CHILD_SETTID, or 0.
+    pub fn child_tid(&self) -> u64 {
+        if self.flags() & crate::process_hooks::CLONE_CHILD_SETTID == 0 {
+            return 0;
+        }
+        u64::from_ne_bytes(self.args[16..24].try_into().unwrap())
+    }
     pub fn cgroup(&self) -> u64 {
         u64::from_ne_bytes(self.args[80..88].try_into().unwrap())
     }

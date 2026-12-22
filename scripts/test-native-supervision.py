@@ -159,6 +159,31 @@ sys_read = ["/"]
             "GINUX_FIXTURE: pi_word=0", "GINUX_FIXTURE: futex_lock_pi_flags=-1",
             "GINUX_FIXTURE: pi_flags_word=0"] and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
 
+        # The tid cells of clone and clone3 hold the virtual tid that gettid
+        # reports. A child's cell is corrected in the child's own address space,
+        # and a cell whose flag is not set is left alone: clone3 callers pass
+        # child_tid for CLONE_CHILD_CLEARTID alone and keep other state there.
+        code, out = run("&-tid-cells", configured)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("clone tid cells hold virtual tids", code == 0 and fixture == [
+            "GINUX_FIXTURE: a-thread-ready=1",
+            "GINUX_FIXTURE: a-parent-cell-is-clone-result=1",
+            "GINUX_FIXTURE: a-parent-cell-is-gettid=1",
+            "GINUX_FIXTURE: a-join-cell-keeps-marker=1",
+            "GINUX_FIXTURE: a-join-cell-after-exit=0",
+            "GINUX_FIXTURE: b-thread-ready=1",
+            "GINUX_FIXTURE: b-parent-cell-is-gettid=1",
+            "GINUX_FIXTURE: b-child-cell-read-by-thread-is-gettid=1",
+            "GINUX_FIXTURE: b-child-cell-is-gettid=1",
+            "GINUX_FIXTURE: b-child-cell-after-exit=0",
+            "GINUX_FIXTURE: c-thread-ready=1",
+            "GINUX_FIXTURE: c-parent-cell-is-gettid=1",
+            "GINUX_FIXTURE: c-child-cell-keeps-marker=1",
+            "GINUX_FIXTURE: c-child-cell-after-exit=0",
+            "GINUX_FIXTURE: d-child-cell-is-getpid=1",
+            "GINUX_FIXTURE: d-parent-cell-keeps-marker=1"]
+            and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
+
         # Threads are joined over a futex and never reaped by wait4, so each
         # finished thread must free its task slot: more threads one after
         # another than the table holds still run, and a child process stays

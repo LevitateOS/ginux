@@ -3460,6 +3460,10 @@ struct NativeSupervisorTask {
     waitid_info: u64,
     waitid_selector: u64,
     initial_stop_pending: bool,
+    // The child's CLONE_CHILD_SETTID cell, or 0. The child itself writes the
+    // host tid there when it first runs, so the virtual tid replaces it at the
+    // child's initial stop (see native_publish_child_tid).
+    child_tid: usize,
     initial_exec_pending: bool,
     job_stop_pending: bool,
     job_stopped: bool,
@@ -6157,6 +6161,7 @@ fn supervise_native(
         waitid_info: 0,
         waitid_selector: 0,
         initial_stop_pending: false,
+        child_tid: 0,
         initial_exec_pending: true,
         job_stop_pending: false,
         job_stopped: false,
@@ -6439,18 +6444,46 @@ fn supervise_native(
                 native_fail(instance, pid, b"native child lifetime pin failed");
             }
             // Mirror the actual CLONE_FILES choice, including non-thread
-            // processes that share files and threads that do not. A replayed
-            // clone3 takes its flags from the private snapshot.
-            let shares_files = if task.clone_call.phase == native_clone::Phase::Call {
-                task.clone_call.flags() & crate::process_hooks::CLONE_FILES != 0
-            } else {
-                let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
-                if ptrace(PTRACE_GETREGS, host_pid, 0, registers.as_mut_ptr() as usize) < 0 {
-                    native_fail(instance, pid, b"native child creation read failed");
-                }
-                let registers = unsafe { registers.assume_init() };
-                registers.orig_rax == 56 && registers.rdi & crate::process_hooks::CLONE_FILES != 0
-            };
+            // processes that share files and threads that do not, and take the
+            // tid cells the creation flags name. A replayed clone3 takes its
+            // flags and cells from the private snapshot; a cell is only ever
+            // used when its own flag is set.
+            let (shares_files, parent_tid, child_tid) =
+                if task.clone_call.phase == native_clone::Phase::Call {
+                    (
+                        task.clone_call.flags() & crate::process_hooks::CLONE_FILES != 0,
+                        task.clone_call.parent_tid() as usize,
+                        task.clone_call.child_tid() as usize,
+                    )
+                } else {
+                    let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
+                    if ptrace(PTRACE_GETREGS, host_pid, 0, registers.as_mut_ptr() as usize) < 0 {
+                        native_fail(instance, pid, b"native child creation read failed");
+                    }
+                    let registers = unsafe { registers.assume_init() };
+                    let clone = registers.orig_rax == 56;
+                    (
+                        clone && registers.rdi & crate::process_hooks::CLONE_FILES != 0,
+                        if clone && registers.rdi & crate::process_hooks::CLONE_PARENT_SETTID != 0 {
+                            registers.rdx as usize
+                        } else {
+                            0
+                        },
+                        if clone && registers.rdi & crate::process_hooks::CLONE_CHILD_SETTID != 0 {
+                            registers.r10 as usize
+                        } else {
+                            0
+                        },
+                    )
+                };
+            // The kernel wrote the host tid of the new task into the parent's
+            // cell before reporting this event, so the virtual tid replaces it
+            // here, before the child can run. The kernel ignores a failed
+            // store, so only a vanished parent is an error.
+            if parent_tid != 0 && store_tracee_tid(host_pid, parent_tid, child_virtual.pid).is_err()
+            {
+                native_fail(instance, pid, b"native parent tid store failed");
+            }
             let descriptor_table = if shares_files {
                 task.descriptor_table
             } else {
@@ -6534,6 +6567,7 @@ fn supervise_native(
                 waitid_info: 0,
                 waitid_selector: 0,
                 initial_stop_pending: pending_child_slot.is_none(),
+                child_tid,
                 initial_exec_pending: false,
                 job_stop_pending: false,
                 job_stopped: false,
@@ -6545,6 +6579,9 @@ fn supervise_native(
                 pending_child_stops[pending_slot] = 0;
                 let _ = ptrace(PTRACE_SETOPTIONS, child_host_pid, 0, options);
                 if let Some(child) = tasks[child_slot].as_mut() {
+                    native_publish_child_tid(child).unwrap_or_else(|| {
+                        native_fail(instance, pid, b"native child tid store failed")
+                    });
                     native_clone_start_child(child).unwrap_or_else(|| {
                         native_fail(instance, pid, b"native child clone cleanup failed")
                     });
@@ -6667,6 +6704,8 @@ fn supervise_native(
                 native_fail(instance, pid, b"unexpected native trace stop");
             }
             task.initial_stop_pending = false;
+            native_publish_child_tid(&mut task)
+                .unwrap_or_else(|| native_fail(instance, pid, b"native child tid store failed"));
             native_clone_start_child(&mut task).unwrap_or_else(|| {
                 native_fail(instance, pid, b"native child clone cleanup failed")
             });
@@ -12082,6 +12121,19 @@ fn supervise_native(
         }
         tasks[task_index] = Some(task);
     }
+}
+
+/// Replace the host tid the new child stored in its own `CLONE_CHILD_SETTID`
+/// cell with its virtual tid. The child writes the cell as it first runs,
+/// which can be after its parent's creation event, so this runs at the child's
+/// initial stop, in the child's address space, whether or not it shares memory.
+/// The kernel ignores a failed store; only a vanished child is an error.
+fn native_publish_child_tid(task: &mut NativeSupervisorTask) -> Option<()> {
+    if task.child_tid != 0 {
+        store_tracee_tid(task.host_pid, task.child_tid, task.virtual_id.pid).ok()?;
+        task.child_tid = 0;
+    }
+    Some(())
 }
 
 fn native_clone_start_child(task: &mut NativeSupervisorTask) -> Option<()> {
