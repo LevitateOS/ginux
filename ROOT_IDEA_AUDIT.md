@@ -10,7 +10,7 @@ nothing here is a decision or a task until the owner says so.
 - **Decision:** Open
 - **Audited:** 2026-12-22, at `223de663` (this fork's `main`; upstream was 40 commits ahead, and only its log, file list and parts of two documents were read)
 - **Covers:** the native backend (`ptrace-native`), which runs real workloads. Not judged: the instance recipe format, the command line, the image tools, and the development method (gates).
-- **Read:** README, architecture, plan, security, performance and allocator documents, parts of the gate records, and selected parts of the supervisor, contract and host helper. The code was sampled, not read in full. No Ginux build or test was run. One small timing probe was run outside the repository.
+- **Read:** README, architecture, plan, security, performance and allocator documents, parts of the gate records, and selected parts of the supervisor, contract and host helper. The code was sampled, not read in full. The Ginux tests were not run. A timing probe and, in a follow-up the same day, a comparison of one recipe under Ginux and under kernel features were run outside the repository (`docs/kernel-enforcement-map.md`).
 
 ### The real problem
 People who run software they don't fully trust, such as an AI agent or a build script, need to state in one reviewable place what it may see and do, and have that hold.
@@ -64,8 +64,8 @@ The allocator costs a library in the package and an open gate; it would be neede
   - The project's own measurement gave about 46 µs for a supervised yield against 1.55 µs natively, under emulation (`hdae/gates-deferred/11-performance-characterization.md:294`). The passing processor and memory rows make few calls (`docs/launch-performance.md:3`).
   - The probe for this audit, on a busy machine, so only the ratios matter: `stat` took about 2.0 µs natively, 1.8 to 2.2 µs under Landlock plus seccomp, 2.0 to 2.7 µs with namespaces added, and 17 to 20 µs under a bare tracer that decides nothing.
 - **Inferred:**
-  - Most fields of the example recipes map to kernel features. This was not built.
-  - Known gaps: Landlock limits TCP by port, not by address, and not UDP, so network rules also need a network namespace with a packet filter. A log of every call, exact custom errors and changing individual results still need a stop.
+  - Recipes other than `rocky10-agent-workspace` map to kernel features as well. That one was mapped and mostly tried: every rule has a kernel feature, and no call had to be stopped (`docs/kernel-enforcement-map.md`).
+  - Known gaps: Landlock limits TCP by port, not by address, and not UDP, so network rules also need a network namespace with a packet filter. A log of every call, exact custom errors and changing individual results still need a stop. Host processor and memory details stay visible.
 
 ### Alternatives
 | Option | Cost | Gives up |
@@ -88,11 +88,17 @@ This is the owner's design to change. The gate record names "a host-kernel enfor
 - **Can go regardless:** the allocator, and probably the `launch` lane and the interpreter.
 
 ### Next step
-- **Do first:** take `config/examples/rocky10-agent-workspace.toml` and write down, field by field, which kernel feature enforces it and what is left over. Then run one ordinary command, not systemd, under those rules, and point the existing filesystem and network escape tests at it. Delete nothing.
-- **Right either way:** take in upstream's support for running without host privilege, which already uses a user namespace; keep the escape tests independent of the backend; confirm whether anything still uses `launch`.
+- **Done:** `config/examples/rocky10-agent-workspace.toml` was mapped field by field and tried with a small program; its systemd was booted separately (`docs/kernel-enforcement-map.md`). The result supports the verdict.
+- **Do first:** boot that recipe's systemd under exactly those rules, with a real network route, and point the existing filesystem and network escape tests at it. Delete nothing.
+- **Right either way:** enforce or reject the contract fields listed under Harm; take in upstream's support for running without host privilege, which already uses a user namespace; keep the escape tests independent of the backend; confirm whether anything still uses `launch`.
 - **This audit is wrong if:** that recipe still needs frequent calls such as `open`, `stat` or `read` to be stopped; or an existing escape test passes under Ginux today and fails under the kernel rules with no fix short of a stop; or a log of every call turns out to be a firm requirement.
 
 ### Harm happening now
-Not looked for beyond the project's own documents. Two limits they already state:
+- **Accepted contract rules that are not applied (confirmed by running it).** With the native backend, a program could create files in `/home` although only four other folders were granted, start 40 processes against a limit of 16, and use 256 MiB against a limit of 64. The path lists for writing only switch writing on as a whole (`crates/ginux-instance/src/lib.rs:648`). Upstream's code reads the same.
+
+Otherwise not looked for beyond the project's own documents. Two limits they already state:
 - A descriptor received in a message from outside the instance can be missed by the check (`docs/security-boundary.md:93`).
 - Upstream's current text says unprivileged code inside an instance can still end that instance.
+
+### What changed since the last audit
+Same day, after the first version: the recipe was mapped and tried, which confirmed the pick for that recipe and found the unenforced rules. The verdict is unchanged.
