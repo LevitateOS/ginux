@@ -275,6 +275,30 @@ static void sigchld_handler(int signal)
     call3(1, sigchld_pipe, (word)"c", 1);
 }
 
+/* Wait in userspace, with no syscall, until *cell leaves its initial value.
+ * The bound is a few seconds, so a broken supervisor fails the check. */
+static void wait_for_cell(volatile long *cell, long initial)
+{
+    for (long spins = 0; *cell == initial && spins < 100000000; ++spins)
+        __asm__ volatile("pause");
+}
+
+/* Wait until the kernel has cleared a CLONE_CHILD_CLEARTID cell: the thread is
+ * then gone, and nothing of it is left to be caught in a stop at exit. */
+static void join_thread(volatile int *ctid)
+{
+    for (long spins = 0; *ctid != 0 && spins < 100000000; ++spins)
+        __asm__ volatile("pause");
+}
+
+static volatile long thread_sigchld_tid;
+
+static void thread_sigchld_handler(int signal)
+{
+    (void)signal;
+    thread_sigchld_tid = call3(186, 0, 0, 0);
+}
+
 static volatile int restart_signals;
 
 void sigchld_restorer(void);
@@ -897,6 +921,129 @@ __asm__(".global native_thread_call\n"
         "pop %r12\n"
         "ret\n");
 
+/* A CLONE_THREAD child that stores the result of wait4(pid, status, 0, 0) in
+ * *result and exits. Unlike native_thread_call it takes the child tid cell
+ * that CLONE_CHILD_CLEARTID needs. */
+long native_thread_wait4(word flags, word stack, word pid, volatile int *status,
+                         volatile long *result, volatile int *ctid);
+__asm__(".global native_thread_wait4\n"
+        "native_thread_wait4:\n"
+        "push %r12\n"
+        "push %r13\n"
+        "push %r14\n"
+        "mov %rdx, %r12\n"
+        "mov %rcx, %r13\n"
+        "mov %r8, %r14\n"
+        "mov %r9, %r10\n"
+        "xor %edx, %edx\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "mov $61, %eax\n"
+        "mov %r12, %rdi\n"
+        "mov %r13, %rsi\n"
+        "xor %edx, %edx\n"
+        "xor %r10d, %r10d\n"
+        "syscall\n"
+        "mov %rax, (%r14)\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "1: pop %r14\n"
+        "pop %r13\n"
+        "pop %r12\n"
+        "ret\n");
+
+/* A CLONE_THREAD child that forks, stores the new process's id in *result and
+ * exits. The forked process exits with status 7. */
+long native_thread_fork(word flags, word stack, volatile long *result, volatile int *ctid);
+__asm__(".global native_thread_fork\n"
+        "native_thread_fork:\n"
+        "push %r12\n"
+        "mov %rdx, %r12\n"
+        "mov %rcx, %r10\n"
+        "xor %edx, %edx\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 2f\n"
+        "mov $17, %edi\n"
+        "xor %esi, %esi\n"
+        "xor %edx, %edx\n"
+        "xor %r10d, %r10d\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "mov $7, %edi\n"
+        "mov $231, %eax\n"
+        "syscall\n"
+        "ud2\n"
+        "1: mov %rax, (%r12)\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "2: pop %r12\n"
+        "ret\n");
+
+/* A CLONE_THREAD child that stores its tid in *tid, then spins in userspace
+ * until *stop is nonzero and exits. */
+long native_thread_idle(word flags, word stack, volatile long *tid, volatile long *stop,
+                        volatile int *ctid);
+__asm__(".global native_thread_idle\n"
+        "native_thread_idle:\n"
+        "push %r12\n"
+        "push %r13\n"
+        "mov %rdx, %r12\n"
+        "mov %rcx, %r13\n"
+        "mov %r8, %r10\n"
+        "xor %edx, %edx\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 2f\n"
+        "mov $186, %eax\n"
+        "syscall\n"
+        "mov %rax, (%r12)\n"
+        "1: pause\n"
+        "cmpq $0, (%r13)\n"
+        "je 1b\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "2: pop %r13\n"
+        "pop %r12\n"
+        "ret\n");
+
+/* A CLONE_THREAD child that sets *ran to 1 and exits, with the tid cells and
+ * TLS pointer given to clone. */
+long native_thread_flag(word flags, word stack, word ptid, word ctid, word tls,
+                        volatile long *ran);
+__asm__(".global native_thread_flag\n"
+        "native_thread_flag:\n"
+        "push %r12\n"
+        "mov %r9, %r12\n"
+        "mov %rcx, %r10\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "movq $1, (%r12)\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "1: pop %r12\n"
+        "ret\n");
+
 static volatile long descriptor_mutation_start;
 static volatile long descriptor_mutation_entered;
 static volatile long descriptor_mutation_result = -1000;
@@ -1003,6 +1150,70 @@ __asm__(".global native_gap_dup2\n"
         "pop %r12\n"
         "ret\n");
 
+/* A CLONE_FILES thread that spins with no system call until *stop is set. */
+long native_spin(word flags, word stack, volatile long *stop);
+__asm__(".global native_spin\n"
+        "native_spin:\n"
+        "push %r12\n"
+        "mov %rdx, %r12\n"
+        "xor %edx, %edx\n"
+        "xor %r10d, %r10d\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 2f\n"
+        "1: pause\n"
+        "cmpq $0, (%r12)\n"
+        "je 1b\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "2: pop %r12\n"
+        "ret\n");
+
+/* A CLONE_FILES thread that dup2s `denied` and `allowed` onto `target` in
+ * turn until *stop is set, then exits. */
+long native_dup2_alternate(word flags, word stack, word denied, word allowed, word target,
+                           volatile long *stop);
+__asm__(".global native_dup2_alternate\n"
+        "native_dup2_alternate:\n"
+        "push %r12\n"
+        "push %r13\n"
+        "push %r14\n"
+        "push %r15\n"
+        "mov %rdx, %r12\n"
+        "mov %rcx, %r13\n"
+        "mov %r8, %r14\n"
+        "mov %r9, %r15\n"
+        "xor %edx, %edx\n"
+        "xor %r10d, %r10d\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 2f\n"
+        "1: mov $33, %eax\n"
+        "mov %r12, %rdi\n"
+        "mov %r14, %rsi\n"
+        "syscall\n"
+        "mov $33, %eax\n"
+        "mov %r13, %rdi\n"
+        "mov %r14, %rsi\n"
+        "syscall\n"
+        "cmpq $0, (%r15)\n"
+        "je 1b\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "2: pop %r15\n"
+        "pop %r14\n"
+        "pop %r13\n"
+        "pop %r12\n"
+        "ret\n");
+
 /* Append TEXT, or the decimal VALUE, to LINE at *LENGTH. */
 static void append_text(char *line, word *length, const char *text)
 {
@@ -1018,6 +1229,24 @@ static void append_decimal(char *line, word *length, long value)
     if (value < 0) digits[--at] = '-';
     while (at < sizeof digits) line[(*length)++] = digits[at++];
 }
+
+/* A CLONE_THREAD child that exits at once. The kernel clears *ctid and wakes
+ * its futex when the thread is gone. */
+long native_thread_exit_spawn(word flags, word stack, volatile int *ctid);
+__asm__(".global native_thread_exit_spawn\n"
+        "native_thread_exit_spawn:\n"
+        "mov %rdx, %r10\n"
+        "xor %edx, %edx\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "1: ret\n");
 
 /* GINUX_FIXTURE: FILE-METHOD=UID:GID, or the error the call returned. */
 static void print_owner(const char *file, const char *method, long result,
@@ -2598,7 +2827,7 @@ long native_fixture_main(const word *stack)
                    ? 0
                    : 1;
     }
-    case '^': {
+    case ']': {
         /* si_pid names the sender as the program knows it: glibc ignores its
          * setuid and cancellation signals unless si_pid equals getpid(). The
          * kernel records the host id, so the supervisor must rewrite it for
@@ -2827,7 +3056,7 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: robust-hostile-lists-ended=", ended);
         return 0;
     }
-    case '<': {
+    case '{': {
         /* get_robust_list answers for the calling thread alone, with the list
          * it registered: a new thread, a new process and a program after an
          * exec have none. musl asks this before it makes a robust mutex. */
@@ -3481,6 +3710,25 @@ long native_fixture_main(const word *stack)
         return 0;
     }
     case '5': {
+        if (scenario[1] == 'm') {
+            print_result("GINUX_FIXTURE: inherited-memfd-ftruncate=", call3(77, 0, 123, 0));
+            print_result("GINUX_FIXTURE: inherited-memfd-fallocate=", call4(285, 0, 0, 0, 234));
+            return 0;
+        }
+        if (scenario[1] == 'f') {
+            long memfd = call3(319, (word)"x", 0, 0);
+            int pipe_fds[2] = {-1, -1};
+            print_result("GINUX_FIXTURE: fchmod-empty-deny-memfd=",
+                         memfd < 0 ? -1000 : call3(91, memfd, 0600, 0));
+            print_result("GINUX_FIXTURE: fchmod-empty-deny-pipe=",
+                         call3(293, (word)pipe_fds, 0, 0) < 0
+                             ? -1000 : call3(91, pipe_fds[1], 0600, 0));
+            print_result("GINUX_FIXTURE: fchmod-empty-deny-memfd-setid=",
+                         memfd < 0 ? -1000 : call3(91, memfd, 02755, 0));
+            print_result("GINUX_FIXTURE: fchmod-empty-deny-null-fd=",
+                         call3(91, 240, 0, 0));
+            return 0;
+        }
         /* Metadata changes through a denied file: timestamps and xattrs. */
         static long stamp[4] = {1000000000, 0, 1000000000, 0};
         long denied = call3(2, (word)"/deny/file", 0 /* O_RDONLY */, 0);
@@ -3533,30 +3781,6 @@ long native_fixture_main(const word *stack)
                      call3(77, allowed, 1, 0));
         print_result("GINUX_FIXTURE: metadata-fallocate-readonly-allowed=",
                      call4(285, allowed, 0, 0, 4096));
-        {
-            /* A memfd has no name a deny entry could cover, so it can be
-             * sized, also with the longest name the kernel takes (249
-             * bytes). The other calls on it stay refused. */
-            static char name[250];
-            for (int i = 0; i < 249; i++) name[i] = 'm';
-            long memory = call3(319 /* memfd_create */, (word)name, 1 /* MFD_CLOEXEC */, 0);
-            print_result("GINUX_FIXTURE: metadata-memfd-create=", memory < 0 ? memory : 1);
-            print_result("GINUX_FIXTURE: metadata-memfd-ftruncate=", call3(77, memory, 100, 0));
-            print_result("GINUX_FIXTURE: metadata-memfd-ftruncate-size=",
-                         call3(8 /* lseek */, memory, 0, 2 /* SEEK_END */));
-            print_result("GINUX_FIXTURE: metadata-memfd-fallocate=",
-                         call4(285, memory, 0, 0, 4096));
-            print_result("GINUX_FIXTURE: metadata-memfd-fallocate-size=",
-                         call3(8, memory, 0, 2));
-            print_result("GINUX_FIXTURE: metadata-memfd-futimens-denied=",
-                         call4(280, memory, 0, (word)stamp, 0));
-            /* Standard input is the unlinked /deny/memfd:x, open for writing:
-             * its name does not make it a memfd. */
-            print_result("GINUX_FIXTURE: metadata-memfd-name-ftruncate-denied=",
-                         call3(77, 0, 0, 0));
-            print_result("GINUX_FIXTURE: metadata-memfd-name-fallocate-denied=",
-                         call4(285, 0, 0, 0, 4096));
-        }
         print_result("GINUX_FIXTURE: metadata-utimensat-empty-allowed=",
                      call4(280, allowed, (word)"", (word)stamp, 0x1000));
         print_result("GINUX_FIXTURE: metadata-utimensat-symlink-itself-allowed=",
@@ -3588,6 +3812,72 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: metadata-cwd-chdir-denied=", call3(80, (word)"/deny", 0, 0));
         print_result("GINUX_FIXTURE: metadata-cwd-empty-denied=",
                      call4(280, -100, (word)"", (word)stamp, 0x1000));
+        /* A memfd has no instance path and no name a deny entry could cover:
+         * sizing it works. A pipe stays refused, as does stdin, which the
+         * test makes an unlinked file called "memfd:x" in the denied
+         * directory: its name is judged, not recognised as a memfd. */
+        {
+            long memfd = call3(319, (word)"x", 0, 0);
+            print_result("GINUX_FIXTURE: metadata-memfd-created=", memfd >= 0);
+            print_result("GINUX_FIXTURE: metadata-memfd-ftruncate=", call3(77, memfd, 100, 0));
+            print_result("GINUX_FIXTURE: metadata-memfd-ftruncate-size=",
+                         call3(8, memfd, 0, 2 /* SEEK_END */));
+            print_result("GINUX_FIXTURE: metadata-memfd-fallocate=",
+                         call4(285, memfd, 0, 0, 200));
+            print_result("GINUX_FIXTURE: metadata-memfd-fallocate-size=",
+                         call3(8, memfd, 0, 2));
+            print_result("GINUX_FIXTURE: metadata-memfd-futimens-denied=",
+                         call4(280, memfd, 0, (word)stamp, 0));
+            print_result("GINUX_FIXTURE: metadata-memfd-fsetxattr-denied=",
+                         call6(190, memfd, (word)"user.ginux", (word)"denied", 6, 0, 0));
+            print_result("GINUX_FIXTURE: metadata-memfd-fchmod-denied=",
+                         call3(91, memfd, 0600, 0));
+            int pipe_fds[2] = {-1, -1};
+            long pipe_ok = call3(293, (word)pipe_fds, 0, 0) == 0;
+            print_result("GINUX_FIXTURE: metadata-pipe-ftruncate-denied=",
+                         !pipe_ok ? -1000 : call3(77, pipe_fds[1], 0, 0));
+            print_result("GINUX_FIXTURE: metadata-pipe-fchmod-denied=",
+                         !pipe_ok ? -1000 : call3(91, pipe_fds[1], 0600, 0));
+            print_result("GINUX_FIXTURE: metadata-named-memfd-ftruncate-denied=",
+                         call3(77, 0, 0, 0));
+        }
+        return 0;
+    }
+    case ';': {
+        /* stdin is a writable descriptor of a denied file. One thread puts
+         * it and an allowed file onto number 7 in turn while this one
+         * truncates 7 to one byte: each call must be judged and run on the
+         * same file, so the denied file never shrinks. */
+        static volatile long stop;
+        static long stamp[2];
+        word stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        word spin_stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        long allowed = call3(2, (word)"/allowed", 1 /* O_WRONLY */, 0);
+        long accepted = 0, refused = 0, other = 0, size = 4;
+        if (allowed < 0 || call3(33, allowed, 7, 0) != 7) return 93;
+        /* The instance has one CPU. A thread that only spins keeps the
+         * resumed ftruncate caller waiting, which gives the other thread's
+         * dup2 time to land between the judgment and the call. */
+        if (native_spin(0x50f00, spin_stack + 16384, &stop) <= 0) return 95;
+        if (native_dup2_alternate(0x50f00, stack + 16384, 0, allowed, 7, &stop) <= 0) return 94;
+        call3(228, 1 /* CLOCK_MONOTONIC */, (word)stamp, 0);
+        long start = stamp[0] * 1000 + stamp[1] / 1000000;
+        for (;;) {
+            for (int round = 0; round < 64; ++round) {
+                long result = call3(77, 7, 1, 0);
+                if (result == 0) ++accepted;
+                else if (result == -1) ++refused;
+                else ++other;
+            }
+            size = call3(8, 0, 0, 2 /* SEEK_END */);
+            call3(228, 1, (word)stamp, 0);
+            if (size != 4 || stamp[0] * 1000 + stamp[1] / 1000000 - start >= 2000) break;
+        }
+        stop = 1;
+        print_result("GINUX_FIXTURE: resize-race-allowed-seen=", accepted > 0);
+        print_result("GINUX_FIXTURE: resize-race-denied-seen=", refused > 0);
+        print_result("GINUX_FIXTURE: resize-race-other=", other);
+        print_result("GINUX_FIXTURE: resize-race-denied-size=", size);
         return 0;
     }
     case 'R': {
@@ -4051,7 +4341,7 @@ long native_fixture_main(const word *stack)
                      call4(128, (word)&user, 8, (word)limit, 8));
         return 0;
     }
-    case ';': {
+    case '|': {
         const word limit[2] = {2, 0};
         const word alarm = 1UL << 13, realtime = 1UL << 33;
         struct { word handler, flags, restorer, mask; } action = {
@@ -4270,6 +4560,107 @@ long native_fixture_main(const word *stack)
         args.stack_size = 16384;
         print_result("GINUX_FIXTURE: clone3-untraced=",
                      call3(435, (word)&args, sizeof args, 0));
+        return 0;
+    }
+    case ':': {
+        /* A musl pthread_create passes the legacy CLONE_DETACHED bit (0x400000)
+         * in its clone flags; Linux ignores it for clone(2) and refuses it in
+         * clone3 with EINVAL. */
+        static volatile long ran;
+        static volatile int ptid, ctid;
+        static char tls[64];
+        word stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        /* VM|FS|FILES|SIGHAND|SETTLS|THREAD|SYSVSEM|PARENT_SETTID|CHILD_CLEARTID|DETACHED */
+        long created;
+        ctid = -1;
+        created = native_thread_flag(0x7d0f00, stack + 16384, (word)&ptid, (word)&ctid,
+                                     (word)tls, &ran);
+        while (created > 0 && ctid != 0)
+            call6(202, (word)&ctid, 0 /* FUTEX_WAIT */, (word)ctid, 0, 0, 0);
+        print_result("GINUX_FIXTURE: detached-thread=", created > 0 && ran == 1 && ctid == 0);
+        struct {
+            word flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls,
+                set_tid, set_tid_size, cgroup;
+        } args = {0};
+        args.flags = 0x400000; /* DETACHED alone: claim admits it, the kernel refuses */
+        args.exit_signal = 17;
+        print_result("GINUX_FIXTURE: detached-clone3=", native_clone_spawn(&args, sizeof args));
+        /* The refused call must leave the clone state usable: a plain clone3
+         * fork still works and its child is reaped. */
+        int status = -1;
+        args.flags = 0;
+        long pid = native_clone_spawn(&args, sizeof args);
+        print_result("GINUX_FIXTURE: clone3-after-refusal=",
+                     pid > 0 && call4(61, pid, (word)&status, 0, 0) == pid && status == 1792);
+        return 0;
+    }
+    case '<': {
+        /* A child belongs to the process, so any thread of it may wait for
+         * the child, whichever thread created it. */
+        /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CHILD_CLEARTID. Every thread gets a join
+         * cell, so none is still running when the scenario ends. */
+        const word thread = 0x250f00;
+        volatile int joined = 1;
+        volatile long result = -1000;
+        volatile int status = -1;
+        long pid = call3(57, 0, 0, 0);
+        if (pid == 0) call3(231, 7, 0, 0);
+        /* A second thread waits for the main thread's child by pid. */
+        word stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        if (pid > 0 && native_thread_wait4(thread, stack + 16384, pid, &status, &result,
+                                           &joined) > 0) {
+            wait_for_cell(&result, -1000);
+            join_thread(&joined);
+        }
+        print_result("GINUX_FIXTURE: thread-waits-main-child=", result == pid && status == 1792);
+        /* The main thread waits for a child a second thread created. */
+        result = -1000;
+        status = -1;
+        stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        joined = 1;
+        if (native_thread_fork(thread, stack + 16384, &result, &joined) > 0) {
+            wait_for_cell(&result, -1000);
+            join_thread(&joined);
+        }
+        print_result("GINUX_FIXTURE: main-waits-thread-child=",
+                     result > 0 && call4(61, result, (word)&status, 0, 0) == result
+                         && status == 1792);
+        /* A process that is no child of this one is still ECHILD. */
+        result = -1000;
+        stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        joined = 1;
+        if (native_thread_wait4(thread, stack + 16384, call3(39, 0, 0, 0), 0, &result,
+                                &joined) > 0) {
+            wait_for_cell(&result, -1000);
+            join_thread(&joined);
+        }
+        print_result("GINUX_FIXTURE: thread-waits-non-child=", result);
+        /* SIGCHLD belongs to the process. With the main thread blocking it,
+         * the kernel can only deliver it to the second thread, whose handler
+         * must run. */
+        struct kernel_sigaction {
+            word handler, flags, restorer, mask;
+        } action = {(word)thread_sigchld_handler, 0x04000000 /* SA_RESTORER */,
+                    (word)sigchld_restorer, 0};
+        const word sigchld_set = 1 << 16;
+        volatile long thread_tid = 0, stop = 0;
+        int child_status = -1;
+        stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        if (call4(13, 17, (word)&action, 0, 8) != 0) return 82;
+        joined = 1;
+        if (native_thread_idle(thread, stack + 16384, &thread_tid, &stop, &joined) <= 0)
+            return 83;
+        wait_for_cell(&thread_tid, 0);
+        if (thread_tid == 0 || call4(14, 0 /* SIG_BLOCK */, (word)&sigchld_set, 0, 8) != 0)
+            return 84;
+        pid = call3(57, 0, 0, 0);
+        if (pid == 0) call3(231, 7, 0, 0);
+        wait_for_cell(&thread_sigchld_tid, 0);
+        print_result("GINUX_FIXTURE: thread-gets-sigchld=",
+                     pid > 0 && thread_sigchld_tid == thread_tid);
+        if (pid > 0) call4(61, pid, (word)&child_status, 0, 0);
+        stop = 1;
+        join_thread(&joined);
         return 0;
     }
     case '@': {
@@ -5706,7 +6097,7 @@ long native_fixture_main(const word *stack)
                      call3(49, abstract_pair[0], (word)&unix_abstract, 18));
         return 0;
     }
-    case ':': {
+    case '}': {
         /* A descriptor number means what the last call that gave it says. A
          * virtual /proc file never answers for a number that was replaced or
          * closed since, in any task that shares or inherited the table, and
@@ -6547,6 +6938,53 @@ long native_fixture_main(const word *stack)
             print_result("GINUX_FIXTURE: exec-among-forks=", waited);
         }
         print_result("GINUX_FIXTURE: fork-after=", hidden_fork_round());
+        return 0;
+    }
+    case '^': {
+        /* Threads are joined over a futex and never reaped by wait4, so more
+         * of them one after another than the instance has task slots must
+         * still run. A child process stays waitable afterwards. */
+        static volatile int tid_cell;
+        word thread_stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CHILD_CLEARTID */
+        const word thread = 0x250f00;
+        long exits = 0;
+        for (int at = 0; at < 200; ++at) {
+            tid_cell = 1;
+            if (native_thread_exit_spawn(thread, thread_stack + 16384, &tid_cell) <= 0) break;
+            /* The cell clears once the kernel has finished with the thread. */
+            while (tid_cell) call6(202, (word)&tid_cell, 0 /* FUTEX_WAIT */, 1, 0, 0, 0);
+            ++exits;
+        }
+        print_result("GINUX_FIXTURE: thread-exits=", exits);
+        int status = 0;
+        long pid = call3(57, 0, 0, 0);
+        if (pid == 0) call3(231, 7, 0, 0);
+        long waited = pid > 0 ? call4(61, pid, (word)&status, 0, 0) : -1;
+        print_result("GINUX_FIXTURE: thread-exit-child-status=",
+                     waited == pid ? (status >> 8) & 0xff : -1);
+        /* A task killed while its stop is deferred must not have that stop
+         * replayed on its dead pid. A blocks in open on a FIFO and holds the
+         * filesystem read lease; B's mkdir is deferred behind it. */
+        static const word pause[2] = {0, 200000000};
+        static int pause_word = 0;
+        call3(133, (word)"/tmp/gate", 0010600, 0);
+        long holder = call3(57, 0, 0, 0);
+        if (holder == 0) call3(231, call3(2, (word)"/tmp/gate", 0, 0) < 0, 0, 0);
+        /* Bounded sleeps stand in for knowing that A is blocked in its open
+         * and B is waiting in its mkdir. */
+        call6(202, (word)&pause_word, 128 /* FUTEX_WAIT_PRIVATE */, 0, (word)pause, 0, 0);
+        long victim = call3(57, 0, 0, 0);
+        if (victim == 0) call3(231, call3(83, (word)"/tmp/deferred", 0755, 0), 0, 0);
+        call6(202, (word)&pause_word, 128, 0, (word)pause, 0, 0);
+        call3(62, victim, 9, 0);
+        waited = call4(61, victim, (word)&status, 0, 0);
+        print_result("GINUX_FIXTURE: deferred-victim-signal=",
+                     waited == victim ? status & 0x7f : -1);
+        call3(2, (word)"/tmp/gate", 1 /* O_WRONLY */, 0);
+        waited = call4(61, holder, (word)&status, 0, 0);
+        print_result("GINUX_FIXTURE: deferred-holder-status=",
+                     waited == holder ? (status >> 8) & 0xff : -1);
         return 0;
     }
     default:

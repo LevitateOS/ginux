@@ -13,11 +13,11 @@ use ginux_instance::{
 };
 
 use crate::supervisor::{
-    exit_process, line, managed_host_identity, ptrace, standard_stream_refusal, syscall0, syscall1,
-    syscall2, syscall3, syscall4, syscall5, write_all, AT_FDCWD, O_RDONLY, PR_SET_NO_NEW_PRIVS,
-    PTRACE_SEIZE, SYS_CHDIR, SYS_CHROOT, SYS_CLOSE_HOST, SYS_EXECVE, SYS_EXIT_HOST, SYS_FORK,
-    SYS_FSYNC, SYS_KILL, SYS_MKDIRAT_HOST, SYS_OPENAT_HOST, SYS_PRCTL, SYS_READ_HOST, SYS_SETGID,
-    SYS_SETGROUPS, SYS_SETUID, SYS_WRITE_HOST,
+    drop_capabilities, exit_process, host_root_is_real, line, managed_host_identity, ptrace,
+    standard_stream_refusal, syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, write_all,
+    AT_FDCWD, O_RDONLY, PR_SET_NO_NEW_PRIVS, PTRACE_SEIZE, SYS_CHDIR, SYS_CHROOT, SYS_CLOSE_HOST,
+    SYS_EXECVE, SYS_EXIT_HOST, SYS_FORK, SYS_FSYNC, SYS_KILL, SYS_MKDIRAT_HOST, SYS_OPENAT_HOST,
+    SYS_PRCTL, SYS_READ_HOST, SYS_SETGID, SYS_SETGROUPS, SYS_SETUID, SYS_WRITE_HOST,
 };
 
 pub const MAX_ELF_SIZE: usize = 64 * 1024;
@@ -430,6 +430,9 @@ pub fn launch_main(
     control_fd: Option<usize>,
     restore_path: *const u8,
 ) -> ! {
+    // As in `native_main`: settle the namespaced-root question while `/proc`
+    // is reachable, so the chrooted tracee inherits the answer.
+    let _ = host_root_is_real();
     stage_result_path(result_path);
     close_undeclared_inherited_descriptors(control_fd)
         .unwrap_or_else(|reason| launch_startup_fail(reason));
@@ -1367,6 +1370,12 @@ fn launch_tracee(
             );
         }
     }
+    if !drop_capabilities() {
+        tracee_setup_fail(
+            b"ginux: launch bootstrap failed: capability drop failed\n",
+            136,
+        );
+    }
     if unsafe { syscall5(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
         tracee_setup_fail(
             b"ginux: launch bootstrap failed: no-new-privileges failed\n",
@@ -1538,6 +1547,7 @@ pub(crate) fn launch_exit_reason(code: i32) -> &'static [u8] {
         133 => b"bootstrap unavailable: user namespace refused (run as root, or allow unprivileged user namespaces)",
         134 => b"bootstrap unavailable: chroot refused in user namespace (run as root, or allow capabilities in unprivileged user namespaces)",
         135 => b"bootstrap failed: user namespace privilege removal failed",
+        136 => b"bootstrap failed: capability drop failed",
         _ => b"tracee exited before supervision",
     }
 }

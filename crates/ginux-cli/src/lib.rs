@@ -11,6 +11,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -500,7 +501,7 @@ impl Helper {
     /// installed or `doas` (OpenDoas, non-interactive) on systems without
     /// sudo.
     fn helper_command(&self, privileged: bool, verb: &str) -> Command {
-        let mut command = if !privileged || caller_is_root() {
+        let mut command = if !privileged || helper_runs_directly() {
             Command::new(helper_path())
         } else if has_command("sudo") {
             let mut command = Command::new("sudo");
@@ -519,11 +520,6 @@ impl Helper {
             .arg(verb);
         command
     }
-}
-
-fn caller_is_root() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
 }
 
 fn has_command(name: &str) -> bool {
@@ -615,6 +611,27 @@ fn helper_path() -> OsString {
             "/usr/local/libexec/ginux-instance-helper".into()
         }
     })
+}
+
+/// Whether the helper runs directly instead of through `sudo`.
+///
+/// `GINUX_UNPRIVILEGED` selects a deployment the caller already has rights
+/// over: a state root it owns, or a user namespace in which it is root. The
+/// helper needs no escalation there, and `sudo` would be actively harmful,
+/// because its `env_reset` discards the `GINUX_*` settings that describe
+/// where that deployment lives.
+///
+/// Running as root is the same situation arrived at differently, so it takes
+/// the same path.
+fn helper_runs_directly() -> bool {
+    if let Some(value) = env::var_os("GINUX_UNPRIVILEGED") {
+        if !value.is_empty() && value != "0" {
+            return true;
+        }
+    }
+    fs::metadata("/proc/self")
+        .map(|metadata| metadata.uid() == 0)
+        .unwrap_or(false)
 }
 
 fn deployment_arguments(args: &DeploymentArgs) -> Vec<OsString> {

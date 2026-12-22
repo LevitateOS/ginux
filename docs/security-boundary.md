@@ -95,6 +95,36 @@ not refused in every case. The check relies on reading the message in the
 program's memory, which the program can arrange or change so that a descriptor
 is missed; a program outside the instance has to send the file.
 
+### Availability limitation
+
+A managed task can die while the balanced native supervisor holds one of its
+stops: a sibling's fatal signal or `exit_group` kills every thread of the
+group, including one whose stop Ginux is handling, and a kill from outside
+does the same. The supervisor's next ptrace request on that task then fails.
+When it confirms the task was killed out of the stop, the supervisor drops the
+stop and waits for the death report, so the death ends only that task; a
+failed request on a task still in its stop fails the instance closed.
+
+An `execve` by a thread other than its process's leader also kills every
+other thread, the leader included, and Linux then gives the leader's pid to
+the calling thread, which waits in its exec event stop. A request Ginux makes
+for a stop of the old leader fails the same way and is handled the same way,
+because Linux 5.13 and later refuse every ptrace request on a thread whose pid
+changed until the tracer has waited for its exec event. On Linux 5.9 to 5.12
+such a request reaches the new program instead, so workloads whose threads
+call `execve` need Linux 5.13 or later.
+
+The same holds, in both paranoid and the default selective dispatch, for a task
+killed during a clone3 or path replay and for a parent killed at the stop that
+reports its new child: only the tasks the kill reaches end, with a child that
+no task can name yet.
+
+A vfork child killed during a path, Unix-send, or clone3 replay leaves its
+read-only replay snapshot mapped in its blocked parent's address space.
+`make test-native-kill-at-stop` kills a task at each ptrace request Ginux makes
+on it in the entry, exit, path, Unix-send, and clone3 lanes and reports this
+case as a known limitation; every kill must leave the instance running.
+
 ## Trusted and excluded components
 
 The Host kernel and ptrace implementation, CPU and hardware, boot chain,

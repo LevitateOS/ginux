@@ -342,7 +342,7 @@ sys_read = ["/"]
             '[network]\nbackend = "none"', '[network]\nbackend = "shared"'))
         if 'backend = "shared"' not in table_config.read_text():
             raise RuntimeError("descriptor table config not derived")
-        code, out = run(":", table_config, configured_launch=True)
+        code, out = run("}", table_config, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("descriptor numbers follow the kernel for virtual files",
               code == 0 and fixture == [
@@ -367,7 +367,7 @@ sys_read = ["/"]
                   "GINUX_FIXTURE: table-exec=19990",
                   "GINUX_FIXTURE: table-exec-status=0"], code, out)
         # A limit above 10000 lets the kernel reach the virtual files' numbers.
-        code, out = run(":high", table_config, configured_launch=True,
+        code, out = run("}high", table_config, configured_launch=True,
                         preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (20000, 20000)))
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("a replaced virtual file number is an ordinary descriptor",
@@ -473,7 +473,7 @@ sys_read = ["/"]
 
         # Catalog 1002 serves POSIX timers and rt_sigsuspend, which coreutils'
         # `timeout` waits with. A timer reaches only the process that made it.
-        code, out = run(";life", catalog, configured_launch=True)
+        code, out = run("|life", catalog, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("a timer signals its own process and allows only known clocks",
               code == 0 and fixture == [
@@ -488,7 +488,7 @@ sys_read = ["/"]
                   "GINUX_FIXTURE: timer-bad-notify=-22", "GINUX_FIXTURE: timer-stop-signal=-95",
                   "GINUX_FIXTURE: timer-kill-signal=-95"],
               code, out)
-        code, out = run(";bound", catalog, configured_launch=True)
+        code, out = run("|bound", catalog, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("the timers of an instance are bounded", code == 0 and fixture == [
             "GINUX_FIXTURE: timers-made=256", "GINUX_FIXTURE: timers-refused=-11",
@@ -497,7 +497,7 @@ sys_read = ["/"]
             "GINUX_FIXTURE: timers-exited-children=3", "GINUX_FIXTURE: timers-queued=1",
             "GINUX_FIXTURE: timers-queued-refused=-11",
             "GINUX_FIXTURE: timers-taken-then-made=1"], code, out)
-        code, out = run(";suspend", catalog, configured_launch=True)
+        code, out = run("|suspend", catalog, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("rt_sigsuspend wakes on a signal and restores the mask", code == 0 and fixture == [
             "GINUX_FIXTURE: suspend-timer=1", "GINUX_FIXTURE: suspend-mask=1",
@@ -517,7 +517,7 @@ sys_read = ["/"]
             return found
 
         host_tid = root / "host-tid"
-        (root / "scenario").write_text(";thread")
+        (root / "scenario").write_text("|thread")
         with (work / "timer-thread-output").open("w+b") as output:
             proc = subprocess.Popen(
                 [str(work / "ginux"), "native", str(catalog), str(root), "configured"],
@@ -685,6 +685,19 @@ sys_read = ["/"]
             "GINUX_FIXTURE: thread-exec-killed=160"]
               and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
 
+        # Threads are joined over a futex and never reaped by wait4, so each
+        # finished thread must free its task slot: more threads one after
+        # another than the table holds still run, and a child process stays
+        # waitable. A task killed while its stop is deferred must not have
+        # that stop replayed on its dead pid.
+        code, out = run("^-thread-exit", configured)
+        check("finished threads free their slots", code == 0
+              and "GINUX_FIXTURE: thread-exits=200\n" in out
+              and "GINUX_FIXTURE: thread-exit-child-status=7\n" in out
+              and "GINUX_FIXTURE: deferred-victim-signal=9\n" in out
+              and "GINUX_FIXTURE: deferred-holder-status=0\n" in out
+              and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
+
         code, out = run("ysinfo")
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("sysinfo is deterministic and private", code == 0 and fixture == [
@@ -785,6 +798,23 @@ sys_read = ["/"]
         check("unsafe clone flags are denied before host effect", code == 0 and fixture == [
             "GINUX_FIXTURE: clone-untraced=-38",
             "GINUX_FIXTURE: clone3-untraced=-38"], code, out)
+        # musl passes the legacy CLONE_DETACHED bit with every thread; the
+        # kernel ignores it in clone and refuses it in clone3.
+        code, out = run(":-detached-thread", configured)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("legacy CLONE_DETACHED thread starts", code == 0 and fixture == [
+            "GINUX_FIXTURE: detached-thread=1",
+            "GINUX_FIXTURE: detached-clone3=-22",
+            "GINUX_FIXTURE: clone3-after-refusal=1"], code, out)
+        # A child belongs to the process: a thread that is not the group
+        # leader waits for the leader's child, and the leader for the thread's.
+        code, out = run("<-thread-wait", configured)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("any thread of a process waits for its children", code == 0 and fixture == [
+            "GINUX_FIXTURE: thread-waits-main-child=1",
+            "GINUX_FIXTURE: main-waits-thread-child=1",
+            "GINUX_FIXTURE: thread-waits-non-child=-10",
+            "GINUX_FIXTURE: thread-gets-sigchld=1"], code, out)
         code, out = run("arguments", configured)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("immutable clone3 arguments and cleanup", code == 0
@@ -893,7 +923,7 @@ sys_read = ["/"]
             "GINUX_FIXTURE: clone3-cleartid-cleared=1"], code, out)
         # The sender fields of a signal name virtual ids: glibc ignores its
         # setuid and cancellation signals when si_pid is not its own getpid().
-        code, out = run("^sender", catalog, configured_launch=True)
+        code, out = run("]sender", catalog, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("signal sender fields carry virtual pids", code == 0 and fixture == [
             "GINUX_FIXTURE: sender-tgkill=1",
@@ -937,7 +967,7 @@ sys_read = ["/"]
         # musl refuses robust mutexes when get_robust_list fails, so the
         # supervisor answers it for the calling thread from its own record.
         # A catalog-1002 addition; another thread's list stays refused.
-        code, out = run("<robust-query", catalog, configured_launch=True)
+        code, out = run("{robust-query", catalog, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("a thread can ask for its own robust list", code == 0 and fixture == [
             "GINUX_FIXTURE: robust-query-unset=0",
@@ -1326,14 +1356,16 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             # No user xattrs on this filesystem: Ginux must still answer
             # EPERM, which the fixture lines below prove.
             xattrs_kept = lambda: True
-        memfd_name = root / "deny/memfd:x"
-        with open(memfd_name, "w+b", buffering=0) as stream:
-            stream.write(b"keep")
-            memfd_name.unlink()
+        # Standard input for the memfd checks: an unlinked file called
+        # "memfd:x" inside the denied directory.
+        named_memfd = root / "deny/memfd:x"
+        named_memfd.write_bytes(b"keep")
+        with open(named_memfd, "r+b", buffering=0) as stdin_file:
+            named_memfd.unlink()
             os.utime(root / "deny", (1500000000, 1500000000))
-            code, out = run("5-metadata-deny", metadata_config, stdin=stream,
+            code, out = run("5-metadata-deny", metadata_config, stdin=stdin_file,
                             configured_launch=True)
-            memfd_name_size = os.fstat(stream.fileno()).st_size
+            named_memfd_size = os.fstat(stdin_file.fileno()).st_size
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("write-deny covers utimensat, fsetxattr and fremovexattr", code == 0 and fixture == [
             "GINUX_FIXTURE: metadata-futimens-denied=-1",
@@ -1351,14 +1383,6 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             "GINUX_FIXTURE: metadata-fallocate-allowed=0",
             "GINUX_FIXTURE: metadata-ftruncate-readonly-allowed=-22",
             "GINUX_FIXTURE: metadata-fallocate-readonly-allowed=-9",
-            "GINUX_FIXTURE: metadata-memfd-create=1",
-            "GINUX_FIXTURE: metadata-memfd-ftruncate=0",
-            "GINUX_FIXTURE: metadata-memfd-ftruncate-size=100",
-            "GINUX_FIXTURE: metadata-memfd-fallocate=0",
-            "GINUX_FIXTURE: metadata-memfd-fallocate-size=4096",
-            "GINUX_FIXTURE: metadata-memfd-futimens-denied=-1",
-            "GINUX_FIXTURE: metadata-memfd-name-ftruncate-denied=-1",
-            "GINUX_FIXTURE: metadata-memfd-name-fallocate-denied=-1",
             "GINUX_FIXTURE: metadata-utimensat-empty-allowed=0",
             "GINUX_FIXTURE: metadata-utimensat-symlink-itself-allowed=0",
             "GINUX_FIXTURE: metadata-fchmodat-dirty-r10-allowed=0",
@@ -1370,8 +1394,19 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             "GINUX_FIXTURE: metadata-cwd-chdir-allowed=0",
             "GINUX_FIXTURE: metadata-cwd-empty-allowed=0",
             "GINUX_FIXTURE: metadata-cwd-chdir-denied=0",
-            "GINUX_FIXTURE: metadata-cwd-empty-denied=-1"]
-            and memfd_name_size == 4
+            "GINUX_FIXTURE: metadata-cwd-empty-denied=-1",
+            "GINUX_FIXTURE: metadata-memfd-created=1",
+            "GINUX_FIXTURE: metadata-memfd-ftruncate=0",
+            "GINUX_FIXTURE: metadata-memfd-ftruncate-size=100",
+            "GINUX_FIXTURE: metadata-memfd-fallocate=0",
+            "GINUX_FIXTURE: metadata-memfd-fallocate-size=200",
+            "GINUX_FIXTURE: metadata-memfd-futimens-denied=-1",
+            "GINUX_FIXTURE: metadata-memfd-fsetxattr-denied=-1",
+            "GINUX_FIXTURE: metadata-memfd-fchmod-denied=-1",
+            "GINUX_FIXTURE: metadata-pipe-ftruncate-denied=-1",
+            "GINUX_FIXTURE: metadata-pipe-fchmod-denied=-1",
+            "GINUX_FIXTURE: metadata-named-memfd-ftruncate-denied=-1"]
+            and named_memfd_size == 4
             and (os.stat(denied_file).st_mode & 0o777) == 0o644
             and (os.stat(allowed_file).st_mode & 0o777) == 0o600
             and os.stat(root / "allowdir").st_mtime == 1000000000
@@ -1380,6 +1415,50 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             and os.stat(denied_file).st_atime == 1500000000 and xattrs_kept()
             and os.stat(allowed_file).st_mtime == 1000000000
             and os.lstat(root / "via-link").st_mtime == 1000000000, code, out)
+        # An inherited memfd passed in as stdin can also be sized under a
+        # write-deny list.
+        inherited_memfd = os.memfd_create("inherited")
+        try:
+            with os.fdopen(inherited_memfd, "r+b", buffering=0) as stdin_memfd:
+                code, out = run("5m-memfd-stdin", metadata_config, stdin=stdin_memfd,
+                                configured_launch=True)
+                inherited_size = os.fstat(stdin_memfd.fileno()).st_size
+        except BaseException:
+            try:
+                os.close(inherited_memfd)
+            except OSError:
+                pass
+            raise
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("inherited memfd stream can be sized under write-deny", code == 0 and fixture == [
+            "GINUX_FIXTURE: inherited-memfd-ftruncate=0",
+            "GINUX_FIXTURE: inherited-memfd-fallocate=0"]
+            and inherited_size == 234, code, out)
+        # Without a filesystem write-deny list, fchmod on a memfd or pipe
+        # reaches the kernel instead of returning EPERM.
+        code, out = run("5f-fchmod-empty-deny", configured)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("fchmod on memfd and pipe works without write-deny", code == 0 and fixture == [
+            "GINUX_FIXTURE: fchmod-empty-deny-memfd=0",
+            "GINUX_FIXTURE: fchmod-empty-deny-pipe=0",
+            "GINUX_FIXTURE: fchmod-empty-deny-memfd-setid=-1",
+            "GINUX_FIXTURE: fchmod-empty-deny-null-fd=-1"], code, out)
+        # ftruncate judges a descriptor and runs on it as one step: while a
+        # thread keeps replacing descriptor 7 with the denied file's
+        # descriptor and an allowed file's, truncating 7 refuses the denied
+        # file and keeps its bytes, and both outcomes occur.
+        (root / "allowed").write_bytes(b"m")
+        denied_file.write_bytes(b"keep")
+        with open(denied_file, "r+b", buffering=0) as stdin_file:
+            code, out = run(";-resize-race", metadata_config, stdin=stdin_file,
+                            configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("ftruncate on a descriptor swapped by a thread keeps the denied file",
+              code == 0 and fixture == ["GINUX_FIXTURE: resize-race-allowed-seen=1",
+                                        "GINUX_FIXTURE: resize-race-denied-seen=1",
+                                        "GINUX_FIXTURE: resize-race-other=0",
+                                        "GINUX_FIXTURE: resize-race-denied-size=4"]
+              and denied_file.read_bytes() == b"keep", code, out)
         shutil.rmtree(root / "deny")
         shutil.rmtree(root / "allowdir")
         for name in ("allowed", "via-link"):

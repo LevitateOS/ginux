@@ -11,7 +11,7 @@ BASELINE := target/$(X86_TARGET)/release/baseline-runner
 RUNTIME_FIXTURE := target/$(X86_TARGET)/release/runtime-fixture
 PROCESS_NATIVE_FIXTURE := target/$(X86_TARGET)/release/process-native-fixture
 
-.PHONY: doctor host-image-fetch host-image-verify host-boot-test run-host host-run host-reset test-host-lifecycle image-helper-fetch image-prepare instance-image-fetch instance-image-verify instance-image-prepare systemd-image-fetch systemd-image-verify systemd-image-prepare test-image test-oci-image test-generic-oci test-oci-layers test-vfs test-native-vfs test-fs-races test-fs-mutations test-fs-descriptors test-fs-special test-fs-indirect-io test-fs-faults image-cache-clean build check-name check-instance-terminology check-security-inventory check-security-findings check test-cli test-ci-changes fs-policy-doc contract-doc test-contract test-contract-runtime test test-unit test-intercept test-runtime test-config test-instance test-instance-terminology test-process build-process-fixtures test-process-native test-devices test-kernel-views test-systemd test-systemd-console-audit test-systemd-live test-systemd-interactive test-multi-instance test-gate19-native-examples test-gate975-network test-gate975-hooks test-gate125-lock test-cgroup test-block test-network test-security test-recovery test-allocator test-allocator-linux test-allocator-rocky allocator-report check-architecture-doc check-security-doc fuzz-security test-bench-compare test-gate15-report bench-prepare bench bench-baseline bench-compare bench-systemd bench-report bench-block bench-network bench-modes-prepare bench-modes bench-modes-report build-bench-launch-fixture bench-launch bench-launch-compare bench-launch-accept test-bench-launch rpm-source rpm test-rpm-metadata test-rpm demo-gate-1 demo-gate-2 demo-gate-3 demo-gate-4 demo-gate-5 demo-gate-6 demo-gate-7 demo-gate-8 demo-gate-9 demo-gate-9.5 demo-gate-9.75 demo-gate-10 demo-gate-10.25 demo-gate-10.5 demo-gate-11 demo-gate-12 demo-gate-12.1 demo-gate-12.25 demo-gate-12.5 demo-gate-13 demo-gate-15 demo-gate-17 demo-gate-19 demo-gate-25 demo-gate-26 clean
+.PHONY: doctor host-image-fetch host-image-verify host-boot-test run-host host-run host-reset test-host-lifecycle image-helper-fetch image-prepare instance-image-fetch instance-image-verify instance-image-prepare systemd-image-fetch systemd-image-verify systemd-image-prepare test-image test-oci-image test-generic-oci test-oci-layers test-vfs test-native-vfs test-fs-races test-fs-mutations test-fs-descriptors test-fs-special test-fs-indirect-io test-fs-faults image-cache-clean build check-name check-instance-terminology check-security-inventory check-security-findings check test-cli test-ci-changes fs-policy-doc contract-doc test-contract test-contract-runtime test test-unit test-intercept test-runtime test-config test-instance test-instance-terminology test-process build-process-fixtures test-process-native test-devices test-kernel-views test-systemd test-systemd-console-audit test-systemd-live test-systemd-interactive test-multi-instance test-gate19-native-examples test-gate975-network test-gate975-hooks test-gate125-lock test-cgroup test-block test-network test-security test-recovery test-allocator test-allocator-linux test-allocator-rocky allocator-report check-architecture-doc check-security-doc fuzz-security test-bench-compare test-gate15-report bench-prepare bench bench-baseline bench-compare bench-systemd bench-report bench-block bench-network bench-modes-prepare bench-modes bench-modes-report build-bench-launch-fixture bench-launch bench-launch-compare bench-launch-accept test-bench-launch rpm-source rpm test-rpm-metadata test-rpm demo-gate-1 demo-gate-2 demo-gate-3 demo-gate-4 demo-gate-5 demo-gate-6 demo-gate-7 demo-gate-8 demo-gate-9 demo-gate-9.5 demo-gate-9.75 demo-gate-10 demo-gate-10.25 demo-gate-10.5 demo-gate-11 demo-gate-12 demo-gate-12.1 demo-gate-12.25 demo-gate-12.5 demo-gate-13 demo-gate-15 demo-gate-17 demo-gate-19 demo-gate-25 demo-gate-26 clean install-build install uninstall
 
 doctor:
 	@./scripts/doctor.sh
@@ -272,6 +272,20 @@ test-fs-faults:
 
 test: check test-cli test-gate15-report test-host-lifecycle test-unit test-intercept test-runtime test-config test-instance test-image test-devices test-process test-kernel-views
 
+# Native install mirrors the RPM layout. Build as your user, then install as root:
+#   make install-build && sudo make install
+install-build:
+	RUSTFLAGS='$(FREESTANDING_RUSTFLAGS)' cargo build --locked -p ginux-init --target $(X86_TARGET) --release
+	cargo build --locked -p ginux-cli --target $(CLI_TARGET) --release
+	cargo build --locked -p ginux-oci --release
+	RUSTFLAGS='-C link-arg=-Wl,-z,relro -C link-arg=-Wl,-z,now' cargo build --locked -p ginux-allocator --release
+
+install:
+	@./scripts/install-ginux.sh install
+
+uninstall:
+	@./scripts/install-ginux.sh uninstall
+
 rpm-source:
 	@./scripts/prepare-rpm-sources.sh
 
@@ -286,8 +300,8 @@ test-rpm: rpm
 
 demo-gate-26: test-rpm-metadata test-rpm
 	@rpm_file=$$(find build/rpm/RPMS -type f -name 'ginux-*.x86_64.rpm' -print | sed -n '1p'); \
-		rpm -qip "$$rpm_file"; \
-		rpm -qpl "$$rpm_file"; \
+		./scripts/rpm-query.sh -qip "$$rpm_file"; \
+		./scripts/rpm-query.sh -qpl "$$rpm_file"; \
 		printf '%s\n' 'GATE26_DEMO: PASS (offline build, metadata, install, verify, cache reuse, erase, retained state, reinstall)'
 
 fuzz-security:
@@ -510,12 +524,13 @@ clean:
 	cargo clean
 	@./scripts/clean-build.sh
 
-.PHONY: build-launch-fixture test-launch test-native-supervision build-launch-storage-fixture test-launch-storage
+.PHONY: build-launch-fixture test-launch test-native-supervision build-launch-storage-fixture test-launch-storage test-native-kill-at-stop
 build-launch-fixture:
 	mkdir -p .artifacts/launch
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/launch-fixture.c -o .artifacts/launch/launch-fixture
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/native-fixture.c -o .artifacts/launch/native-fixture
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/launch-contract-fixture.c -o .artifacts/launch/launch-contract-fixture
+	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/kill-at-stop-fixture.c -o .artifacts/launch/kill-at-stop-fixture
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror -DCLONE_SNAPSHOT_COLLISION -Wl,--section-start=.ginux_clone_collision=0x600000000000 tests/fixtures/native-fixture.c -o .artifacts/launch/native-clone-collision-fixture
 	rustc --edition 2021 -O --target x86_64-unknown-linux-gnu tests/fixtures/native-libc-fixture.rs -o .artifacts/launch/native-libc-fixture-gnu
 	rustc --edition 2021 -O --target x86_64-unknown-linux-musl tests/fixtures/native-libc-fixture.rs -o .artifacts/launch/native-libc-fixture-musl
@@ -526,6 +541,11 @@ test-launch-contract:
 
 test-launch:
 	python3 scripts/test-launch.py $(GINUX) .artifacts/launch/launch-fixture
+
+# A managed task killed while Ginux holds one of its stops must end only that
+# task. CI runs it as its own job: the full matrix takes several minutes.
+test-native-kill-at-stop:
+	python3 scripts/test-native-kill-at-stop.py $(GINUX) .artifacts/launch/kill-at-stop-fixture
 
 test-native-supervision:
 	python3 scripts/test-native-supervision.py $(GINUX) .artifacts/launch/native-fixture

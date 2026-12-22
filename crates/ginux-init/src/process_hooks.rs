@@ -44,11 +44,6 @@ pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 /// parent-tid argument instead of the child tid. The pidfd names the
 /// caller's own child, so exposing it reveals no host identity.
 pub const CLONE_PIDFD: u64 = 0x0000_1000;
-/// `CLONE_DETACHED` flag (bit 22): a legacy spelling the kernel has ignored
-/// since 2.6.2. The musl `pthread_create` shape carries it; it changes no
-/// behavior and is passed through so the caller's clone succeeds as on the
-/// host.
-pub const CLONE_DETACHED: u64 = 0x0040_0000;
 /// `CLONE_THREAD` flag (bit 16): create a thread-group member.
 pub const CLONE_THREAD: u64 = 0x0001_0000;
 /// `CLONE_VM` flag (bit 8): child shares the parent's address space.
@@ -59,6 +54,10 @@ pub const CLONE_VFORK: u64 = 0x0000_4000;
 /// `CLONE_SIGHAND` flag (bit 11): child shares the parent's signal handlers.
 /// Required alongside `CLONE_VM` for every supported thread shape.
 pub const CLONE_SIGHAND: u64 = 0x0000_0800;
+/// `CLONE_DETACHED` flag (bit 22): legacy bit that Linux has ignored in
+/// `clone(2)` since 2.6.2 and refuses in `clone3`. musl's `pthread_create`
+/// always passes it, so it must reach the kernel unchanged.
+pub const CLONE_DETACHED: u64 = 0x0040_0000;
 /// `CLONE_PARENT` flag (bit 15): child takes the caller's parent, which
 /// would break managed ownership; thread shapes carrying it are denied.
 pub const CLONE_PARENT: u64 = 0x0000_8000;
@@ -193,7 +192,8 @@ pub const fn claims(syscall: u64) -> bool {
 /// signal, without reparenting (`CLONE_PARENT`), without host-namespace
 /// creation, and without `CLONE_UNTRACED` (which would evade supervision).
 /// The remaining sharing flags (`CLONE_FS`, `CLONE_FILES`), `CLONE_SYSVSEM`,
-/// and the `CLONE_SETTLS` / `CLONE_PARENT_SETTID` / `CLONE_CHILD_CLEARTID`
+/// the legacy `CLONE_DETACHED` bit (ignored by the kernel), and the
+/// `CLONE_SETTLS` / `CLONE_PARENT_SETTID` / `CLONE_CHILD_CLEARTID`
 /// tid plumbing are accepted in any combination: they stay inside the thread
 /// group's own memory. The ignored `CLONE_DETACHED` spelling and
 /// `CLONE_PIDFD` are accepted too: the pidfd names the caller's own child
