@@ -36,7 +36,9 @@ deny = []
 default = "deny"
 read = ["/"]
 write = ["/run", "/root", "/tmp", "/var"]
-create = ["/run", "/root", "/tmp", "/var"]
+# /dev: init makes links there, such as /dev/log. The standard devices follow
+# [contract.devices].
+create = ["/run", "/root", "/tmp", "/var", "/dev"]
 deny = ["/boot", "/usr"]
 
 [contract.network]

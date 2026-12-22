@@ -42,7 +42,8 @@ pub enum Command {
     Lifecycle(*const u8),
     Vfs(*const u8, *const u8, *const u8),
     Native(*const u8, *const u8, usize),
-    NativeResult(*const u8, *const u8, *const u8),
+    /// Config, root, and the result file and memory cgroup, null when not given.
+    NativeConfigured(*const u8, *const u8, *const u8, *const u8),
     NativeHook(*const u8, *const u8, usize),
     Instance(*const u8, *const u8),
     Process(*const u8),
@@ -133,19 +134,35 @@ pub fn parse_argv(argc: usize, argv: *const usize) -> Option<Command> {
             }
         };
         Some(Command::Native(config_path, root_path, mode))
-    } else if argc == 7 && c_string_equals(command, b"native") {
+    } else if (argc == 7 || argc == 9) && c_string_equals(command, b"native") {
         let config_path = unsafe { *argv.add(2) as *const u8 };
         let root_path = unsafe { *argv.add(3) as *const u8 };
         let mode = unsafe { *argv.add(4) as *const u8 };
-        let option = unsafe { *argv.add(5) as *const u8 };
-        let result_path = unsafe { *argv.add(6) as *const u8 };
-        if !c_string_equals(mode, b"configured")
-            || !c_string_equals(option, b"--result-file")
-            || unsafe { *result_path } == 0
-        {
+        if !c_string_equals(mode, b"configured") {
             return Some(Command::Usage);
         }
-        Some(Command::NativeResult(config_path, root_path, result_path))
+        let mut result_path: *const u8 = core::ptr::null();
+        let mut memory_cgroup: *const u8 = core::ptr::null();
+        for index in (5..argc).step_by(2) {
+            let option = unsafe { *argv.add(index) as *const u8 };
+            let value = unsafe { *argv.add(index + 1) as *const u8 };
+            if unsafe { *value } == 0 {
+                return Some(Command::Usage);
+            }
+            if c_string_equals(option, b"--result-file") && result_path.is_null() {
+                result_path = value;
+            } else if c_string_equals(option, b"--memory-cgroup") && memory_cgroup.is_null() {
+                memory_cgroup = value;
+            } else {
+                return Some(Command::Usage);
+            }
+        }
+        Some(Command::NativeConfigured(
+            config_path,
+            root_path,
+            result_path,
+            memory_cgroup,
+        ))
     } else if argc == 5 && c_string_equals(command, b"native-hook") {
         let config_path = unsafe { *argv.add(2) as *const u8 };
         let root_path = unsafe { *argv.add(3) as *const u8 };
@@ -926,7 +943,7 @@ pub fn usage() -> ! {
     line_stderr(b"ginux: usage: ginux instance|process-native <config> <fixture>");
     line_stderr(b"ginux: usage: ginux native <config> <root> [configured|hold|probe]");
     line_stderr(
-        b"ginux: usage: ginux native <config> <root> configured --result-file <fresh host path>",
+        b"ginux: usage: ginux native <config> <root> configured [--result-file <fresh host path>] [--memory-cgroup <cgroup directory>]",
     );
     line_stderr(b"ginux: usage: ginux devices <config> <block>");
     line_stderr(b"ginux: usage: ginux device-bench <config> <block> <kind>");

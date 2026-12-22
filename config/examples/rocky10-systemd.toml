@@ -6,7 +6,7 @@ id = "rocky"
 root = "docker.io/rockylinux/rockylinux@sha256:7a18ce2c9c1e0d8735f3e72685f9666150af25036e7f7b5ee4eede3754496f8c"
 init = "/sbin/init"
 args = ["--system", "--unit=multi-user.target"]
-environment = ["container=ginux"]
+environment = ["container=ginux", "SYSTEMD_IN_CHROOT=0", "SYSTEMD_IGNORE_CHROOT=1"]
 
 [identity]
 hostname = "ginux"

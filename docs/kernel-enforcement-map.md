@@ -5,7 +5,7 @@ Maps every field of
 to the Linux feature that could enforce it, and compares that with what the
 native backend does today. It follows from the
 [root idea audit](../ROOT_IDEA_AUDIT.md). It is evidence for a decision, not a
-decision, and nothing here is implemented.
+decision. The kernel features are not used, except a memory cgroup.
 
 **Result.** Every rule in this recipe has a kernel feature that enforces it, and
 no system call has to be stopped. What is left over is information: the kernel
@@ -20,7 +20,7 @@ One small program tried each operation, first as the init of a Ginux native
 instance, then under kernel features only. Both used this recipe with smaller
 limits (64 MiB, 16 processes), test ports in place of 443 and 53, no hooks, and
 a minimal root. The Ginux run started the runtime directly, not through the
-instance commands; the host helper sets no memory or process limit either.
+instance commands; the host helper set no memory or process limit either at that commit.
 
 | Attempt | Recipe says | Ginux native | Kernel features |
 |---|---|---|---|
@@ -45,23 +45,20 @@ hooks. Creating files in `/etc`, `/usr` and `/home` failed; `/workspace` worked.
 That run had no network, and used the container tool's own call filter rather
 than the rules in the table above.
 
-## Rules the native backend does not enforce
+## Rules the native backend did not enforce
 
-The four bold rows are not kernel advantages. They are contract rules that
-Ginux accepts and then does not apply:
+The four bold rows were not kernel advantages. They were contract rules that
+Ginux accepted and did not apply. They are applied now (see
+[`configurable-contract.md`](configurable-contract.md)):
 
-- **Filesystem and device lists.** Any non-empty `write` or `create` list
-  grants writing everywhere (`crates/ginux-instance/src/lib.rs:648`). Only the
-  `deny` list is checked by path. The `read` lists, and `proc_read` and
-  `sys_read`, are widened the same way; that was read in the code, not run.
-- **`max_processes`, `max_threads`.** Validated, but the native backend never
-  reads them. The `launch` lane refuses other values for that reason
-  (`crates/ginux-init/src/launch.rs:601`).
-- **`memory_mib`.** Only reported to the program as the machine's size
-  (`crates/ginux-init/src/main.rs:10988`).
+- **Write, create and device lists** by path.
+- **`max_processes`, `max_threads`** when a task is created.
+- **`memory_mib`** with a memory cgroup, made by `ginux start`.
 
-[`configurable-contract.md`](configurable-contract.md) says every section is
-default deny. For these fields that is not true today.
+The table above shows the state before that change.
+`scripts/test-native-enforcement.py` checks the new one. Still only a switch
+for the whole kind, not a path rule: the filesystem and device `read` lists,
+`proc_read` and `sys_read`.
 
 ## The map
 

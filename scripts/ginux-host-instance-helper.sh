@@ -40,6 +40,8 @@ if test ! -r "$default_recipe" && test -r /etc/ginux/examples/rocky-systemd.toml
     default_recipe=/etc/ginux/examples/rocky-systemd.toml
 fi
 
+cgroup_root=/sys/fs/cgroup
+
 usage() {
     printf '%s\n' 'usage: ginux-instance-helper --protocol 1 COMMAND [ARGUMENT]...' >&2
     exit 64
@@ -1017,6 +1019,61 @@ release_storage() {
     return 0
 }
 
+# memory_cgroup NAME: the control group that holds an instance's workload. The
+# run root is part of the name, since instances of two state roots may share
+# one.
+memory_cgroup() {
+    printf '%s/ginux-%s-%s' "$cgroup_root" \
+        "$(printf '%s' "$run_root" | cksum | cut -d ' ' -f 1)" "$1"
+}
+
+# remove_memory_cgroup NAME: succeeds when the group is gone. The kernel keeps
+# one that still has a process, so a killed runtime's workload is waited for.
+remove_memory_cgroup() {
+    remove_cgroup=$(memory_cgroup "$1")
+    remove_cgroup_attempt=0
+    while test -d "$remove_cgroup"; do
+        rmdir -- "$remove_cgroup" 2>/dev/null && return 0
+        remove_cgroup_attempt=$((remove_cgroup_attempt + 1))
+        test "$remove_cgroup_attempt" -lt 20 || return 1
+        sleep 0.1
+    done
+}
+
+# prepare_memory_cgroup NAME CONFIG: make the group and limit it, swap
+# included, to memory_mib. On failure memory_reason says why.
+prepare_memory_cgroup() {
+    prepare_cgroup=$(memory_cgroup "$1")
+    prepare_mib=$(config_value "$2" memory_mib)
+    case $prepare_mib in
+        ''|*[!0-9]*) memory_reason='memory_mib is not a plain number'; return 1 ;;
+    esac
+    remove_memory_cgroup "$1" || {
+        memory_reason='an earlier run still holds its control group'
+        return 1
+    }
+    if ! grep -qw memory "$cgroup_root/cgroup.controllers" 2>/dev/null; then
+        memory_reason='no cgroup v2 memory controller'
+        return 1
+    fi
+    if ! grep -qw memory "$cgroup_root/cgroup.subtree_control" &&
+        ! { printf '+memory' >"$cgroup_root/cgroup.subtree_control"; } 2>/dev/null; then
+        memory_reason='the memory controller cannot be enabled'
+        return 1
+    fi
+    if ! mkdir -- "$prepare_cgroup" 2>/dev/null; then
+        memory_reason='the control group cannot be created'
+        return 1
+    fi
+    if ! { printf '%s' "$((prepare_mib * 1048576))" >"$prepare_cgroup/memory.max"; } 2>/dev/null; then
+        rmdir -- "$prepare_cgroup" 2>/dev/null || true
+        memory_reason='the limit cannot be set'
+        return 1
+    fi
+    # Absent without swap accounting; the memory limit holds all the same.
+    { printf 0 >"$prepare_cgroup/memory.swap.max"; } 2>/dev/null || true
+}
+
 # require_storage NAME DIRECTORY: an overlay instance's root must be mounted.
 require_storage() {
     if test -f "$2/storage" && ! mountpoint -q -- "$2/root" 2>/dev/null; then
@@ -1045,6 +1102,7 @@ owner_alive() {
 # the instance lock.
 remove_instance() {
     release_storage "$2"
+    remove_memory_cgroup "$1" || true
     # One rename inside the instances directory removes the instance
     # atomically; list ignores dot names, and the trash is root-only.
     remove_trash=$(mktemp -d "$state_root/instances/.delete:XXXXXX")
@@ -1717,6 +1775,10 @@ start_instance() {
     # through start --wait --stream-console instead.
     chmod 0600 "$directory/audit.log" "$directory/console.log"
 
+    if ! prepare_memory_cgroup "$name" "$directory/config.toml"; then
+        printf 'memory is not capped on this host: %s\n' "$memory_reason" >&2
+    fi
+
     # The supervisor must not inherit the instance lock on descriptor 6. Its
     # own errors (one that ends it before the runtime starts) go to the audit
     # log, the only place a caller is shown.
@@ -2011,6 +2073,7 @@ supervise_instance() {
         wait "$console_pid" 2>/dev/null || true
         test "$terminate_record" = true || rm -f "$runtime_directory/result.runtime"
         write_outcome "$runtime_directory"
+        remove_memory_cgroup "$name" || true
         rm -f "$runtime_directory/runtime.pid" "$runtime_directory/supervisor.pid"
         exit 143
     }
@@ -2020,6 +2083,7 @@ supervise_instance() {
     trap - HUP INT TERM
     set -e
     printf '%s\n' "$status" >"$runtime_directory/exit.status"
+    remove_memory_cgroup "$name" || true
     write_outcome "$runtime_directory"
     rm -f "$runtime_directory/runtime.pid" "$runtime_directory/supervisor.pid"
     exit "$status"
@@ -2113,8 +2177,12 @@ EOF
     # form even when an earlier lifecycle run left control.in behind.
     if test "$lifecycle_result" = 1; then
         rm -f "$runtime_directory/result.runtime"
+        set -- --result-file "$runtime_directory/result.runtime"
+        # Made by start, which already said so when it could not.
+        runtime_cgroup=$(memory_cgroup "$name")
+        test ! -d "$runtime_cgroup" || set -- "$@" --memory-cgroup "$runtime_cgroup"
         exec $runtime_prefix "$runtime" native "$directory/runtime.toml" "$directory/root" configured \
-            --result-file "$runtime_directory/result.runtime" 2>>"$directory/audit.log"
+            "$@" 2>>"$directory/audit.log"
     fi
     exec $runtime_prefix "$runtime" native "$directory/runtime.toml" "$directory/root" configured \
         2>>"$directory/audit.log"

@@ -1379,6 +1379,48 @@ impl InstanceConfig {
         policy_path_matches(&self.filesystem_write_deny, path)
     }
 
+    /// Whether any path-level rule limits filesystem changes: a `deny` entry,
+    /// a `write` or `create` list that does not cover the whole root, or a
+    /// device `write` list. With both filesystem lists empty the general
+    /// `[contract]` rules alone decide whether changes are allowed.
+    pub fn filesystem_changes_restricted(&self) -> bool {
+        !self.filesystem_write_deny.as_slice().is_empty()
+            || !self.device_write.as_slice().is_empty()
+            || (self.filesystem_lists_set()
+                && !(policy_path_matches(&self.filesystem_write, b"/")
+                    && policy_path_matches(&self.filesystem_create, b"/")))
+    }
+
+    fn filesystem_lists_set(&self) -> bool {
+        !self.filesystem_write.as_slice().is_empty()
+            || !self.filesystem_create.as_slice().is_empty()
+    }
+
+    /// Whether changing `path`, resolved and absolute, is refused. `deny`
+    /// wins. Then a standard device follows the device `write` list when there
+    /// is one, and every other path must be covered by the list for `change`.
+    /// Other names in `/dev` may be granted by either list. `/proc` and `/sys`
+    /// are synthetic and follow `[contract.kernel]`.
+    pub fn filesystem_change_denied(&self, path: &[u8], change: FilesystemChange) -> bool {
+        if self.filesystem_write_denied(path) {
+            return true;
+        }
+        if path_is_or_below(path, b"/proc") || path_is_or_below(path, b"/sys") {
+            return false;
+        }
+        let device_listed = policy_path_matches(&self.device_write, path);
+        if is_standard_device(path) && change == FilesystemChange::Write {
+            return !self.device_write.as_slice().is_empty() && !device_listed;
+        }
+        if !self.filesystem_lists_set() || device_listed {
+            return false;
+        }
+        match change {
+            FilesystemChange::Write => !policy_path_matches(&self.filesystem_write, path),
+            FilesystemChange::Create => !policy_path_matches(&self.filesystem_create, path),
+        }
+    }
+
     pub fn privilege_setid_denied(&self, path: &[u8], setuid: bool, setgid: bool) -> bool {
         (setuid && !policy_path_matches(&self.privilege_setuid, path))
             || (setgid && !policy_path_matches(&self.privilege_setgid, path))
@@ -1437,16 +1479,44 @@ impl InstanceConfig {
     }
 }
 
+/// What a call does to the path it names, for the filesystem lists.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FilesystemChange {
+    /// Change, rename away or remove something that exists.
+    Write,
+    /// Make a name.
+    Create,
+}
+
+/// The device files whose writes the `[contract.devices]` list decides.
+const STANDARD_DEVICES: [&[u8]; 7] = [
+    b"/dev/console",
+    b"/dev/tty",
+    b"/dev/null",
+    b"/dev/zero",
+    b"/dev/full",
+    b"/dev/random",
+    b"/dev/urandom",
+];
+
+pub fn is_standard_device(path: &[u8]) -> bool {
+    STANDARD_DEVICES.contains(&path)
+}
+
 fn policy_path_matches<const ITEMS: usize>(
     rules: &TextList<ITEMS, PATH_BYTES>,
     path: &[u8],
 ) -> bool {
-    rules.as_slice().iter().any(|rule| {
-        let rule = rule.as_bytes();
-        path == rule
-            || rule == b"/"
-            || (path.starts_with(rule) && path.get(rule.len()).is_some_and(|byte| *byte == b'/'))
-    })
+    rules
+        .as_slice()
+        .iter()
+        .any(|rule| path_is_or_below(path, rule.as_bytes()))
+}
+
+fn path_is_or_below(path: &[u8], rule: &[u8]) -> bool {
+    path == rule
+        || rule == b"/"
+        || (path.starts_with(rule) && path.get(rule.len()).is_some_and(|byte| *byte == b'/'))
 }
 
 fn text_list_refs<const ITEMS: usize, const BYTES: usize>(
@@ -3593,6 +3663,69 @@ failure = "stop"
         assert!(c.validate().is_ok());
         c.memory_mib = 15;
         assert!(c.validate().is_err());
+    }
+
+    fn with_rules(rules: &str) -> InstanceConfig {
+        InstanceConfig::parse(
+            VALID
+                .replace("[storage]", &std::format!("{rules}\n[storage]"))
+                .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn filesystem_lists_limit_changes_by_path() {
+        use FilesystemChange::{Create, Write};
+        let c = with_rules(
+            "[contract.filesystem]\nwrite = [\"/var\", \"/data\"]\ncreate = [\"/var\"]\ndeny = [\"/var/locked\"]",
+        );
+        assert!(c.filesystem_changes_restricted());
+        for change in [Write, Create] {
+            assert!(!c.filesystem_change_denied(b"/var", change));
+            assert!(!c.filesystem_change_denied(b"/var/log/x", change));
+            assert!(c.filesystem_change_denied(b"/variable", change));
+            assert!(c.filesystem_change_denied(b"/home/x", change));
+            assert!(c.filesystem_change_denied(b"/", change));
+            assert!(c.filesystem_change_denied(b"/var/locked/x", change));
+            assert!(!c.filesystem_change_denied(b"/proc/self/comm", change));
+        }
+        assert!(!c.filesystem_change_denied(b"/data/x", Write));
+        assert!(c.filesystem_change_denied(b"/data/x", Create));
+        // Without a device list the general rules decide about the devices,
+        // but not about other files in /dev.
+        assert!(!c.filesystem_change_denied(b"/dev/null", Write));
+        assert!(c.filesystem_change_denied(b"/dev/null", Create));
+        assert!(c.filesystem_change_denied(b"/dev/file", Create));
+    }
+
+    #[test]
+    fn whole_root_and_absent_filesystem_lists_restrict_nothing() {
+        use FilesystemChange::{Create, Write};
+        for rules in [
+            "",
+            "[contract.filesystem]\nwrite = [\"/\"]\ncreate = [\"/\"]",
+        ] {
+            let c = with_rules(rules);
+            assert!(!c.filesystem_changes_restricted());
+            assert!(!c.filesystem_change_denied(b"/home/x", Create));
+        }
+        let c = with_rules("[contract.filesystem]\nwrite = [\"/\"]");
+        assert!(c.filesystem_changes_restricted());
+        assert!(!c.filesystem_change_denied(b"/home/x", Write));
+        assert!(c.filesystem_change_denied(b"/home/x", Create));
+    }
+
+    #[test]
+    fn device_write_list_decides_standard_devices() {
+        use FilesystemChange::Write;
+        let c = with_rules(
+            "[contract.filesystem]\nwrite = [\"/\"]\ncreate = [\"/\"]\n[contract.devices]\nwrite = [\"/dev/null\"]",
+        );
+        assert!(c.filesystem_changes_restricted());
+        assert!(!c.filesystem_change_denied(b"/dev/null", Write));
+        assert!(c.filesystem_change_denied(b"/dev/random", Write));
+        assert!(!c.filesystem_change_denied(b"/dev/shm/x", Write));
     }
 
     #[test]

@@ -365,7 +365,27 @@ native/selective/paranoid comparison is documented in
 ## Filesystem, devices, and privilege elevation
 
 Filesystem and device sections use consistent `read`, `write`, and `create`
-lists. A filesystem `deny` entry recursively blocks mutation below that path.
+lists. Each entry covers the path and everything below it.
+
+The native backend applies the write side by path. `write` allows changing,
+renaming away and removing what is there; `create` allows making a new name.
+Replacing a file by renaming over it needs both. An explicit `deny` always
+wins. Anything else fails with `EPERM`, except that a call which can have no
+effect gets the kernel's own answer: `EEXIST` for making a name that exists,
+`ENOENT` for changing one that does not. `write = ["/"]` with `create = ["/"]`
+covers the whole root. Four things to know:
+
+- With `write` and `create` both empty or left out, there is no path rule: the
+  general `[contract]` rules alone decide whether files may be changed.
+- `/dev/console`, `/dev/tty`, `/dev/null`, `/dev/zero`, `/dev/full`,
+  `/dev/random` and `/dev/urandom` follow the device `write` list, or the
+  general rules when it is empty. Other names in `/dev` may be granted by
+  either section. Init systems make links there, such as `/dev/log`.
+- `/proc` and `/sys` follow `[contract.kernel]`.
+- The `read` lists are not applied by path. Any entry allows reading in
+  general; keep out of the root what the workload must not read.
+
+A filesystem `deny` entry recursively blocks mutation below that path.
 In the native backend each path argument is resolved inside the instance root
 the way the kernel walks it before it is judged: a symbolic link is replaced
 by its target before a later `..` is applied, up to 40 links and paths up to
@@ -375,8 +395,8 @@ denied file can still be removed or replaced. A path that cannot be resolved
 is refused. A write open of `/dev/fd/N`, `fchmod`, `futimens`, `fsetxattr`
 and `fremovexattr`, and AT_EMPTY_PATH forms of `fchmodat2`, `linkat` and
 `utimensat`, are judged by the instance path of the file the descriptor names;
-with `AT_FDCWD` and an empty path, by the working directory. While a deny list
-is set, a descriptor that has no instance path (a pipe, a socket, a file
+with `AT_FDCWD` and an empty path, by the working directory. While any
+of these path rules is set, a descriptor that has no instance path (a pipe, a socket, a file
 outside the root) cannot be judged and these calls on it are refused, except
 on the console. `ftruncate` and `fallocate` are judged the same way, but also
 reach the kernel on a memfd, which has no name a deny entry could cover (a
@@ -416,6 +436,22 @@ the call), and it should be combined with file ownership and modes (such as
 read-only, root-owned inputs) where a hard guarantee is needed. Device `create = []` prevents character and
 block device creation while ordinary FIFO creation remains governed by the
 filesystem and syscall rules.
+
+## Process, thread and memory limits
+
+`max_processes` counts processes and `max_threads` counts every task, a
+process's first thread included; ended processes count until they are waited
+for. At a limit `fork`, `vfork`, `clone` and `clone3` fail with `EAGAIN`. The
+native backend holds 128 tasks in all and ends the instance when it needs more,
+so only smaller limits are reached. Pre-boot hooks run before the limits apply.
+
+`[resources].memory_mib` limits the memory of all the instance's processes
+together, swap included. `ginux start` makes a cgroup v2 group with that limit,
+which holds the workload but not its supervisor; when it is exceeded the kernel
+kills a process of the workload. Cached file data counts, but the kernel frees
+it first. Where no such group can be made, `start` prints `memory is not capped
+on this host: REASON` and continues. A direct `ginux-runtime native` run is
+capped only when given `--memory-cgroup DIRECTORY`, and hooks are not capped.
 
 `setuid` and `setgid` are executable-path allow lists. Empty arrays permit no
 set-ID execution. Existing set-ID bits do not grant virtual or host authority

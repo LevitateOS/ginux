@@ -40,7 +40,9 @@ deny = []
 default = "deny"
 read = ["/"]
 write = ["/run", "/var/lib/ginux-cms", "/var/log", "/tmp"]
-create = ["/run", "/var/lib/ginux-cms", "/var/log", "/tmp"]
+# /dev: init makes links there, such as /dev/log. The standard devices follow
+# [contract.devices].
+create = ["/run", "/var/lib/ginux-cms", "/var/log", "/tmp", "/dev"]
 deny = ["/boot", "/etc", "/usr"]
 
 [contract.network]

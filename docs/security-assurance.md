@@ -102,6 +102,7 @@ The approved unsafe/FFI/assembly owners are:
 | `ginux-oci/src/inject.rs` | `mkdirat`, `fchmod`, `futimens`, `symlinkat` and `utimensat` called directly; `openat2` beneath-root resolution and creation, `fstat` and the identity drop of the tree injector through the wrappers shared with `export.rs`; with `--seal`, a forked child injects as the unprivileged identity while the root parent `fchown`s and `fchmod`s each injected member through a beneath-root descriptor whose inode must match the one `fstatat` saw |
 | `ginux-oci/src/prepare.rs` | `openat2` beneath-root resolution without symbolic links, magic links or crossing mounts; `mkdirat`, `mknodat`, `unlinkat`, `fchownat(AT_SYMLINK_NOFOLLOW)`, `fchown` and `fchmod` on descriptors, files created with `O_CREAT|O_EXCL|O_NOFOLLOW`: the root preparation (`prepare-root`) never follows a link the image put in the root |
 | `ginux-init/src/native_result.rs` | Exclusive creation of the outcome file before the privilege drop (descriptor kept from the workload and broker children), and the record written through it at the runtime's single normal exit |
+| `ginux-init/src/memory_cgroup.rs` | Opens `cgroup.procs` of the group named by the caller and moves the workload's first process into it before the root change and the privilege drop |
 | `baseline-runner` and `process-native-fixture` | Test/benchmark-only raw syscall fixtures; not installed runtime components |
 
 The x86-64 startup assembly is owned by `ginux-init/src/main.rs`; no separate
