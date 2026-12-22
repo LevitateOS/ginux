@@ -9616,10 +9616,10 @@ fn supervise_native(
         }
         // A connect or bind that may name an AF_UNIX address is copied once
         // and replayed from that copy: on a socket Ginux tracks as AF_UNIX,
-        // and, while a deny list is set, on any descriptor whose family it
+        // and, while any path rule is set, on any descriptor whose family it
         // does not track (a socketpair end, an inherited socket). The copy
         // alone decides what the address is; a filesystem path is what the
-        // deny list judges for a bind. A tracked AF_UNIX socket may use only
+        // path rules judge for a bind. A tracked AF_UNIX socket may use only
         // filesystem paths, as may an untracked descriptor in the host's
         // network namespace (shared backend); an untracked descriptor's copy
         // that is no AF_UNIX address is replayed unchanged, so the kernel
@@ -10111,8 +10111,8 @@ fn supervise_native(
         };
         // A linkat whose source is `/proc/self/fd/N` links the file N names:
         // the source is rewritten to that file's instance path
-        // (translate_proc_self_fd_target), read here once. The deny list
-        // judges this reading as well as the literal path, and the call then
+        // (translate_proc_self_fd_target), read here once. The path rules
+        // judge this reading as well as the literal path, and the call then
         // consumes exactly these bytes from the replay mapping. The
         // descriptor barrier held for linkat keeps N from changing in
         // between. The outer None is a source that is no such path, the
@@ -10139,7 +10139,7 @@ fn supervise_native(
             length.is_some_and(|length| linkat_fd_source[..length].ends_with(b" (deleted)"))
         });
         // Whether a descriptor argument is the console, which has no instance
-        // path for the deny list to judge.
+        // path for the path rules to judge.
         let console_descriptor = |fd: u64| {
             native_fd_contains(
                 &descriptor_tables[task.descriptor_table].console_fds,
@@ -14075,7 +14075,7 @@ fn supervise_native(
                     }
                 }
                 if let Some(target_len) = linkat_fd_source_len {
-                    // The source the deny list judged, installed in the
+                    // The source the path rules judged, installed in the
                     // call's read-only replay mapping. It is absolute, so the
                     // kernel ignores olddirfd.
                     let Some(target_len) = target_len else {
@@ -16238,7 +16238,7 @@ fn translate_proc_self_fd_target(
 }
 
 /// Whether a linkat whose source is `/proc/self/fd/N` is refused by the
-/// filesystem deny list. `target` is the instance path the source is
+/// filesystem path rules. `target` is the instance path the source is
 /// rewritten to (translate_proc_self_fd_target), None when N's file has no
 /// instance path. It is resolved in the instance root as the kernel will
 /// resolve the rewritten source, following its final link only with
@@ -16691,10 +16691,10 @@ fn native_write_path_resolved_denied(
 }
 
 /// A write open of `/dev/fd/N` is a write to the file descriptor N names, so
-/// the deny list applies to that file's instance path, read once with the
+/// the path rules apply to that file's instance path, read once with the
 /// request (native_reopen_request); an unlinked file is judged by its last
 /// path. It reserves no buffer of its own, so it costs nothing with an empty
-/// deny list. A descriptor whose file has no instance path (a pipe, a socket,
+/// path rules. A descriptor whose file has no instance path (a pipe, a socket,
 /// the console, a file outside the root) is not judged: a write reopen is
 /// always served as a copy of N (NativeReopen::by_path), and a copy cannot
 /// give more access than N already has.
@@ -16722,7 +16722,7 @@ fn native_reopen_write_denied(config: &InstanceConfig, reopen: &NativeReopen) ->
 /// unlinked file by its last path. With no deny entries this returns at once.
 /// A descriptor whose file has no instance path (a pipe, a socket, a file
 /// outside the root) cannot be judged and is denied, except the console
-/// (`console`), whose host file is never one the deny list covers.
+/// (`console`), whose host file is never one the path rules cover.
 fn native_fd_write_denied(
     config: &InstanceConfig,
     host_pid: usize,
@@ -16773,7 +16773,7 @@ fn native_fd_resolved_write_denied(
 /// ioctl requests that only read: terminal queries, FIONREAD, the
 /// descriptor flag requests (FIONBIO, FIOCLEX, FIONCLEX) and the inode and
 /// extent queries. The kernel reads the request as 32 bits. Every other
-/// request is judged by the deny list (native_ioctl_write_denied), since
+/// request is judged by the path rules (native_ioctl_write_denied), since
 /// many change the file their descriptor names, on a read-only descriptor
 /// too (FS_IOC_SETFLAGS, FS_IOC_FSSETXATTR, FS_IOC_SETVERSION,
 /// FS_IOC_ENABLE_VERITY, encryption policies, btrfs snapshots, ...).
@@ -16812,12 +16812,12 @@ const fn native_read_only_ioctl(request: u64) -> bool {
 }
 
 /// Whether an ioctl that is not a known query (native_read_only_ioctl) is
-/// refused by the deny list: it is judged as a write to the file its
+/// refused by the path rules: it is judged as a write to the file its
 /// descriptor names (native_fd_write_denied). A descriptor that has an
 /// instance path is judged by it whatever its type. One without an
 /// instance path whose host file is not a regular file or a directory (a
 /// pipe, a socket, an event or terminal descriptor) is, like the console,
-/// nothing the deny list covers, so its requests reach the kernel; a regular
+/// nothing the path rules cover, so its requests reach the kernel; a regular
 /// file or directory without an instance path, or a descriptor that cannot
 /// be examined, cannot be judged and is denied. With no deny entries this
 /// returns at once.
@@ -16948,7 +16948,7 @@ fn native_at_write_denied(
 }
 
 /// Whether creating the name `name`, a path already copied from the tracee
-/// (an AF_UNIX bind address), is refused by the deny list. It is judged as
+/// (an AF_UNIX bind address), is refused by the path rules. It is judged as
 /// native_write_path_denied judges a path argument that acts on the final
 /// name: relative to the caller's cwd, resolved in the instance root without
 /// following its last component. A name that cannot be resolved is denied.
@@ -17848,7 +17848,7 @@ impl NativeReopen {
     /// the instance root opens: a new open file, as on Linux. Every other
     /// reopen, and every reopen with write intent, is a copy of N
     /// (native_reopen_copy), which cannot exceed N's own access and does not
-    /// depend on the deny list. The path, NUL included, fits the replay
+    /// depend on the path rules. The path, NUL included, fits the replay
     /// mapping's translated string (native_path).
     fn by_path(&self) -> Option<&[u8]> {
         let length = self.target_len?;

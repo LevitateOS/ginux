@@ -20,7 +20,7 @@ One small program tried each operation, first as the init of a Ginux native
 instance, then under kernel features only. Both used this recipe with smaller
 limits (64 MiB, 16 processes), test ports in place of 443 and 53, no hooks, and
 a minimal root. The Ginux run started the runtime directly, not through the
-instance commands; the host helper sets no memory or process limit either.
+instance commands; the host helper set no memory or process limit either at that commit.
 
 | Attempt | Recipe says | Ginux native | Kernel features |
 |---|---|---|---|

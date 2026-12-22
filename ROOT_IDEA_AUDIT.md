@@ -57,9 +57,9 @@ The allocator costs a library in the package and an open gate; it would be neede
 - **Best case:** a supervisor can return invented answers, record every decision, and apply rules the kernel has no words for. If it answered calls itself, as gVisor largely does, it would also keep hostile code away from much of the host kernel.
 - **Confirmed:**
   - The filter's default action is "stop for the supervisor" (`crates/ginux-init/src/supervisor.rs:186`). The default mode, called selective, exempts one call, `sched_yield`.
-  - The general path for an allowed call resumes it, and the host kernel executes it inside the traced program (`crates/ginux-init/src/main.rs:14265`). The documents say the host kernel stays trusted (`README.md:388`). So the shielding in the best case is mostly absent; what is refused could also be refused by a plain seccomp filter.
-  - The confinement underneath is `chroot`, an unprivileged user and `NoNewPrivs` (`crates/ginux-init/src/main.rs:3470`). No Landlock rule, mount namespace or process namespace is set up for a workload.
-  - The main supervisor function is about 7,700 lines (`crates/ginux-init/src/main.rs:6578` to 14304).
+  - The general path for an allowed call resumes it, and the host kernel executes it inside the traced program (`crates/ginux-init/src/main.rs:14321`). The documents say the host kernel stays trusted (`README.md:388`). So the shielding in the best case is mostly absent; what is refused could also be refused by a plain seccomp filter.
+  - The confinement underneath is `chroot`, an unprivileged user and `NoNewPrivs` (`crates/ginux-init/src/main.rs:3480`). No Landlock rule, mount namespace or process namespace is set up for a workload.
+  - The main supervisor function is about 7,800 lines (`crates/ginux-init/src/main.rs:6588` to 14355).
   - Of 57 non-merge commits since 1 December, 39 have titles that mark them as supervisor work. Many repair supervision itself: tasks killed while stopped, replaced results, locks of dead owners.
   - The project's own measurement gave about 46 µs for a supervised yield against 1.55 µs natively, under emulation (`hdae/gates-deferred/11-performance-characterization.md:294`). The passing processor and memory rows make few calls (`docs/launch-performance.md:3`).
   - The probe for this audit, on a busy machine, so only the ratios matter: `stat` took about 2.0 µs natively, 1.8 to 2.2 µs under Landlock plus seccomp, 2.0 to 2.7 µs with namespaces added, and 17 to 20 µs under a bare tracer that decides nothing.
