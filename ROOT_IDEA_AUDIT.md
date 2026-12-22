@@ -90,15 +90,15 @@ This is the owner's design to change. The gate record names "a host-kernel enfor
 ### Next step
 - **Done:** `config/examples/rocky10-agent-workspace.toml` was mapped field by field and tried with a small program; its systemd was booted separately (`docs/kernel-enforcement-map.md`). The result supports the verdict.
 - **Do first:** boot that recipe's systemd under exactly those rules, with a real network route, and point the existing filesystem and network escape tests at it. Delete nothing.
-- **Right either way:** enforce or reject the contract fields listed under Harm; take in upstream's support for running without host privilege, which already uses a user namespace; keep the escape tests independent of the backend; confirm whether anything still uses `launch`.
+- **Right either way:** apply or reject the `read` lists by path; take in upstream's support for running without host privilege, which already uses a user namespace; keep the escape tests independent of the backend; confirm whether anything still uses `launch`.
 - **This audit is wrong if:** that recipe still needs frequent calls such as `open`, `stat` or `read` to be stopped; or an existing escape test passes under Ginux today and fails under the kernel rules with no fix short of a stop; or a log of every call turns out to be a firm requirement.
 
 ### Harm happening now
-- **Accepted contract rules that are not applied (confirmed by running it).** With the native backend, a program could create files in `/home` although only four other folders were granted, start 40 processes against a limit of 16, and use 256 MiB against a limit of 64. The path lists for writing only switch writing on as a whole (`crates/ginux-instance/src/lib.rs:648`). Upstream's code reads the same.
+- **Accepted contract rules that were not applied (confirmed by running it; fixed since).** With the native backend, a program could create files in `/home` although only four other folders were granted, start 40 processes against a limit of 16, and use 256 MiB against a limit of 64. The path lists for writing only switched writing on as a whole. These rules are applied now; the `read` lists still only switch reading on (`crates/ginux-instance/src/lib.rs:645`). Upstream's code has the old behaviour.
 
 Otherwise not looked for beyond the project's own documents. Two limits they already state:
 - A descriptor received in a message from outside the instance can be missed by the check (`docs/security-boundary.md:93`).
 - Upstream's current text says unprivileged code inside an instance can still end that instance.
 
 ### What changed since the last audit
-Same day, after the first version: the recipe was mapped and tried, which confirmed the pick for that recipe and found the unenforced rules. The verdict is unchanged.
+Same day, after the first version: the recipe was mapped and tried, which confirmed the pick for that recipe and found the unenforced rules. The verdict is unchanged. The unenforced write, process and memory rules were then fixed in the native backend.
