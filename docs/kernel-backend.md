@@ -28,7 +28,8 @@ Root, Linux 6.12 or later with Landlock enabled, and `/proc` and `/dev`
 directories in the root. A host that lacks a feature, or a configuration this
 backend cannot enforce, is refused at start with the reason. Among those:
 init systems, hooks, volumes, storage assignments, set-ID grants, inbound or
-UDP rules, `tcp:*`, and a denied path inside a writable one.
+UDP rules, `tcp:*`, and a denied path inside a writable one. A caller that is
+not root on the host needs a hard core size limit (`ulimit -H -c`) above 0.
 
 ## Differences from `ptrace-native`
 
@@ -48,13 +49,15 @@ UDP rules, `tcp:*`, and a denied path inside a writable one.
 - `proc.process.read` is not looked at: a workload can always read its own
   `/proc/<pid>` files.
 - The core size limit is fixed, so that no crash handler of the host's starts;
-  setting it seems to succeed.
+  setting it seems to succeed. It does not stop a handler that listens on a
+  socket (a `core_pattern` that starts with `@`).
 - `memory_mib` is reported, not enforced, as in the other backend.
 - Output to a file is cut off after 256 MiB per stream.
 - Keys typed at an attached console do not become signals.
 - A signal that arrives in the microseconds before the guard reads a `uname`,
-  `sysinfo` or TCP `socket` call can end it with `EINTR`, when its handler was
-  set without `SA_RESTART`.
+  `sysinfo` or TCP `socket` call, or one that sets the core size limit and asks
+  for the old one, can end it with `EINTR`, when its handler was set without
+  `SA_RESTART`.
 
 ## Check
 

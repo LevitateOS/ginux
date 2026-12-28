@@ -389,13 +389,21 @@ fn checked_calls(
     });
     // prlimit64: the core limit of 1 stays, see `init_main`. A change only
     // seems to succeed, because scripts lower it to 0 as a matter of course.
+    // The guard fills in the old limit when the call asks for it too.
     call(302, &|p| {
         p.argument(1);
         p.when(JUMP_EQUAL, 4, |p| {
+            let set = |p: &mut Program| {
+                p.argument(3);
+                p.any_bit(u32::MAX, ASK);
+                p.push(LOAD_WORD, 0, 0, 16 + 8 * 3 + 4);
+                p.any_bit(u32::MAX, ASK);
+                p.give(RET_ERRNO);
+            };
             p.argument(2);
-            p.any_bit(u32::MAX, RET_ERRNO);
+            p.when(JUMP_ANY_BIT, u32::MAX, set);
             p.push(LOAD_WORD, 0, 0, 16 + 8 * 2 + 4);
-            p.any_bit(u32::MAX, RET_ERRNO);
+            p.when(JUMP_ANY_BIT, u32::MAX, set);
             p.give(ALLOW);
         });
         p.give(ALLOW);
@@ -586,6 +594,7 @@ fn unsupported(config: &InstanceConfig, contract: &EffectiveContract) -> Option<
     }
     if config.network_backend == NetworkBackend::Mediated
         || !config.ingress_allow.as_slice().is_empty()
+        || !config.ingress_deny.as_slice().is_empty()
         || !config.port_forwards.as_slice().is_empty()
         || !config.network_endpoints.as_slice().is_empty()
         || !config.network_interface.is_empty()
@@ -659,9 +668,14 @@ enum Step {
     Landlock,
     Path,
     Filter,
+    CoreLimit,
 }
 
-const STEPS: [&[u8]; 16] = [
+/// One byte is how Linux is told to start no crash handler for a piped core
+/// pattern: that is a program of the host's. At 0 it would start.
+const CORE_LIMIT: u64 = 1;
+
+const STEPS: [&[u8]; 17] = [
     b"kernel backend: guard setup failed",
     b"kernel backend: guard proc mount failed",
     b"kernel backend: guard authority reduction failed",
@@ -678,6 +692,7 @@ const STEPS: [&[u8]; 16] = [
     b"kernel backend: Landlock rules failed",
     b"kernel backend: a granted path or the working directory is missing in the root, or a named path is a link",
     b"kernel backend: call filter failed",
+    b"kernel backend: the core size limit cannot be set to 1 byte: the caller's hard limit is 0 and it may not raise it. Start Ginux as root, or with a higher hard limit (ulimit -H -c)",
 ];
 
 /// Output of the workload on its way to a file of the host's. The workload
@@ -1235,6 +1250,13 @@ fn serve(
                 request.data.args[0] as usize,
                 &virtual_sysinfo(config.memory_mib),
             ),
+            // The filter asks only about a change of the core limit.
+            302 if granted(contract, 302) => {
+                let mut limits = [0u8; 16];
+                limits[..8].copy_from_slice(&CORE_LIMIT.to_ne_bytes());
+                limits[8..].copy_from_slice(&CORE_LIMIT.to_ne_bytes());
+                answer(request.pid as usize, request.data.args[3] as usize, &limits)
+            }
             41 if network && granted(contract, 41) && tcp_socket_requested(&request.data) => {
                 match tcp_socket(listener, &request) {
                     0 => continue,
@@ -1760,18 +1782,6 @@ fn init_main(
             limit(3, 8 * 1024 * 1024, u64::MAX)?;
             limit(7, 4096, 4096)?;
             limit(8, 64 * 1024, 64 * 1024)?;
-            // One byte is how Linux is told to start no crash handler either:
-            // that is a program of the host's.
-            // The caller may have started with 0 (sudo does), so set it
-            // outright, while this process is still root.
-            let core = [1u64, 1];
-            done(syscall4(
-                SYS_PRLIMIT64_HOST,
-                0,
-                4,
-                core.as_ptr() as usize,
-                0,
-            ))?;
             done(syscall2(SYS_SETGROUPS, 0, 0))?;
             let (uid, gid) = (HOST_NOBODY_UID, HOST_NOBODY_GID);
             done(syscall3(SYS_SETRESGID_HOST, gid, gid, gid))?;
@@ -1779,6 +1789,13 @@ fn init_main(
             Ok(())
         }
     };
+    // The caller may have started with 0 (sudo does), so set it outright,
+    // while this process is still root.
+    let core = [CORE_LIMIT; 2];
+    check(
+        done(unsafe { syscall4(SYS_PRLIMIT64_HOST, 0, 4, core.as_ptr() as usize, 0) }),
+        Step::CoreLimit,
+    );
     check(identity().map(|()| 0), Step::Identity);
     check(
         done(unsafe { syscall1(SYS_UNSHARE_HOST, CLONE_NEWUSER) }),

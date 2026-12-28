@@ -156,7 +156,8 @@ tried("rewrite the log", lambda: os.lseek(2, 0, 0))
 def core_limit():
     import resource
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    return list(resource.getrlimit(resource.RLIMIT_CORE))
+    old = resource.prlimit(0, resource.RLIMIT_CORE, (0, 0))
+    return [*old, *resource.getrlimit(resource.RLIMIT_CORE)]
 tried("core limit stays", core_limit)
 def steal_output():
     thief = os.fork()
@@ -227,7 +228,7 @@ EXPECTED = {
     "ids": [1000, 1000, 2, 1], "write work": 0, "fifo": 0, "processes": ["1", "2"],
     "devices": ["fd", "null", "random", "shm", "stderr", "stdin", "stdout", "urandom", "zero"],
     "release": "6.12.0-ginux-abi1", "capabilities": "0000000000000000", "crowd refused": 1,
-    "core limit stays": [1, 1], "guard answers while its pipe is emptied": 1,
+    "core limit stays": [1, 1, 1, 1], "guard answers while its pipe is emptied": 1,
     "host network tables": 0, "reopen the log": 0, "kill init": 0, "uname under signals": 0,
 }
 OFFLINE = [
@@ -280,6 +281,7 @@ assignments = []
 assignments = ["null", "random", "urandom"]
 [network]
 backend = "{"shared" if port else "none"}"
+{changes.get("network", "")}
 [audit]
 enabled = true
 [failure]
@@ -302,7 +304,7 @@ exec "$@"
 
 
 class Run:
-    def __init__(self, ginux, text):
+    def __init__(self, ginux, text, before=()):
         self.directory = tempfile.TemporaryDirectory(prefix="ginux-kernel-")
         base = pathlib.Path(self.directory.name)
         (base / "config.toml").write_text(text)
@@ -313,7 +315,7 @@ class Run:
         prefix = ["unshare", "-m"] if os.geteuid() == 0 else [
             "unshare", "--map-auto", "--map-root-user", "-m"]
         self.process = subprocess.Popen(
-            [*prefix, "sh", "-c", PREPARE, "sh", str(base), *inside],
+            [*before, *prefix, "sh", "-c", PREPARE, "sh", str(base), *inside],
             stdin=subprocess.DEVNULL, stdout=open(base / "console.log", "a"),
             stderr=open(base / "audit.log", "a"))
 
@@ -389,10 +391,15 @@ def ends(ginux, script, code, outcome):
     return []
 
 
-def refuses(ginux, reason, **changes):
-    code, output, _, record = Run(ginux, config(["/usr/bin/true"], **changes)).finish()
+def refuses(ginux, reason, before=(), **changes):
+    code, output, _, record = Run(ginux, config(["/usr/bin/true"], **changes), before).finish()
     return [] if code == 1 and reason in output and not record else [
         f"start not refused for {changes}: exit {code} {output[-500:]!r} record {record!r}"]
+
+
+def starts(ginux, before):
+    code, output, audit, _ = Run(ginux, config(["/usr/bin/true"]), before).finish()
+    return [] if code == 0 else [f"exit {code}: {output[-300:]} {audit[-300:]}"]
 
 
 def stops(ginux, number, which):
@@ -458,7 +465,18 @@ def main():
         "missing granted path": ("is missing in the root", {"write": '["/nowhere"]'}),
         "linked denied path": ("path is a link", {"deny": '["/lib"]'}),
         "linked granted path": ("is missing in the root", {"write": '["/lib"]'}),
+        "inbound deny rule": ("only outbound tcp:PORT", {
+            "port": granted, "network": 'ingress_deny = ["tcp:80"]'}),
+        "endpoint limits": ("only outbound tcp:PORT", {
+            "port": granted, "network": 'endpoints = ["127.0.0.1:80"]\n'
+            'max_connections = 4\nmax_bytes = 4096'}),
     }
+    no_core = ["prlimit", "--core=0:0"]
+    if os.geteuid() == 0:
+        # Real root raises it again.
+        checks["no core size limit left"] = (starts, no_core)
+    else:
+        refusals["no core size limit left"] = ("core size limit", {"before": no_core})
     failed = False
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         waiting = {title: pool.submit(check, ginux, *rest)
