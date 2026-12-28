@@ -503,7 +503,7 @@ marker, so only the first one counts).
 | `/var/lib/ginux/work/instance.NAME.lock` | Per-instance lock taken by import, create, start, delete, extract and inject |
 | `/var/lib/ginux/instances/.delete:*` | Trash of an interrupted delete; swept after one hour |
 | `/var/lib/ginux/instances/NAME/root` | The instance root: an overlay mount (lower: the prepared base; upper and work directories on `scratch/`), or on a host without overlay support a private expanded root |
-| `/var/lib/ginux/instances/NAME/work.img` | Sparse ext4 image of `[storage] work_max_bytes` bytes (default 16 GiB), root 0600, loop-mounted `nosuid` on `scratch/` |
+| `/var/lib/ginux/instances/NAME/work.img` | Sparse ext4 image of `[storage] work_max_bytes` bytes (default 16 GiB), root 0600, loop-mounted `nosuid` on `scratch/`, without write barriers: what is in it is not kept across a restart of the host (`start`, `inject` and `extract` refuse such an instance), so nothing waits for it to reach the disk |
 | `/var/lib/ginux/instances/NAME/storage` | `overlay HEX CAP`: the base digest and the work image size; absent for an expanded root |
 | `/var/lib/ginux/instances/NAME/owner` | `PID START`: the process that created the instance (written when `import` gets `--owner`) |
 | `/var/lib/ginux/work/storage.lock` | Held while a work image is reserved and created, so two imports never count the same free space |
