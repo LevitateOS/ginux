@@ -630,6 +630,12 @@ fn snapshot_msghdr(
     {
         return Err(-1);
     }
+    if control_length != 0
+        && address_kind == AddressKind::Internet
+        && ancillary_picks_route(&buffer.bytes[control..control + control_length])?
+    {
+        return Err(-EPERM);
+    }
     let header = buffer.reserve(56, 8)?;
     let mut source_header = [0u8; 56];
     source_header.copy_from_slice(&buffer.bytes[source..source + 56]);
@@ -638,6 +644,49 @@ fn snapshot_msghdr(
     buffer.write_u64(header + 16, offset_address(base, iov_copy, iov_count * 16));
     buffer.write_u64(header + 32, offset_address(base, control, control_length));
     Ok((header, destination))
+}
+
+/// Whether a socket option chooses the interface or the route of what the
+/// socket sends, which is the host's choice on a shared network.
+pub fn option_picks_route(level: u32, option: u32) -> bool {
+    match level {
+        // SO_BINDTODEVICE, SO_MARK, SO_BINDTOIFINDEX
+        1 => matches!(option, 25 | 36 | 62),
+        // IP_OPTIONS (source routes), IP_MULTICAST_IF, IP_UNICAST_IF
+        0 => matches!(option, 4 | 32 | 50),
+        // IPV6_2292PKTOPTIONS, NEXTHOP, MULTICAST_IF, PKTINFO, RTHDR, UNICAST_IF
+        41 => matches!(option, 6 | 9 | 17 | 50 | 57 | 76),
+        _ => false,
+    }
+}
+
+/// The same for the control messages of one send. IP_PKTINFO and IPV6_PKTINFO
+/// may name a source address, as bind may, but no interface.
+fn ancillary_picks_route(control: &[u8]) -> Result<bool, i64> {
+    let word = |offset: usize| {
+        control
+            .get(offset..offset + 4)
+            .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
+            .ok_or(-EINVAL)
+    };
+    let mut offset = 0usize;
+    // The caller has checked every length (ancillary_contains_scm_rights).
+    while offset < control.len() {
+        let length = word(offset)? as usize;
+        let interface = match (word(offset + 8)?, word(offset + 12)?) {
+            (0, 8) if length >= 20 => word(offset + 16)?,
+            // IPV6_2292PKTINFO and IPV6_PKTINFO
+            (41, 2 | 50) if length >= 36 => word(offset + 32)?,
+            // SO_MARK, IP_RETOPTS, IPV6_2292RTHDR, IPV6_NEXTHOP, IPV6_RTHDR
+            (1, 36) | (0, 7) | (41, 5 | 9 | 57) => 1,
+            _ => 0,
+        };
+        if interface != 0 {
+            return Ok(true);
+        }
+        offset = offset.checked_add((length + 7) & !7).ok_or(-EINVAL)?;
+    }
+    Ok(false)
 }
 
 pub fn sendmsg_has_scm_rights(pid: usize, address: u64) -> Result<bool, i64> {

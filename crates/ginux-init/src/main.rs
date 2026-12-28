@@ -10431,6 +10431,24 @@ fn supervise_native(
                 }
                 _ => false,
             };
+        let watch_policy_denied = mode == 3
+            && (syscall == 254 || syscall == 72 && registers.rsi as u32 == F_NOTIFY)
+            && native_watch_denied(
+                instance.config(),
+                root_descriptor,
+                host_pid,
+                &registers,
+                |fd| {
+                    native_virtual_kernel_fd(&virtual_kernel_fds, virtual_owner, fd as i64)
+                        .is_some()
+                },
+            );
+        // On the host's network the host's routing chooses the interface; the
+        // instance does not.
+        let interface_policy_denied = mode == 3
+            && shared_network
+            && syscall == 54
+            && native_network::option_picks_route(registers.rsi as u32, registers.rdx as u32);
         let clone_memory_denied = mode == 3 && native_clone::changes_snapshot(syscall, &registers);
         let network_memory_denied =
             mode == 3 && native_network::changes_snapshot(syscall, &registers);
@@ -10439,6 +10457,8 @@ fn supervise_native(
             || network_memory_denied
             || path_memory_denied
             || path_policy_denied
+            || watch_policy_denied
+            || interface_policy_denied
             || setid_policy_denied
             || device_node_policy_denied;
         if local_policy_denied {
@@ -10451,6 +10471,10 @@ fn supervise_native(
                 b"filesystem-path-snapshot"
             } else if path_policy_denied {
                 b"filesystem-write"
+            } else if watch_policy_denied {
+                b"filesystem-watch"
+            } else if interface_policy_denied {
+                b"network-interface"
             } else if setid_policy_denied {
                 b"setid"
             } else {
@@ -16551,6 +16575,68 @@ fn native_write_path_resolved_denied(
         write_all(&path[..length]);
         write_all(b" resolved=");
         write_all(&resolved[..resolved_len]);
+        write_all(b"\n");
+    }
+    denied
+}
+
+/// The fcntl command that watches the directory a descriptor names (dnotify).
+const F_NOTIFY: u32 = 1026;
+
+/// Whether an inotify_add_watch, or an fcntl F_NOTIFY, watches a path outside
+/// the read list. A path is resolved as the kernel will resolve it;
+/// `/proc/self/fd/N` stands for the file N names, which the watch is then
+/// placed on. What cannot be resolved is denied. A descriptor of the virtual
+/// `/proc` or `/sys` (`virtual_fd`) gets no host watch and is not judged, and
+/// an empty list sets no rule.
+#[inline(never)]
+fn native_watch_denied(
+    config: &InstanceConfig,
+    root_descriptor: usize,
+    host_pid: usize,
+    registers: &UserRegs,
+    virtual_fd: impl Fn(usize) -> bool,
+) -> bool {
+    const IN_DONT_FOLLOW: u64 = 0x0200_0000;
+    if config.filesystem_read.as_slice().is_empty() {
+        return false;
+    }
+    let address = registers.rsi as usize;
+    let descriptor = if registers.orig_rax == 254 {
+        tracee_proc_self_fd_number(host_pid, address)
+    } else {
+        Some(registers.rdi as u32 as usize)
+    };
+    if descriptor.is_some_and(virtual_fd) {
+        return false;
+    }
+    let mut path = [0u8; 2 * NATIVE_PATH_MAX];
+    let mut resolved = [0u8; NATIVE_PATH_MAX + 1];
+    let judged = if let Some(fd) = descriptor {
+        native_fd_instance_target(host_pid, fd, &mut path).map(|length| {
+            let target = path[..length]
+                .strip_suffix(b" (deleted)")
+                .unwrap_or(&path[..length]);
+            resolved[..target.len()].copy_from_slice(target);
+            target.len()
+        })
+    } else {
+        native_instance_path(host_pid, AT_FDCWD as u64, address, &mut path).and_then(|length| {
+            native_resolve_instance_path(
+                root_descriptor,
+                &path[..length],
+                registers.rdx & IN_DONT_FOLLOW == 0,
+                &mut resolved,
+            )
+        })
+    };
+    let Some(length) = judged else {
+        return true;
+    };
+    let denied = !config.filesystem_read_listed(&resolved[..length]);
+    if denied {
+        write_all(b"GINUX_POLICY_PATH: requested=watch resolved=");
+        write_all(&resolved[..length]);
         write_all(b"\n");
     }
     denied
