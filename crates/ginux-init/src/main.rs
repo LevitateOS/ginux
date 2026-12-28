@@ -32,6 +32,7 @@ mod exec_script;
 mod file_locks;
 mod file_mapping;
 mod fs_hooks;
+mod kernel_backend;
 mod launch;
 mod launch_storage;
 mod launch_tasks;
@@ -118,6 +119,7 @@ global_asm!(
 
 const SYS_DUP_HOST: usize = 32;
 const SYS_FCNTL_HOST: usize = 72;
+const SYS_DUP3_HOST: usize = 292;
 const SYS_SCHED_SETAFFINITY_HOST: usize = 203;
 #[allow(dead_code)]
 const SYS_GETDENTS64_HOST: usize = 217;
@@ -3393,10 +3395,24 @@ fn native_main(
     if let Some(reason) = standard_stream_refusal() {
         instance_fail(&mut instance, reason);
     }
+    if config.execution_backend == ExecutionBackend::Kernel
+        && !kernel_backend::open_closed_streams()
+    {
+        instance_fail(&mut instance, b"a closed standard stream cannot be opened");
+    }
     // Create the result file now, with the caller's identity: the supervisor
     // gives that identity up before the workload runs and keeps only the
     // descriptor. The tracee closes its copy before anything else.
     native_result::open();
+    if config.execution_backend == ExecutionBackend::Kernel {
+        if mode != 3 || hook_index.is_some() {
+            instance_fail(
+                &mut instance,
+                b"the kernel backend runs only the configured workload",
+            );
+        }
+        kernel_backend::run(&mut instance, &config, &contract, root_path);
+    }
     let root_descriptor = unsafe {
         syscall4(
             SYS_OPENAT_HOST,
@@ -15647,6 +15663,7 @@ fn print_instance_start_summary(config: &InstanceConfig) {
         ExecutionBackend::Interpreter => b"interpreter",
         ExecutionBackend::PtraceSysemu => b"ptrace-sysemu",
         ExecutionBackend::PtraceNative => b"ptrace-native",
+        ExecutionBackend::Kernel => b"kernel",
     });
     write_all(b" dispatch=");
     write_all(match config.dispatch_mode {

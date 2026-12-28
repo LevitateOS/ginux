@@ -110,16 +110,16 @@ pub struct ManagedHostIdentity {
 
 #[repr(C)]
 pub struct SockFilter {
-    code: u16,
-    jt: u8,
-    jf: u8,
-    k: u32,
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
 }
 
 #[repr(C)]
 pub struct SockFprog {
-    len: u16,
-    filter: *const SockFilter,
+    pub len: u16,
+    pub filter: *const SockFilter,
 }
 
 /// Install the compiled instance dispatch filter. Paranoid mode routes the

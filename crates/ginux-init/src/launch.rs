@@ -1470,7 +1470,7 @@ fn write_proc_self(path: &[u8], bytes: &[u8]) -> bool {
 /// workload is left as UID 65534: securebits keep UID 0 and exec from
 /// granting capabilities again, and the ambient, bounding, effective,
 /// permitted and inheritable sets are emptied.
-fn drop_namespace_privileges() -> bool {
+pub(crate) fn drop_namespace_privileges() -> bool {
     const PR_CAPBSET_DROP: usize = 24;
     const PR_SET_SECUREBITS: usize = 28;
     const PR_CAP_AMBIENT: usize = 47;

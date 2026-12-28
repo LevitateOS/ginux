@@ -98,6 +98,8 @@ pub enum ExecutionBackend {
     Interpreter,
     PtraceSysemu,
     PtraceNative,
+    /// The Linux kernel enforces the contract; see `kernel_backend.rs`.
+    Kernel,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,7 +158,7 @@ const POLICY_ITEMS: usize = 16;
 const POLICY_BYTES: usize = 128;
 const CONTRACT_RULE_ITEMS: usize = 16;
 const CONTRACT_RULE_BYTES: usize = 96;
-const FILESYSTEM_RULE_ITEMS: usize = 16;
+pub const FILESYSTEM_RULE_ITEMS: usize = 16;
 const DEVICE_RULE_ITEMS: usize = 16;
 const PROCESS_RULE_ITEMS: usize = 16;
 const KERNEL_RULE_ITEMS: usize = 16;
@@ -756,6 +758,7 @@ impl InstanceConfig {
                     b"interpreter" => ExecutionBackend::Interpreter,
                     b"ptrace-sysemu" => ExecutionBackend::PtraceSysemu,
                     b"ptrace-native" => ExecutionBackend::PtraceNative,
+                    b"kernel" => ExecutionBackend::Kernel,
                     _ => return Err(ConfigError::InvalidValue),
                 }
             }
@@ -962,6 +965,7 @@ impl InstanceConfig {
             (self.execution_profile, self.execution_backend),
             (ExecutionProfile::Security, ExecutionBackend::Interpreter)
                 | (ExecutionProfile::Balanced, ExecutionBackend::PtraceNative)
+                | (ExecutionProfile::Balanced, ExecutionBackend::Kernel)
                 | (
                     ExecutionProfile::Performance,
                     ExecutionBackend::PtraceNative
@@ -1209,6 +1213,7 @@ impl InstanceConfig {
             ExecutionBackend::Interpreter => b"interpreter",
             ExecutionBackend::PtraceSysemu => b"ptrace-sysemu",
             ExecutionBackend::PtraceNative => b"ptrace-native",
+            ExecutionBackend::Kernel => b"kernel",
         })?;
         output.raw(b"\n\n[contract]\nversion = ")?;
         output.number(self.contract_recipe_version)?;
@@ -1696,6 +1701,7 @@ fn parse_field(
                 b"interpreter" => ExecutionBackend::Interpreter,
                 b"ptrace-sysemu" => ExecutionBackend::PtraceSysemu,
                 b"ptrace-native" => ExecutionBackend::PtraceNative,
+                b"kernel" => ExecutionBackend::Kernel,
                 _ => return Err(ConfigError::InvalidValue),
             };
         }
@@ -2759,6 +2765,23 @@ policy = "stop"
             c.apply_override(b"execution.backend", b"\"bogus\""),
             Err(ConfigError::InvalidValue)
         ));
+    }
+
+    #[test]
+    fn kernel_backend_pairs_only_with_the_balanced_profile() {
+        let kernel = VALID.replace("backend = \"interpreter\"", "backend = \"kernel\"");
+        assert!(matches!(
+            InstanceConfig::parse(kernel.as_bytes()),
+            Err(ConfigError::UnsupportedExecution)
+        ));
+        let balanced = kernel.replace("profile = \"security\"", "profile = \"balanced\"");
+        let config = InstanceConfig::parse(balanced.as_bytes()).unwrap();
+        assert_eq!(config.execution_backend, ExecutionBackend::Kernel);
+        let normalized = config.normalized().unwrap();
+        assert_eq!(
+            InstanceConfig::parse(normalized.as_bytes()).unwrap(),
+            config
+        );
     }
 
     #[test]

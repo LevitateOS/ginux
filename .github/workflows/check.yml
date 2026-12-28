@@ -91,6 +91,7 @@ jobs:
       - run: sudo make test-launch-exec
       - run: sudo make test-native-supervision
       - run: sudo make test-native-result
+      - run: sudo make test-kernel-backend
       - run: sudo make test-watch-interface
       - run: make build-public-lifecycle
       - run: sudo make test-public-lifecycle
