@@ -11,14 +11,14 @@ never chosen by itself.
 
 | Rule | Enforced by |
 |---|---|
-| Files | `pivot_root` into the instance root; Landlock for reads, writes and creation; for modes, owners and times, everything beside the writable paths is mounted read-only |
+| Files | `pivot_root` into the instance root; Landlock for reads, writes and creation; for modes, owners and times, everything outside the writable paths is mounted read-only (with several writable paths there is an exception, see below) |
 | Devices | A private `/dev` with null and those of zero, random and urandom that the configuration names; no other device node opens |
 | Identity | A user namespace with one UID and GID, no capability, `no_new_privs` |
 | Calls | A seccomp allow list, cut down to what the contract grants |
-| Network | A network namespace without interfaces. The guard process makes each granted TCP socket outside it; Landlock limits the ports. Of Unix sockets only connected pairs can be made, so none that listens in the root is reachable |
+| Network | A network namespace without interfaces. The guard process makes each granted TCP socket outside it; Landlock limits the ports. Of Unix sockets only connected pairs can be made, so none that listens in the root is reachable. A standard input that could still be pointed at one is refused at start |
 | Processes | Two nested PID namespaces: when the supervisor ends, for whatever reason, the kernel ends everything else |
 | Threads and processes | One limit for both together, `max_threads` |
-| Waiting signals and timers | 256 per run. Linux counts them per host user, and every run has the same one |
+| Waiting signals and timers | 256 per run, counted in its user namespace |
 | Output | Pipes of the guard's, which copies to the caller's file, pipe or socket. A terminal is handed over as it is |
 
 `uname` and `sysinfo` are answered by the guard with the same values as in the
@@ -31,7 +31,8 @@ directories in the root. A host that lacks a feature, or a configuration this
 backend cannot enforce, is refused at start with the reason. Among those:
 init systems, hooks, volumes, storage assignments, set-ID grants, inbound or
 UDP rules, `tcp:*`, `control = "paranoid"`, a denied path inside a writable
-one, and a create path that is a file. A caller that is
+one, a create path that is a file, and a datagram or unconnected socket as
+standard input. A caller that is
 not root on the host needs a hard core size limit (`ulimit -H -c`) above 0.
 
 ## When a run fails
@@ -39,12 +40,17 @@ not root on the host needs a hard core size limit (`ulimit -H -c`) above 0.
 The exit code and the result file tell how the workload ended. When Ginux does
 not know that, or when output or a refusal record could not be written (a full
 disk), it exits with 1 and leaves the result file empty, whatever the workload
-did. A reader that closes its end of a pipe is no such failure: the workload
-gets `SIGPIPE`, as it would without Ginux.
+did. A reader that closes its end of a pipe or socket is no such failure: the
+workload gets `SIGPIPE`, as it would without Ginux, and refusal records that
+nobody reads are not missed. The exception is one socket for both standard
+input and error: the workload can shut that down itself, so a record that does
+not get through fails the run.
 
-A closed standard stream is opened on `/dev/null`. The modes of a terminal and
-the flags of the caller's streams are put back at the end, unless Ginux itself
-was killed.
+A closed standard stream is opened on `/dev/null`. The modes and flags of a
+terminal are put back at the end when Ginux is in its foreground both at the
+start and at the end; otherwise they are another program's. The flags of
+another standard input are always put back. Nothing is when Ginux itself was
+killed.
 
 ## Differences from `ptrace-native`
 
@@ -82,7 +88,9 @@ was killed.
   socket (a `core_pattern` that starts with `@`).
 - `memory_mib` is reported, not enforced, as in the other backend.
 - Output to a file is cut off after 256 MiB per stream.
-- Output is copied by the guard. It waits for a slow reader before it records
+- Output is copied by the guard, to a pipe or socket in whole lines of up to
+  4096 bytes, so that runs can share one. A longer line can be cut by another
+  writer's, and so can one whose rest comes later. The guard waits for a slow reader before it records
   a refusal, and the workload's refused calls wait with it.
 - Keys typed at an attached console do not become signals.
 - A signal that arrives in the microseconds before the guard reads a `uname`,
@@ -95,13 +103,24 @@ was killed.
 - A file lock is a real one on the host, also on a read-only or denied file,
   as in `ptrace-native`. Do not share files into the root that the host locks.
 - Every run has the same host identity. What Linux counts per user is shared
-  by all runs, and by the host's `nobody`; the limits above only bound what one
-  run can take.
-- A directory above a writable path, such as the root above `/work`, is on the
-  same mount, so that files can be renamed from one writable path to another.
-  Nothing can be created or removed in it, but where it belongs to the
-  workload's host identity, as in a managed instance, the workload can change
-  its mode and times. Everything beside the writable path is read-only.
+  by all runs, and by the host's `nobody`. The limits on tasks, waiting signals
+  and timers count each run apart. Others that Linux has per user, such as the
+  memory held in pipes, one run can use up for the rest.
+- A file given as standard input is the host's own. Where it belongs to the
+  workload's host identity, the workload can change its mode and times through
+  the open descriptor.
+- With one writable path, only that path is writable: the root, everything else
+  in it, and whatever the host puts there during the run are read-only.
+- Several writable paths on one filesystem stay on one mount, so that files can
+  be renamed from one to another. The deepest directory that holds them all,
+  and those between it and each path, are on that mount too: for `/work` and
+  `/out` that is the root itself. Nothing can be created or removed in these
+  directories, but where one belongs to the workload's host identity, as in a
+  managed instance, the workload can change its mode and times. With `chmod 0`
+  on the root it can so keep later runs in the same root from starting, until
+  the host sets the mode right. What stands beside the writable paths at the
+  start is read-only. What the host puts there, or renames to there, during the
+  run is protected against writing, but its mode and times are not.
 - `sync` and `syncfs` are refused by the contract catalog itself.
 
 ## Check

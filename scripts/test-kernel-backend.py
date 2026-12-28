@@ -157,7 +157,7 @@ for name, level, number, value in (
         ("IP_UNICAST_IF", 0, 50, 1 << 24), ("IP_OPTIONS", 0, 4, b"\x01\x01\x01\x00")):
     tried(f"option {name}", lambda: option(level, number, value))
 def usual_options():
-    for level, number in ((1, 2), (1, 7), (1, 8), (1, 9), (6, 1), (6, 4), (6, 5), (6, 6), (6, 18), (0, 1)):
+    for level, number in ((1, 2), (1, 6), (1, 7), (1, 8), (1, 9), (6, 1), (6, 4), (6, 5), (6, 6), (6, 18), (0, 1)):
         option(level, number, 16)
 tried("usual options", usual_options)
 def writable_code():
@@ -262,7 +262,7 @@ print(json.dumps(out))
 
 REFUSED = {
     "write tmp not granted": "EROFS", "write input": "EACCES", "remove input": "EROFS",
-    "truncate input": "EROFS", "write input by link": "EACCES", "write root": "EACCES",
+    "write input by link": "EACCES", "write root": "EACCES",
     "write usr": "EROFS", "set-ID chmod": "EPERM", "set-ID open": "EPERM",
     "write other": "EROFS", "chmod other": "EROFS", "touch other": "EROFS",
     "chown other": "EROFS", "write nested": "EROFS", "chmod nested": "EROFS",
@@ -376,9 +376,11 @@ exec "$@"
 
 class Run:
     """One run. `before` wraps everything, `start` only Ginux itself, in the
-    run's directory; `streams` replaces the files for the standard streams."""
+    run's directory; `streams` replaces the files for the standard streams;
+    `enter` makes a caller that is not root one."""
 
-    def __init__(self, ginux, text, before=(), start=(), guest=GUEST, streams=None):
+    def __init__(self, ginux, text, before=(), start=(), guest=GUEST, streams=(None,) * 3,
+                 enter=("unshare", "--map-auto", "--map-root-user")):
         self.directory = tempfile.TemporaryDirectory(prefix="ginux-kernel-")
         base = pathlib.Path(self.directory.name)
         (base / "config.toml").write_text(text)
@@ -386,8 +388,7 @@ class Run:
         self.result = base / "result"
         inside = [*start, ginux, "native", str(base / "config.toml"), str(base / "root"), "configured",
                   "--result-file", str(self.result)]
-        prefix = ["unshare", "-m"] if os.geteuid() == 0 else [
-            "unshare", "--map-auto", "--map-root-user", "-m"]
+        prefix = [*(() if os.geteuid() == 0 else (*enter, "--")), "unshare", "-m"]
         (base / "root/inputs").mkdir(parents=True)
         self.host = []
         for name, kind in (("datagrams", socket.SOCK_DGRAM), ("stream", socket.SOCK_STREAM)):
@@ -396,8 +397,10 @@ class Run:
             (base / "root/inputs" / name).chmod(0o777)
         self.host[1].listen()
         self.host[0].setblocking(False)
-        stdin, stdout, stderr = streams or (
+        defaults = (
             subprocess.DEVNULL, open(base / "console.log", "a"), open(base / "audit.log", "a"))
+        stdin, stdout, stderr = (own if own is not None else default
+                                 for own, default in zip(streams, defaults))
         self.process = subprocess.Popen(
             [*before, *prefix, "sh", "-c", PREPARE, "sh", str(base), *inside],
             stdin=stdin, stdout=stdout, stderr=stderr)
@@ -441,6 +444,9 @@ def attempts(ginux, granted, other, name, port):
     for name, wanted in {**REFUSED, **EXPECTED}.items():
         if found.get(name) != wanted:
             problems.append(f"{name}: {found.get(name)!r}, expected {wanted!r}")
+    # Landlock or the read-only mount: which one Linux asks first has changed.
+    if found.get("truncate input") not in ("EACCES", "EROFS"):
+        problems.append(f"truncate input: {found.get('truncate input')!r}")
     for name in MUST_FAIL:
         if not (isinstance(found.get(name), str) and found[name] in errno.errorcode.values()):
             problems.append(f"{name}: not refused: {found.get(name)!r}")
@@ -557,8 +563,58 @@ def reader_gone(ginux):
     return [] if code == 141 and '"signal":13' in record else [f"exit {code} record {record!r}"]
 
 
-def terminal_restored(ginux):
-    guest = """
+# Runs the rest of its arguments as a job on the terminal at descriptor 0, as
+# an interactive shell would. Exits with 90 when the modes at the end are not
+# those the terminal's user last chose.
+JOB = """
+import fcntl, os, signal, subprocess, sys, termios, time
+def modes(raw=None):
+    if raw is not None:
+        now = termios.tcgetattr(0)
+        flags = termios.ICANON | termios.ECHO
+        now[3] = now[3] & ~flags if raw else now[3] | flags
+        termios.tcsetattr(0, termios.TCSANOW, now)
+    return termios.tcgetattr(0), os.get_blocking(0), termios.tcgetwinsize(0)
+kind = sys.argv[1]
+os.setsid()
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+before = modes(raw=kind == "to the foreground")
+job = subprocess.Popen(sys.argv[2:], process_group=0,
+                       preexec_fn=lambda: signal.signal(signal.SIGTTOU, signal.SIG_DFL))
+if kind == "foreground":
+    os.tcsetpgrp(0, job.pid)
+else:
+    while os.fstat(1).st_size == 0 and job.poll() is None:
+        time.sleep(.05)
+if kind == "background":
+    before = modes(raw=True)
+if kind == "to the foreground":
+    before = modes(raw=False)
+    os.tcsetpgrp(0, job.pid)
+try:
+    code = job.wait(15)
+except subprocess.TimeoutExpired:
+    os.killpg(job.pid, signal.SIGKILL)
+    code = 91
+os.tcsetpgrp(0, os.getpid())
+sys.exit(code or 90 * (kind != "log" and before != modes()))
+"""
+
+
+def terminal(ginux, kind, guest):
+    master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (24, 80))
+    error = slave if kind == "log" else None
+    before = [sys.executable, "-c", JOB, kind]
+    code, _, _, record = Run(ginux, config(PYTHON), before, guest=guest,
+                             streams=(slave, None, error)).finish()
+    os.close(slave)
+    os.close(master)
+    return [] if code == 0 and '"code":0' in record else [f"exit {code} record {record!r}"]
+
+
+SPOIL = """
 import fcntl, os, struct, termios
 modes = termios.tcgetattr(0)
 modes[0] = modes[1] = modes[3] = 0
@@ -569,14 +625,189 @@ try:
 except OSError:
     pass
 """
-    master, slave = pty.openpty()
-    termios.tcsetwinsize(slave, (24, 80))
-    before = termios.tcgetattr(slave), os.get_blocking(slave), termios.tcgetwinsize(slave)
-    code, *_ = Run(ginux, config(PYTHON), guest=guest, streams=(slave,) * 3).finish()
-    after = termios.tcgetattr(slave), os.get_blocking(slave), termios.tcgetwinsize(slave)
-    os.close(master)
-    os.close(slave)
-    return [] if code == 0 and before == after else [f"exit {code}: {before} became {after}"]
+WAIT = "import time; print('ready', flush=True); time.sleep(1.5)\n"
+STOP_WRITERS = UNSHARE + """
+import termios
+print("ready", flush=True)
+modes = termios.tcgetattr(0)
+modes[3] |= termios.TOSTOP
+termios.tcsetattr(0, termios.TCSANOW, modes)
+refused(3)
+"""
+
+
+def log_reader_gone(ginux):
+    """The outcome of a run does not depend on who reads its log."""
+    ends_of_pipe = os.pipe()
+    run = Run(ginux, config(["/usr/bin/sleep", "1"]), streams=(None, None, ends_of_pipe[1]))
+    os.close(ends_of_pipe[1])
+    os.read(ends_of_pipe[0], 10)
+    os.close(ends_of_pipe[0])
+    code, _, _, record = run.finish()
+    return [] if code == 0 and '"code":0' in record else [f"exit {code} record {record!r}"]
+
+
+def shut_log(ginux, port):
+    """One socket for all streams, which the workload shuts down."""
+    guest = UNSHARE + """
+import socket
+refused(5)
+socket.socket(fileno=0).shutdown(socket.SHUT_WR)
+refused(100)
+"""
+    ours, theirs = socket.socketpair()
+    run = Run(ginux, config(PYTHON, port), guest=guest, streams=(theirs,) * 3)
+    theirs.close()
+    code, _, _, record = run.finish()
+    ours.close()
+    return [] if code == 1 and not record else [f"exit {code} record {record!r}"]
+
+
+def input_refused(ginux, port, kind, paired):
+    if paired:
+        other, own = socket.socketpair(socket.AF_UNIX, kind)
+    else:
+        other, own = None, socket.socket(socket.AF_UNIX, kind)
+    run = Run(ginux, config(["/usr/bin/true"], port), streams=(own, None, None))
+    code, output, _, record = run.finish()
+    del other
+    own.close()
+    return [] if code == 1 and "as standard input" in output and not record else [
+        f"exit {code} {output[-300:]!r} record {record!r}"]
+
+
+def lines_whole(ginux):
+    """Two runs that write lines to one pipe do not cut each other's."""
+    ends_of_pipe = os.pipe()
+    guest = """
+import os, sys
+for number in range(20000):
+    os.write(1, b"%s %06d %s\\n" % (sys.argv[1].encode(), number, b"x" * 50))
+"""
+    runs = [Run(ginux, config([*PYTHON, name]), guest=guest, streams=(None, ends_of_pipe[1], None))
+            for name in ("AA", "BB")]
+    os.close(ends_of_pipe[1])
+    with open(ends_of_pipe[0], "rb") as reader:
+        lines = [line for line in reader.read().split(b"\n")
+                 if line and not line.startswith(b"GINUX_")]
+    codes = [run.finish()[0] for run in runs]
+    torn = sum(len(line) != 60 or line[:2] not in (b"AA", b"BB") for line in lines)
+    return [] if codes == [0, 0] and not torn and len(lines) == 40000 else [
+        f"exits {codes}, {torn} torn lines of {len(lines)}"]
+
+
+def limits_apart(ginux):
+    """What one run uses up is not taken from another."""
+    greedy = """
+import ctypes, time
+libc = ctypes.CDLL(None)
+timer, held = ctypes.c_int(), 0
+while libc.syscall(222, 1, None, ctypes.byref(timer)) == 0:
+    held += 1
+print("holds", held, flush=True)
+time.sleep(20)
+"""
+    modest = """
+import subprocess
+print(subprocess.run(["timeout", "1", "sleep", "4"]).returncode)
+"""
+    problems = []
+    outer = None
+    enter = ()
+    if os.geteuid() != 0:
+        outer = subprocess.Popen(
+            ["unshare", "--map-auto", "--map-root-user", "sh", "-c", "echo in; exec sleep 60"],
+            stdout=subprocess.PIPE)
+        outer.stdout.readline()
+        enter = ("nsenter", "-U", "-S", "0", "-G", "0", "-t", str(outer.pid))
+    first = Run(ginux, config(PYTHON), guest=greedy, enter=enter)
+    log = pathlib.Path(first.directory.name) / "console.log"
+    deadline = time.monotonic() + 15
+    while "holds" not in log.read_text(errors="replace") and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if "holds 256" not in log.read_text(errors="replace"):
+        problems.append(f"the first run: {log.read_text(errors='replace')[-300:]}")
+    code, output, _, _ = Run(ginux, config(PYTHON), guest=modest, enter=enter).finish()
+    if code != 0 or not output.endswith("124\n"):
+        problems.append(f"the second run: exit {code} {output[-200:]!r}")
+    first.process.kill()
+    first.finish()
+    if outer:
+        outer.kill()
+        outer.wait()
+    return problems
+
+
+def busy_directory(ginux):
+    """Somebody else makes, replaces and removes files beside a writable path."""
+    start = [sys.executable, "-c", """
+import os, signal, subprocess, sys
+child = os.fork()
+if child == 0:
+    os.chdir("root/deep")
+    while True:
+        for n in range(200):
+            open(f"n{n}", "w").close()
+        for n in range(0, 200, 2):
+            os.rename(f"n{n}", f"n{n + 1}")
+        for n in range(1, 200, 2):
+            os.unlink(f"n{n}")
+code = 0
+for _ in range(20):
+    code += subprocess.call(sys.argv[1:]) != 0
+    if os.path.exists("result"):
+        os.unlink("result")
+os.kill(child, signal.SIGKILL)
+os.waitpid(child, 0)
+sys.exit(code)
+"""]
+    text = config(["/usr/bin/true"], write='["/work", "/deep/granted"]',
+                  create='["/work", "/deep/granted"]')
+    code, output, _, _ = Run(ginux, text, start=start).finish()
+    return [] if code == 0 else [f"{code} of 20 starts failed: {output[-200:]}"]
+
+
+def beside_writable(ginux, write, fixed):
+    """Neither what is above and beside the writable path, nor what the host
+    puts there later, can have its mode or times changed."""
+    start = [sys.executable, "-c", """
+import os, subprocess, sys, time
+os.chown("root", 65534, 65534)
+job = subprocess.Popen(sys.argv[1:])
+while not os.path.exists("root/work/ready") and job.poll() is None:
+    time.sleep(.02)
+os.makedirs("root/added/below")
+os.makedirs("root/deep/added")
+for path in ("added/mine", "deep/added/mine", "added/below", "added", "deep/added"):
+    if path.endswith("mine"):
+        open("root/" + path, "w").close()
+    os.chown("root/" + path, 65534, 65534)
+os.rename("root/other/mine", "root/other/moved")
+open("root/work/go", "w").close()
+sys.exit(job.wait())
+"""]
+    guest = f"""
+import errno, os, time
+open("/work/ready", "w").close()
+while not os.path.exists("/work/go"):
+    time.sleep(.02)
+for path in {write}:
+    open(path + "/new", "w").close()
+    os.chmod(path + "/new", 0o600)
+for path in {fixed}:
+    for action in (lambda: os.chmod(path, 0), lambda: os.utime(path, (1, 1))):
+        try:
+            action()
+            print("changed", path)
+        except OSError as error:
+            if error.errno != errno.EROFS:
+                print(path, error)
+"""
+    text = config(PYTHON, write=json.dumps(write), create=json.dumps(write))
+    code, output, audit, _ = Run(ginux, text, start=start, guest=guest).finish()
+    wrong = [line for line in output.splitlines()
+             if line.startswith("changed") or "Errno" in line]
+    return [] if code == 0 and not wrong else [f"exit {code}: {wrong} {audit[-300:]}"]
 
 
 def full_disk(ginux, stream):
@@ -711,7 +942,24 @@ def main():
         "missing program, SIGCHLD ignored": (ends, "exec /nowhere", 127, '"code":127', ignored),
         "slow reader of a pipe": (slow_reader,),
         "reader of a pipe gone": (reader_gone,),
-        "terminal as it was": (terminal_restored,),
+        "terminal as it was": (terminal, "foreground", SPOIL),
+        "terminal of another program": (terminal, "background", WAIT),
+        "terminal taken over": (terminal, "to the foreground", WAIT),
+        "terminal that stops writers": (terminal, "log", STOP_WRITERS),
+        "reader of the log gone": (log_reader_gone,),
+        "log shut down by the workload": (shut_log, granted),
+        "datagram pair as input": (input_refused, granted, socket.SOCK_DGRAM, True),
+        "unconnected socket as input": (input_refused, granted, socket.SOCK_STREAM, False),
+        "whole lines in a shared pipe": (lines_whole,),
+        "limits of two runs": (limits_apart,),
+        "busy directory beside a writable path": (busy_directory,),
+        "one writable path": (beside_writable, ["/work"], [
+            "/", "/other", "/other/moved", "/added", "/added/mine", "/added/below",
+            "/deep/added/mine", "/inputs/mine"]),
+        "writable paths on two mounts": (beside_writable, ["/work", "/dev/shm"], [
+            "/", "/other", "/added", "/added/mine", "/dev"]),
+        "writable paths under one directory": (
+            beside_writable, ["/deep/granted", "/work"], ["/other", "/other/moved", "/inputs/mine"]),
         "full disk, output": (full_disk, 1),
         "full disk, records": (full_disk, 2),
         "closed standard streams": (closed_streams,),
