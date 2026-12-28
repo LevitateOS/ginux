@@ -15,11 +15,11 @@ never chosen by itself.
 | Devices | A private `/dev` with null and those of zero, random and urandom that the configuration names; no other device node opens |
 | Identity | A user namespace with one UID and GID, no capability, `no_new_privs` |
 | Calls | A seccomp allow list, cut down to what the contract grants |
-| Network | A network namespace without interfaces. The guard process makes each granted TCP socket outside it; Landlock limits the ports. Of Unix sockets only connected pairs can be made, so none that listens in the root is reachable. A standard input that could still be pointed at one is refused at start |
+| Network | A network namespace without interfaces. The guard process makes each granted TCP socket outside it; Landlock limits the ports. Of Unix sockets only connected pairs can be made, so none that listens in the root is reachable. A standard input that could still be pointed at one is refused at start. |
 | Processes | Two nested PID namespaces: when the supervisor ends, for whatever reason, the kernel ends everything else |
 | Threads and processes | One limit for both together, `max_threads` |
 | Waiting signals and timers | 256 per run, counted in its user namespace |
-| Output | Pipes of the guard's, which copies to the caller's file, pipe or socket. A terminal is handed over as it is |
+| Output | Pipes of the guard's, which copies to the caller's file, pipe or socket. A terminal is handed over as it is, when Ginux is in its foreground |
 
 `uname` and `sysinfo` are answered by the guard with the same values as in the
 other native backend.
@@ -31,8 +31,10 @@ directories in the root. A host that lacks a feature, or a configuration this
 backend cannot enforce, is refused at start with the reason. Among those:
 init systems, hooks, volumes, storage assignments, set-ID grants, inbound or
 UDP rules, `tcp:*`, `control = "paranoid"`, a denied path inside a writable
-one, a create path that is a file, and a datagram or unconnected socket as
-standard input. A caller that is
+one, a create path that is a file, and a socket as standard input
+other than a connected Unix stream or packet one or a TCP connection. With a
+network grant, one TCP connection cannot be both standard input and error: the
+workload could connect it to another address, and the log with it. A caller that is
 not root on the host needs a hard core size limit (`ulimit -H -c`) above 0.
 
 ## When a run fails
@@ -46,9 +48,14 @@ nobody reads are not missed. The exception is one socket for both standard
 input and error: the workload can shut that down itself, so a record that does
 not get through fails the run.
 
-A closed standard stream is opened on `/dev/null`. The modes and flags of a
-terminal are put back at the end when Ginux is in its foreground both at the
-start and at the end; otherwise they are another program's. The flags of
+A closed standard stream is opened on `/dev/null`. A terminal is handed to the
+workload only when Ginux is in its foreground at the start. In any other case,
+also when Linux does not tell (a terminal that does not control the session, or
+a process group outside the PID namespace), input is `/dev/null` and output is
+copied by the guard, so that the workload cannot read what is typed for another
+program. After Ctrl-Z it can, as in `ptrace-native`: only Ginux itself stops.
+The modes and flags of a terminal that was handed over are put back at the end
+when Ginux is in its foreground then too. The flags of
 another standard input are always put back. Nothing is when Ginux itself was
 killed.
 
@@ -74,7 +81,10 @@ killed.
   looking again.
 - `setsockopt` takes a short list of usual options. Among the refused ones are
   those that choose a network interface or a route.
-- A Unix datagram pair is refused; stream and packet pairs work.
+- A Unix datagram pair is refused. On a stream or packet pair, `read`, `write`
+  and `recvfrom` work, as in `ptrace-native`, and `sendto` without an address.
+  `sendmsg`, `recvmsg`, `shutdown` and the calls for names and options need a
+  network grant.
 - `/dev/stdin` cannot be opened by name when it is the caller's pipe, nor any
   of `/dev/stdin`, `/dev/stdout` and `/dev/stderr` on a terminal. The open
   descriptors work.
@@ -90,7 +100,8 @@ killed.
 - Output to a file is cut off after 256 MiB per stream.
 - Output is copied by the guard, to a pipe or socket in whole lines of up to
   4096 bytes, so that runs can share one. A longer line can be cut by another
-  writer's, and so can one whose rest comes later. The guard waits for a slow reader before it records
+  writer's, and so can one whose rest comes later. Ginux's own first line, on
+  both backends, is written in pieces. The guard waits for a slow reader before it records
   a refusal, and the workload's refused calls wait with it.
 - Keys typed at an attached console do not become signals.
 - A signal that arrives in the microseconds before the guard reads a `uname`,
@@ -119,7 +130,8 @@ killed.
   managed instance, the workload can change its mode and times. With `chmod 0`
   on the root it can so keep later runs in the same root from starting, until
   the host sets the mode right. What stands beside the writable paths at the
-  start is read-only. What the host puts there, or renames to there, during the
+  start is read-only. Each such entry takes a mount: 20,000 of them take seconds
+  to start, 40,000 most of a minute, and above `fs.mount-max` the start fails. What the host puts there, or renames to there, during the
   run is protected against writing, but its mode and times are not.
 - `sync` and `syncfs` are refused by the contract catalog itself.
 

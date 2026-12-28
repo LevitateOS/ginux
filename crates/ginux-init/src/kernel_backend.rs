@@ -124,6 +124,7 @@ const AT_RECURSIVE: usize = 0x8000;
 const AT_EMPTY_PATH: usize = 0x1000;
 const EINTR: isize = 4;
 const ENOENT: isize = 2;
+const ENOSPC: isize = 28;
 const EAGAIN: isize = 11;
 const EIO: isize = 5;
 const EPIPE: isize = 32;
@@ -177,8 +178,8 @@ const NET_CONNECT_TCP: u64 = 2;
 /// the host does with the watched file or directory.
 const PLAIN_CALLS: &[u16] = &[
     0, 1, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 24, 25, 28, 32, 33, 35, 39,
-    40, 57, 58, 59, 60, 61, 62, 73, 74, 75, 76, 77, 79, 80, 81, 82, 83, 84, 86, 87, 88, 89, 92, 93,
-    94, 95, 98, 100, 102, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117,
+    40, 45, 57, 58, 59, 60, 61, 62, 73, 74, 75, 76, 77, 79, 80, 81, 82, 83, 84, 86, 87, 88, 89, 92,
+    93, 94, 95, 98, 100, 102, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117,
     118, 119, 120, 121, 124, 125, 126, 127, 128, 130, 131, 137, 138, 140, 141, 158, 186, 187, 200,
     204, 213, 217, 218, 219, 221, 222, 223, 224, 226, 228, 229, 230, 231, 232, 233, 234, 247, 258,
     260, 262, 263, 264, 265, 266, 267, 269, 270, 271, 273, 274, 275, 280, 281, 283, 285, 286, 287,
@@ -186,8 +187,9 @@ const PLAIN_CALLS: &[u16] = &[
 ];
 
 /// Calls on a TCP connection, only with a network grant. `bind`, `listen` and
-/// `accept` are in no list: this backend has no inbound network.
-const NETWORK_CALLS: &[u16] = &[42, 45, 47, 48, 51, 52, 55, 299];
+/// `accept` are in no list: this backend has no inbound network. `recvfrom` is
+/// a plain call, as programs read from their own connected pairs with it.
+const NETWORK_CALLS: &[u16] = &[42, 47, 48, 51, 52, 55, 299];
 
 /// ioctl requests with no effect beyond the caller's own descriptor, terminal
 /// or writable file. TIOCSTI and TIOCLINUX, which type into the terminal, and
@@ -710,6 +712,14 @@ fn below(path: &[u8], parent: &[u8]) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
 }
 
+fn network_granted(config: &InstanceConfig, contract: &EffectiveContract) -> bool {
+    config.network_backend == NetworkBackend::Shared
+        && !config.egress_allow.as_slice().is_empty()
+        && contract
+            .operation_rule("network.inet.tcp.connect")
+            .is_some_and(|rule| !matches!(rule.action, Action::Deny(_)))
+}
+
 fn tcp_port(rule: &[u8]) -> Option<u16> {
     core::str::from_utf8(rule.strip_prefix(b"tcp:")?)
         .ok()?
@@ -740,13 +750,14 @@ enum Step {
     Filter,
     CoreLimit,
     Outcome,
+    Mounts,
 }
 
 /// One byte is how Linux is told to start no crash handler for a piped core
 /// pattern: that is a program of the host's. At 0 it would start.
 const CORE_LIMIT: u64 = 1;
 
-const STEPS: [&[u8]; 18] = [
+const STEPS: [&[u8]; 19] = [
     b"kernel backend: guard setup failed",
     b"kernel backend: guard proc mount failed",
     b"kernel backend: guard authority reduction failed",
@@ -765,6 +776,7 @@ const STEPS: [&[u8]; 18] = [
     b"kernel backend: call filter failed",
     b"kernel backend: the core size limit cannot be set to 1 byte: the caller's hard limit is 0 and it may not raise it. Start Ginux as root, or with a higher hard limit (ulimit -H -c)",
     b"kernel backend: how the workload ended is unknown",
+    b"kernel backend: too many entries beside the writable paths, each takes a mount (sysctl fs.mount-max): keep the writable paths in a small directory, or grant one path that holds them",
 ];
 
 /// Write everything, waiting where the descriptor would not. `Err` holds the
@@ -866,7 +878,9 @@ fn terminal_modes(descriptor: usize) -> Option<[u32; 11]> {
 }
 
 /// Whether this process group is the one the terminal listens to. Another
-/// one's program has its own modes on it.
+/// one's program has its own modes on it, and what is typed is meant for that.
+/// Not where that is unknown: a group outside the PID namespace has number 0,
+/// and a terminal that does not control this session does not tell.
 fn in_foreground(terminal: usize) -> bool {
     const TIOCGPGRP: usize = 0x540f;
     let mut group = 0i32;
@@ -877,6 +891,7 @@ fn in_foreground(terminal: usize) -> bool {
             TIOCGPGRP,
             &mut group as *mut _ as usize,
         ) == 0
+            && group > 0
             && group as isize == syscall1(SYS_GETPGID_HOST, 0)
     }
 }
@@ -903,6 +918,13 @@ impl Streams {
         }))
     }
 
+    /// Whether the workload gets this stream's terminal itself. From another
+    /// one's it could read what is typed there: it is in a session of its own,
+    /// where Linux does not stop it for that.
+    fn hands_over(&self, descriptor: usize) -> bool {
+        matches!(self.0[descriptor], Some((_, Some(_))))
+    }
+
     fn restore(&self) {
         for (descriptor, saved) in self.0.iter().enumerate() {
             let Some((flags, modes)) = saved else {
@@ -926,35 +948,66 @@ impl Streams {
 }
 
 /// Whether standard input is a socket that could still be pointed at another
-/// one: a datagram socket, or one that is not connected. It belongs to the
-/// host, so the network rules would not hold for it.
+/// one. It belongs to the host, so the network rules would not hold for it.
+/// Only a connected Unix stream or packet socket, or TCP stream, cannot.
 fn unsettled_socket() -> bool {
-    let mut kind = 0i32;
-    let mut size = 4u32;
+    // SOL_SOCKET with SO_TYPE, SO_PROTOCOL or SO_DOMAIN.
+    let option = |name: usize| {
+        let mut value = 0i32;
+        let mut size = 4u32;
+        let result = unsafe {
+            syscall5(
+                SYS_GETSOCKOPT_HOST,
+                0,
+                1,
+                name,
+                &mut value as *mut _ as usize,
+                &mut size as *mut _ as usize,
+            )
+        };
+        if result < 0 {
+            Err(-result)
+        } else {
+            Ok(value)
+        }
+    };
+    const ENOTSOCK: isize = 88;
+    let kind = option(3);
+    if kind == Err(ENOTSOCK) {
+        return false;
+    }
+    let settles = matches!(
+        (option(39), kind, option(38)),
+        (Ok(1), Ok(1 | 5), _) | (Ok(2 | 10), Ok(1), Ok(6))
+    );
     let mut address = [0u64; 16];
     let mut length = core::mem::size_of_val(&address) as u32;
-    unsafe {
-        // SOL_SOCKET, SO_TYPE
-        if syscall5(
-            SYS_GETSOCKOPT_HOST,
-            0,
-            1,
-            3,
-            &mut kind as *mut _ as usize,
-            &mut size as *mut _ as usize,
-        ) < 0
-        {
-            return false;
-        }
-        const SOCK_STREAM: i32 = 1;
-        const SOCK_SEQPACKET: i32 = 5;
-        !matches!(kind, SOCK_STREAM | SOCK_SEQPACKET)
-            || syscall3(
+    !settles
+        || unsafe {
+            syscall3(
                 SYS_GETPEERNAME_HOST,
                 0,
                 address.as_mut_ptr() as usize,
                 &mut length as *mut _ as usize,
-            ) < 0
+            )
+        } < 0
+}
+
+fn log_on_tcp_input() -> bool {
+    let mut files = [[0u64; 18]; 2];
+    let mut address = [0u16; 64];
+    let mut length = core::mem::size_of_val(&address) as u32;
+    unsafe {
+        syscall2(SYS_FSTAT_HOST, 0, files[0].as_mut_ptr() as usize) == 0
+            && syscall2(SYS_FSTAT_HOST, 2, files[1].as_mut_ptr() as usize) == 0
+            && files[0][..2] == files[1][..2]
+            && syscall3(
+                SYS_GETPEERNAME_HOST,
+                0,
+                address.as_mut_ptr() as usize,
+                &mut length as *mut _ as usize,
+            ) == 0
+            && address[0] != 1 // AF_UNIX
     }
 }
 
@@ -1030,12 +1083,26 @@ enum Copied {
 }
 
 impl Output {
-    /// Put pipes in place of standard output and error, except a terminal;
+    /// Put pipes in place of standard output and error, except a terminal that
+    /// is handed over, and /dev/null in place of one that is not as input;
     /// one pipe for both when they are the same object. The workload takes
     /// the returned write ends.
-    fn prepare() -> Result<([Output; 2], [i32; 2]), ()> {
+    fn prepare(streams: &Streams) -> Result<([Output; 2], [i32; 2]), ()> {
         let mut input = [0u64; 18];
         done(unsafe { syscall2(SYS_FSTAT_HOST, 0, input.as_mut_ptr() as usize) })?;
+        if terminal_modes(0).is_some() && !streams.hands_over(0) {
+            unsafe {
+                let nothing = done(syscall4(
+                    SYS_OPENAT_HOST,
+                    AT_FDCWD,
+                    c"/dev/null".as_ptr() as usize,
+                    O_CLOEXEC,
+                    0,
+                ))?;
+                done(syscall3(crate::SYS_DUP3_HOST, nothing, 0, 0))?;
+                syscall1(SYS_CLOSE_HOST, nothing);
+            }
+        }
         let mut outputs = [Output {
             pipe: -1,
             target: 0,
@@ -1056,7 +1123,7 @@ impl Output {
             Ordering::Relaxed,
         );
         for index in 0..2 {
-            if terminal_modes(index + 1).is_some() {
+            if streams.hands_over(index + 1) {
                 continue;
             }
             // struct stat: st_dev, st_ino, st_nlink, st_mode.
@@ -1130,26 +1197,35 @@ impl Output {
                 self.held[..self.holds].copy_from_slice(&buffer[whole..filled]);
             }
         }
-        let kept = (whole as u64).min(self.left);
-        self.left -= kept;
-        let cut = kept < whole as u64 && !self.cut;
-        self.cut |= cut;
-        let taken = deliver(self.target, &buffer[..kept as usize])
-            && (!cut
-                || deliver(
-                    self.target,
-                    b"\nGINUX_KERNEL_BACKEND: output limit reached, the rest is dropped\n",
-                ));
+        let taken = self.write(&buffer[..whole]);
         if taken && nothing {
             return Copied::Nothing;
         }
         if taken && count > 0 {
             return Copied::Some;
         }
+        self.close();
+        Copied::End
+    }
+
+    /// Pass on `bytes`, up to the limit; false when nobody takes them.
+    fn write(&mut self, bytes: &[u8]) -> bool {
+        let kept = (bytes.len() as u64).min(self.left);
+        self.left -= kept;
+        let cut = kept < bytes.len() as u64 && !self.cut;
+        self.cut |= cut;
+        deliver(self.target, &bytes[..kept as usize])
+            && (!cut
+                || deliver(
+                    self.target,
+                    b"\nGINUX_KERNEL_BACKEND: output limit reached, the rest is dropped\n",
+                ))
+    }
+
+    fn close(&mut self) {
         unsafe { syscall1(SYS_CLOSE_HOST, self.pipe as usize) };
         self.pipe = -1;
         self.holds = 0;
-        Copied::End
     }
 
     /// Act on what poll said about `descriptor`, and set what to wait for
@@ -1162,11 +1238,16 @@ impl Output {
         self.blocked = !self.blocked && !self.ready();
         if !self.blocked {
             let _ = self.copy();
-            // Do not keep the start of a line back while nothing follows.
+            // Do not keep the start of a line back while nothing follows. It
+            // is passed on without another read, which could hold more back.
             if self.holds > 0 && poll(&mut [PollFd::new(self.pipe, POLLIN)], 0) == 0 {
                 self.blocked = !self.ready();
                 if !self.blocked {
-                    let _ = self.copy();
+                    let held = self.held;
+                    let count = core::mem::take(&mut self.holds);
+                    if !self.write(&held[..count]) {
+                        self.close();
+                    }
                 }
             }
         }
@@ -1266,6 +1347,14 @@ pub fn run(
             b"kernel backend does not take a datagram or unconnected socket as standard input",
         );
     }
+    // Such a one can be connected to another granted address, and the records
+    // would go there.
+    if network_granted(config, contract) && log_on_tcp_input() {
+        instance_fail(
+            instance,
+            b"kernel backend with a network grant does not take one TCP connection as both standard input and standard error",
+        );
+    }
     let streams = Streams::save();
     // The guard reports on the first pipe. The second is never written: its
     // end tells the guard that the supervisor is gone.
@@ -1298,6 +1387,7 @@ pub fn run(
             config,
             contract,
             root_path,
+            &streams,
             report[1] as usize,
             alive[0] as usize,
         );
@@ -1470,14 +1560,11 @@ fn guard_main(
     config: &InstanceConfig,
     contract: &EffectiveContract,
     root_path: *const u8,
+    streams: &Streams,
     report: usize,
     alive: usize,
 ) -> ! {
-    let network = config.network_backend == NetworkBackend::Shared
-        && !config.egress_allow.as_slice().is_empty()
-        && contract
-            .operation_rule("network.inet.tcp.connect")
-            .is_some_and(|rule| !matches!(rule.action, Action::Deny(_)));
+    let network = network_granted(config, contract);
     let check =
         |result: Result<usize, ()>, step: Step| result.unwrap_or_else(|()| give_up(report, step));
     unsafe { syscall5(SYS_PRCTL, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) };
@@ -1509,7 +1596,8 @@ fn guard_main(
         }),
         Step::Guard,
     );
-    let (mut outputs, ends) = Output::prepare().unwrap_or_else(|()| give_up(report, Step::Guard));
+    let (mut outputs, ends) =
+        Output::prepare(streams).unwrap_or_else(|()| give_up(report, Step::Guard));
     let namespaces =
         CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP | CLONE_NEWNET;
     let child = check(
@@ -2228,8 +2316,8 @@ fn protect_metadata(config: &InstanceConfig, writes: bool, channel: usize) {
                         continue;
                     }
                     let place = open(above);
-                    if seal_siblings(place, above, &own).is_err() {
-                        fail(Step::Root);
+                    if let Err(step) = seal_siblings(place, above, &own) {
+                        fail(step);
                     }
                     close(place);
                 }
@@ -2247,7 +2335,7 @@ fn seal_siblings<'a, I: Iterator<Item = &'a [u8]>>(
     place: usize,
     above: &[u8],
     writable: &impl Fn() -> I,
-) -> Result<(), ()> {
+) -> Result<(), Step> {
     const O_DIRECTORY: usize = 0o200000;
     let directory = done(unsafe {
         syscall4(
@@ -2257,7 +2345,8 @@ fn seal_siblings<'a, I: Iterator<Item = &'a [u8]>>(
             O_DIRECTORY | O_CLOEXEC,
             0,
         )
-    })?;
+    })
+    .map_err(|()| Step::Root)?;
     let mut entries = [0u64; 1024];
     loop {
         let filled = done(unsafe {
@@ -2267,7 +2356,8 @@ fn seal_siblings<'a, I: Iterator<Item = &'a [u8]>>(
                 entries.as_mut_ptr() as usize,
                 core::mem::size_of_val(&entries),
             )
-        })?;
+        })
+        .map_err(|()| Step::Root)?;
         if filled == 0 {
             break;
         }
@@ -2279,7 +2369,7 @@ fn seal_siblings<'a, I: Iterator<Item = &'a [u8]>>(
             let length = usize::from(u16::from_ne_bytes([bytes[at + 16], bytes[at + 17]]));
             let field = &bytes[at + 19..at + length];
             at += length;
-            let end = field.iter().position(|&byte| byte == 0).ok_or(())?;
+            let end = field.iter().position(|&byte| byte == 0).ok_or(Step::Root)?;
             let name = &field[..end];
             let holds_writable = |path: &[u8]| {
                 path.strip_prefix(above)
@@ -2293,7 +2383,8 @@ fn seal_siblings<'a, I: Iterator<Item = &'a [u8]>>(
             match seal(place, &field[..=end]) {
                 // Whoever else uses the directory has removed it since.
                 Ok(()) | Err(ENOENT) => {}
-                Err(_) => return Err(()),
+                Err(ENOSPC) => return Err(Step::Mounts),
+                Err(_) => return Err(Step::Root),
             }
         }
     }

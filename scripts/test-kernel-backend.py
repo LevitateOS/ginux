@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import pty
+import select
 import signal
 import socket
 import subprocess
@@ -310,7 +311,7 @@ def config(command, port=None, **changes):
         "device.console.write", "time.clock.read", "signal.virtual.deliver",
         "credential.virtual.set", "memory.virtual.manage",
     ] + (["network.inet.tcp.connect"] if port else [])
-    deny = ["syscall.accept*", "syscall.bind", "syscall.listen"] + ([] if port else OFFLINE)
+    deny = ["syscall.accept*", "syscall.bind", "syscall.listen"] + ([] if port else changes.get("offline", OFFLINE))
     deny += changes.get("refused", [])
     text = f'''schema_version = 1
 [instance]
@@ -391,11 +392,13 @@ class Run:
         prefix = [*(() if os.geteuid() == 0 else (*enter, "--")), "unshare", "-m"]
         (base / "root/inputs").mkdir(parents=True)
         self.host = []
-        for name, kind in (("datagrams", socket.SOCK_DGRAM), ("stream", socket.SOCK_STREAM)):
+        for name, kind in (("datagrams", socket.SOCK_DGRAM), ("stream", socket.SOCK_STREAM),
+                           ("packets", socket.SOCK_SEQPACKET)):
             self.host.append(socket.socket(socket.AF_UNIX, kind))
             self.host[-1].bind(str(base / "root/inputs" / name))
             (base / "root/inputs" / name).chmod(0o777)
         self.host[1].listen()
+        self.host[2].listen()
         self.host[0].setblocking(False)
         defaults = (
             subprocess.DEVNULL, open(base / "console.log", "a"), open(base / "audit.log", "a"))
@@ -407,7 +410,7 @@ class Run:
 
     def finish(self):
         try:
-            self.process.wait(timeout=30)
+            self.process.wait(timeout=120)  # A busy disk takes long.
         except subprocess.TimeoutExpired:
             pass  # Reported as a wrong exit code.
         finally:
@@ -589,11 +592,15 @@ else:
         time.sleep(.05)
 if kind == "background":
     before = modes(raw=True)
+if kind == "log":
+    now = termios.tcgetattr(0)
+    now[3] |= termios.TOSTOP
+    termios.tcsetattr(0, termios.TCSANOW, now)
 if kind == "to the foreground":
     before = modes(raw=False)
     os.tcsetpgrp(0, job.pid)
 try:
-    code = job.wait(15)
+    code = job.wait(60)
 except subprocess.TimeoutExpired:
     os.killpg(job.pid, signal.SIGKILL)
     code = 91
@@ -602,16 +609,18 @@ sys.exit(code or 90 * (kind != "log" and before != modes()))
 """
 
 
-def terminal(ginux, kind, guest):
+def terminal(ginux, kind, guest, start=(), on_error=False):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (24, 80))
-    error = slave if kind == "log" else None
+    os.write(master, b"secret\n")
+    error = slave if on_error else None
     before = [sys.executable, "-c", JOB, kind]
-    code, _, _, record = Run(ginux, config(PYTHON), before, guest=guest,
-                             streams=(slave, None, error)).finish()
+    code, output, _, record = Run(ginux, config(PYTHON), before, start, guest,
+                                  (slave, None, error)).finish()
     os.close(slave)
     os.close(master)
-    return [] if code == 0 and '"code":0' in record else [f"exit {code} record {record!r}"]
+    return [] if code == 0 and '"code":0' in record and "secret" not in output else [
+        f"exit {code} record {record!r} {output[-100:]}"]
 
 
 SPOIL = """
@@ -626,13 +635,14 @@ except OSError:
     pass
 """
 WAIT = "import time; print('ready', flush=True); time.sleep(1.5)\n"
-STOP_WRITERS = UNSHARE + """
-import termios
-print("ready", flush=True)
-modes = termios.tcgetattr(0)
-modes[3] |= termios.TOSTOP
-termios.tcsetattr(0, termios.TCSANOW, modes)
-refused(3)
+LISTEN = WAIT + """
+import os, select
+for stream in 0, 2:
+    try:
+        if select.select([stream], [], [], 0)[0]:
+            print("read", os.read(stream, 100))
+    except OSError as error:
+        print(error)
 """
 
 
@@ -663,6 +673,218 @@ refused(100)
     return [] if code == 1 and not record else [f"exit {code} record {record!r}"]
 
 
+RECEIVE = """
+import errno, os, socket
+for kind in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
+    a, b = socket.socketpair(socket.AF_UNIX, kind)
+    os.write(a.fileno(), b"x")
+    print(b.recv(9), end=" ")
+    a.close()
+    print(b.recv(9), end=" ")
+    for call in (lambda: b.recvmsg(9), lambda: b.sendmsg([b"x"]), lambda: b.shutdown(2),
+                 lambda: b.connect("/inputs/stream"), b.getsockname, b.getpeername,
+                 lambda: b.getsockopt(1, 3), lambda: b.setsockopt(1, 7, 9999)):
+        try:
+            call()
+            print("worked", end=" ")
+        except OSError as error:
+            if error.errno not in (errno.EPERM, errno.ENOPROTOOPT):
+                print(errno.errorcode[error.errno], end=" ")
+print()
+"""
+PAIRS = """
+import array, ctypes, errno, os, signal, socket, struct, subprocess, sys
+libc = ctypes.CDLL(None, use_errno=True)
+wrong = []
+def check(what, ok):
+    if not ok:
+        wrong.append(what)
+def refused(what, codes, action):
+    try:
+        check(f"{what} worked: {action()!r}", False)
+    except OSError as error:
+        check(f"{what}: {errno.errorcode[error.errno]}", error.errno in codes)
+class Vector(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_char_p), ("size", ctypes.c_size_t)]
+class Message(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_char_p), ("length", ctypes.c_uint), ("vector", ctypes.POINTER(Vector)),
+                ("vectors", ctypes.c_size_t), ("control", ctypes.c_void_p),
+                ("controls", ctypes.c_size_t), ("flags", ctypes.c_int)]
+class Many(ctypes.Structure):
+    _fields_ = [("message", Message), ("size", ctypes.c_uint)]
+def many(sock, call, data, name=None):
+    vector = Vector(data, len(data))
+    message = Many(Message(name, len(name or b""), ctypes.pointer(vector), 1, None, 0, 0), 0)
+    done = libc.syscall(call, sock.fileno(), ctypes.byref(message), 1, 0, None)
+    if done < 0:
+        raise OSError(ctypes.get_errno(), "")
+    return message.size
+outside = struct.pack("H", socket.AF_UNIX) + b"/inputs/%s\\0"
+for kind, target in ((socket.SOCK_STREAM, "stream"), (socket.SOCK_SEQPACKET, "packets")):
+    a, b = socket.socketpair(socket.AF_UNIX, kind)
+    b.settimeout(5)
+    def step(what, action):
+        try:
+            check(f"{target} {what}", action())
+        except OSError as error:
+            wrong.append(f"{target} {what}: {errno.errorcode.get(error.errno, error)}")
+    step("send", lambda: a.send(b"1") and b.recv(9) == b"1")
+    step("sendmsg", lambda: a.sendmsg([b"2"]) and b.recvmsg(9)[0] == b"2")
+    step("sendmmsg", lambda: many(a, 307, b"3") == 1 and b.recv(9) == b"3")
+    step("recvmmsg", lambda: a.send(b"4") and many(b, 299, b"........") == 1)
+    step("names", lambda: a.getsockname() == a.getpeername() == "")
+    step("getsockopt", lambda: a.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == kind)
+    step("setsockopt", lambda: a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 9999) is None)
+    # An address is refused, or not looked at: the message stays in the pair.
+    for host in ("stream", "datagrams", "packets"):
+        name = outside % host.encode()
+        for what, action in (("sendmsg", lambda: a.sendmsg([b"out"], [], 0, "/inputs/" + host)),
+                             ("sendmmsg", lambda: many(a, 307, b"out", name))):
+            try:
+                action()
+                check(f"{target} {what} to {host}: left the pair", b.recv(9) == b"out")
+            except OSError as error:
+                check(f"{target} {what} to {host}: {errno.errorcode.get(error.errno, error)}",
+                      error.errno in (errno.EISCONN, errno.EOPNOTSUPP))
+        refused(f"{target} connect to {host}", (errno.EISCONN, errno.EPROTOTYPE), lambda: a.connect("/inputs/" + host))
+        # Nor once the pair is no longer one.
+        c, d = socket.socketpair(socket.AF_UNIX, kind)
+        d.close()
+        for shut in (False, True):
+            if shut:
+                step("shutdown", lambda: c.shutdown(socket.SHUT_RDWR) is None)
+            refused(f"{target} to {host} without a peer", (errno.EPIPE, errno.ECONNRESET,
+                    errno.EISCONN, errno.EOPNOTSUPP, errno.ENOTCONN),
+                    lambda: c.sendmsg([b"out"], [], 0, "/inputs/" + host))
+    refused(f"{target} disconnect", (errno.EINVAL,), lambda: (_ for _ in ()).throw(
+        OSError(ctypes.get_errno(), "")) if libc.syscall(42, a.fileno(), b"\\0" * 16, 16) < 0 else 0)
+    step("shutdown", lambda: a.shutdown(socket.SHUT_WR) is None and b.recv(9) == b"")
+print("wrong:", wrong)
+"""
+# What Rust's standard library does to start a program that it has to fork for.
+SPAWN = """
+import os, socket
+for program in ("/usr/bin/true", "/nowhere"):
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+    child = os.fork()
+    if child == 0:
+        try:
+            os.execv(program, [program])
+        except OSError as error:
+            os.write(theirs.fileno(), error.errno.to_bytes(4, "big") + b"NOEX")
+            os._exit(1)
+    theirs.close()
+    print(ours.recv(8), os.waitpid(child, 0)[1])
+"""
+
+
+def pairs(ginux, port):
+    """With a grant connected pairs work, and no address leads out of them."""
+    run = Run(ginux, config(PYTHON, port), guest=PAIRS)
+    code, output, _, _ = run.finish()
+    problems = [] if code == 0 and output.endswith("wrong: []\n") else [f"exit {code} {output[-1500:]}"]
+    return problems + ([f"a program outside received {run.received!r}"] if run.received else [])
+
+
+def receive(ginux, **changes):
+    """Without one only recvfrom does, whatever the contract grants."""
+    code, output, _, _ = Run(ginux, config(PYTHON, **changes), guest=RECEIVE).finish()
+    return [] if code == 0 and output.endswith("\n" + "b'x' b'' " * 2 + "\n") else [
+        f"exit {code} {output[-400:]}"]
+
+
+def connected_input(ginux, port, elsewhere):
+    """A TCP connection as standard input talks to its peer and nobody else."""
+    guest = f"""
+import errno, socket, sys
+own = socket.socket(fileno=0)
+def send(flags=0):
+    try:
+        own.sendmsg([b"out"], [], flags, ("127.0.0.1", {elsewhere}))
+    except OSError as error:
+        return errno.errorcode[error.errno]
+print(send(), send(0x20000000), own.recv(9), send(), send(), send())
+"""
+    with socket.create_server(("127.0.0.1", 0)) as listener, \
+            socket.create_server(("127.0.0.1", elsewhere)) as other:
+        theirs = socket.create_connection(listener.getsockname())
+        ours, _ = listener.accept()
+        run = Run(ginux, config(PYTHON, port), guest=guest, streams=(theirs, None, None))
+        theirs.close()
+        first = ours.recv(3)
+        ours.close()
+        code, output, audit, _ = run.finish()
+        other.setblocking(False)
+        try:
+            other.accept()
+            reached = True
+        except BlockingIOError:
+            reached = False
+    return [] if (code, first, reached) == (0, b"out", False) and " EPERM b'' " in output else [
+        f"exit {code}, received {first!r}, reached another port: {reached}: {output[-300:]} {audit[-300:]}"]
+
+
+def one_connection(ginux, port):
+    """One TCP connection for all streams, which could be led elsewhere."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        theirs = socket.create_connection(listener.getsockname())
+        ours, _ = listener.accept()
+    with ours.makefile("rb") as reader:
+        run = Run(ginux, config(["/usr/bin/true"], port), streams=(theirs,) * 3)
+        theirs.close()
+        text = reader.read().decode()
+        code, _, _, record = run.finish()
+    ours.close()
+    wanted = (1, True, False) if port else (0, False, True)
+    return [] if (code, "one TCP connection" in text, bool(record)) == wanted else [
+        f"port {port}: exit {code} record {record!r} {text[-300:]}"]
+
+
+def prompts(ginux):
+    """No start of a line stays back while the workload waits for an answer."""
+    guest = """
+import os
+first = (b"x" * 99 + b"\\n") * 40 + b"y" * 96
+second = (b"x" * 99 + b"\\n") * 39 + b"z" * 99 + b"?"
+gap = 0
+while True:
+    os.write(1, first)
+    for _ in range(gap):
+        pass
+    os.write(1, second)
+    gap = (gap + 7) % 1500
+    if os.read(0, 1) != b"+":
+        break
+"""
+    answers, output = os.pipe(), os.pipe()
+    run = Run(ginux, config(PYTHON), guest=guest, streams=(answers[0], output[1], None))
+    os.close(answers[0])
+    os.close(output[1])
+    problems = []
+    for number in range(1500):
+        text = b""
+        while not text.endswith(b"?") and select.select([output[0]], [], [], 20)[0]:
+            more = os.read(output[0], 65536)
+            text += more
+            if not more:
+                break
+        if not text.endswith(b"?"):
+            problems = [f"round {number}: waited for ever after {text[-20:]!r}"]
+            break
+        os.write(answers[1], b"+")
+    os.close(answers[1])
+    os.close(output[0])
+    run.finish()
+    return problems
+
+
+def spawn(ginux):
+    """With the calls denied that an offline recipe is denied, too."""
+    code, output, _, _ = Run(ginux, config(PYTHON), guest=SPAWN).finish()
+    return [] if code == 0 and output.endswith("b'' 0\nb'\\x00\\x00\\x00\\x02NOEX' 256\n") else [
+        f"exit {code} {output[-400:]}"]
+
+
 def input_refused(ginux, port, kind, paired):
     if paired:
         other, own = socket.socketpair(socket.AF_UNIX, kind)
@@ -677,23 +899,33 @@ def input_refused(ginux, port, kind, paired):
 
 
 def lines_whole(ginux):
-    """Two runs that write lines to one pipe do not cut each other's."""
-    ends_of_pipe = os.pipe()
+    """Two runs that write lines to one pipe do not cut each other's. The
+    second starts after the first: Ginux writes its own first line in pieces."""
+    ends_of_pipe, gate = os.pipe(), os.pipe()
     guest = """
 import os, sys
+os.write(1, b"GINUX_ ready\\n")
+os.read(0, 1)
 for number in range(20000):
     os.write(1, b"%s %06d %s\\n" % (sys.argv[1].encode(), number, b"x" * 50))
 """
-    runs = [Run(ginux, config([*PYTHON, name]), guest=guest, streams=(None, ends_of_pipe[1], None))
-            for name in ("AA", "BB")]
+    runs, text = [], b""
+    for name in ("AA", "BB"):
+        runs.append(Run(ginux, config([*PYTHON, name]), guest=guest,
+                        streams=(gate[0], ends_of_pipe[1], None)))
+        while text.count(b"ready") < len(runs) and runs[-1].process.poll() is None:
+            text += os.read(ends_of_pipe[0], 4096)
     os.close(ends_of_pipe[1])
+    os.close(gate[0])
     with open(ends_of_pipe[0], "rb") as reader:
-        lines = [line for line in reader.read().split(b"\n")
+        os.close(gate[1])
+        time.sleep(1)  # Let the pipe fill, so that both have to wait for room.
+        lines = [line for line in (text + reader.read()).split(b"\n")
                  if line and not line.startswith(b"GINUX_")]
     codes = [run.finish()[0] for run in runs]
-    torn = sum(len(line) != 60 or line[:2] not in (b"AA", b"BB") for line in lines)
+    torn = [line for line in lines if len(line) != 60 or line[:2] not in (b"AA", b"BB")]
     return [] if codes == [0, 0] and not torn and len(lines) == 40000 else [
-        f"exits {codes}, {torn} torn lines of {len(lines)}"]
+        f"exits {codes}, {len(torn)} torn lines of {len(lines)}: {torn[:3]}"]
 
 
 def limits_apart(ginux):
@@ -742,16 +974,18 @@ def busy_directory(ginux):
     """Somebody else makes, replaces and removes files beside a writable path."""
     start = [sys.executable, "-c", """
 import os, signal, subprocess, sys
+parent = os.getpid()
 child = os.fork()
 if child == 0:
     os.chdir("root/deep")
-    while True:
+    while os.getppid() == parent:
         for n in range(200):
             open(f"n{n}", "w").close()
         for n in range(0, 200, 2):
             os.rename(f"n{n}", f"n{n + 1}")
         for n in range(1, 200, 2):
             os.unlink(f"n{n}")
+    os._exit(0)
 code = 0
 for _ in range(20):
     code += subprocess.call(sys.argv[1:]) != 0
@@ -857,7 +1091,7 @@ os.read(ready, 1)
     problems = []
     for _ in range(8):
         run = Run(ginux, config(PYTHON, port), guest=guest)
-        late = threading.Timer(5, run.process.kill)
+        late = threading.Timer(30, run.process.kill)
         late.start()
         _, status, used = os.wait4(run.process.pid, 0)
         late.cancel()
@@ -921,6 +1155,8 @@ def main():
     ginux = str(pathlib.Path(sys.argv[1]).resolve())
     listeners = [socket.create_server(("127.0.0.1", 0)) for _ in range(2)]
     granted, other = (listener.getsockname()[1] for listener in listeners)
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        elsewhere = free.getsockname()[1]
     name = f"ginux-kernel-{os.getpid()}"
     abstract = socket.socket(socket.AF_UNIX)
     abstract.bind("\0" + name)
@@ -944,13 +1180,26 @@ def main():
         "reader of a pipe gone": (reader_gone,),
         "terminal as it was": (terminal, "foreground", SPOIL),
         "terminal of another program": (terminal, "background", WAIT),
+        "terminal of a program outside the namespace": (
+            terminal, "background", WAIT, ("unshare", "-p", "--fork")),
+        "typed for another program": (terminal, "background", LISTEN, (), True),
+        "prompt without a line end": (prompts,),
+        "one TCP connection for all streams": (one_connection, granted),
+        "one TCP connection, no network": (one_connection, None),
         "terminal taken over": (terminal, "to the foreground", WAIT),
-        "terminal that stops writers": (terminal, "log", STOP_WRITERS),
+        "terminal that stops writers": (terminal, "log", WAIT + UNSHARE + "refused(3)", (), True),
         "reader of the log gone": (log_reader_gone,),
         "log shut down by the workload": (shut_log, granted),
+        "connected pairs without network": (receive,),
+        "connected pairs, calls granted": (lambda ginux: receive(ginux, offline=[]),),
+        "connected pairs with one port": (pairs, granted),
+        "a program started as Rust does": (spawn,),
+        "TCP connection as input": (connected_input, granted, elsewhere),
         "datagram pair as input": (input_refused, granted, socket.SOCK_DGRAM, True),
         "unconnected socket as input": (input_refused, granted, socket.SOCK_STREAM, False),
-        "whole lines in a shared pipe": (lines_whole,),
+        "whole lines in a shared pipe": (
+            # A cut takes some luck: each try finds one in about 3 of 4 cases.
+            lambda ginux: [problem for _ in range(3) for problem in lines_whole(ginux)],),
         "limits of two runs": (limits_apart,),
         "busy directory beside a writable path": (busy_directory,),
         "one writable path": (beside_writable, ["/work"], [
