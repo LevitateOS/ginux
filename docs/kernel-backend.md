@@ -42,11 +42,11 @@ not root on the host needs a hard core size limit (`ulimit -H -c`) above 0.
 The exit code and the result file tell how the workload ended. When Ginux does
 not know that, or when output or a refusal record could not be written (a full
 disk), it exits with 1 and leaves the result file empty, whatever the workload
-did. A reader that closes its end of a pipe or socket is no such failure: the
-workload gets `SIGPIPE`, as it would without Ginux, and refusal records that
-nobody reads are not missed. The exception is one socket for both standard
-input and error: the workload can shut that down itself, so a record that does
-not get through fails the run.
+did. A reader that closes its end of a pipe or socket, or a terminal that is
+closed, is no such failure: the workload gets `SIGPIPE`, as it would without
+Ginux, and refusal records that nobody reads are not missed. The exception is
+one socket for both standard input and error: the workload can shut that down
+itself, so a record that does not get through fails the run.
 
 A closed standard stream is opened on `/dev/null`. A terminal is handed to the
 workload only when Ginux is in its foreground at the start. In any other case,
@@ -54,10 +54,12 @@ also when Linux does not tell (a terminal that does not control the session, or
 a process group outside the PID namespace), input is `/dev/null` and output is
 copied by the guard, so that the workload cannot read what is typed for another
 program. After Ctrl-Z it can, as in `ptrace-native`: only Ginux itself stops.
-The modes and flags of a terminal that was handed over are put back at the end
-when Ginux is in its foreground then too. The flags of
-another standard input are always put back. Nothing is when Ginux itself was
-killed.
+The flags of a terminal that was handed over are put back at the end when Ginux
+is in its foreground then too. Its modes are only when input and output are
+both that terminal: in a pipeline a pager or a selector may be using it. A
+workload that changes them there has to put them back itself, as in
+`ptrace-native`. The flags of another standard input are always put back.
+Nothing is when Ginux itself was killed.
 
 ## Differences from `ptrace-native`
 
@@ -102,7 +104,9 @@ killed.
   4096 bytes, so that runs can share one. A longer line can be cut by another
   writer's, and so can one whose rest comes later. Ginux's own first line, on
   both backends, is written in pieces. The guard waits for a slow reader before it records
-  a refusal, and the workload's refused calls wait with it.
+  a refusal, and the workload's refused calls wait with it. A terminal that is not handed
+  over and is stopped with Ctrl-S is such a slow reader; there `uname`,
+  `sysinfo`, `socket` and the other output stream can wait too.
 - Keys typed at an attached console do not become signals.
 - A signal that arrives in the microseconds before the guard reads a `uname`,
   `sysinfo` or TCP `socket` call, or one that sets the core size limit and asks

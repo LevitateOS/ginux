@@ -582,15 +582,18 @@ kind = sys.argv[1]
 os.setsid()
 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 signal.signal(signal.SIGTTOU, signal.SIG_IGN)
-before = modes(raw=kind == "to the foreground")
+before = modes(raw=kind in ("to the foreground", "after a selector"))
 job = subprocess.Popen(sys.argv[2:], process_group=0,
+                       stdin=subprocess.DEVNULL if kind == "after a selector" else None,
                        preexec_fn=lambda: signal.signal(signal.SIGTTOU, signal.SIG_DFL))
-if kind == "foreground":
+if kind in ("foreground", "before a pager", "after a selector"):
     os.tcsetpgrp(0, job.pid)
-else:
-    while os.fstat(1).st_size == 0 and job.poll() is None:
+if kind != "foreground":
+    while os.fstat(1 + (kind == "after a selector")).st_size == 0 and job.poll() is None:
         time.sleep(.05)
-if kind == "background":
+if kind == "after a selector":
+    before = modes(raw=False)
+if kind in ("background", "before a pager"):
     before = modes(raw=True)
 if kind == "log":
     now = termios.tcgetattr(0)
@@ -609,14 +612,14 @@ sys.exit(code or 90 * (kind != "log" and before != modes()))
 """
 
 
-def terminal(ginux, kind, guest, start=(), on_error=False):
+def terminal(ginux, kind, guest, start=(), on_error=False, on_output=False):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (24, 80))
     os.write(master, b"secret\n")
     error = slave if on_error else None
     before = [sys.executable, "-c", JOB, kind]
     code, output, _, record = Run(ginux, config(PYTHON), before, start, guest,
-                                  (slave, None, error)).finish()
+                                  (slave, slave if on_output else None, error)).finish()
     os.close(slave)
     os.close(master)
     return [] if code == 0 and '"code":0' in record and "secret" not in output else [
@@ -644,6 +647,37 @@ for stream in 0, 2:
     except OSError as error:
         print(error)
 """
+
+
+def terminal_closed(ginux):
+    """A terminal that goes away is a reader that has gone, not lost output."""
+    problems = []
+    for stream in 1, 2:
+        master, slave = pty.openpty()
+        streams = [None, None, None]
+        streams[stream] = slave
+        guest = UNSHARE + f"""
+import signal, sys, time
+signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+print("ready", file=sys.std{"err" if stream == 1 else "out"}, flush=True)
+time.sleep(1)
+refused(3)
+try:
+    os.write({stream}, b"to nobody")
+    time.sleep(.2)
+except OSError:
+    pass
+"""
+        run = Run(ginux, config(PYTHON), guest=guest, streams=streams)
+        os.close(slave)
+        log = pathlib.Path(run.directory.name) / ("audit.log" if stream == 1 else "console.log")
+        while "ready" not in log.read_text(errors="replace") and run.process.poll() is None:
+            time.sleep(.02)
+        os.close(master)
+        code, _, _, record = run.finish()
+        if code != 0 or '"code":0' not in record:
+            problems.append(f"stream {stream}: exit {code} record {record!r}")
+    return problems
 
 
 def log_reader_gone(ginux):
@@ -1178,7 +1212,10 @@ def main():
         "missing program, SIGCHLD ignored": (ends, "exec /nowhere", 127, '"code":127', ignored),
         "slow reader of a pipe": (slow_reader,),
         "reader of a pipe gone": (reader_gone,),
-        "terminal as it was": (terminal, "foreground", SPOIL),
+        "terminal as it was": (terminal, "foreground", SPOIL, (), False, True),
+        "terminal of a pager": (terminal, "before a pager", WAIT),
+        "terminal of a selector": (terminal, "after a selector", WAIT, (), False, True),
+        "terminal closed": (terminal_closed,),
         "terminal of another program": (terminal, "background", WAIT),
         "terminal of a program outside the namespace": (
             terminal, "background", WAIT, ("unshare", "-p", "--fork")),

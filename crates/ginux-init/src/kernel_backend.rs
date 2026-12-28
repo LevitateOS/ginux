@@ -807,13 +807,21 @@ fn deliver(target: usize, bytes: &[u8]) -> bool {
     match put(target, bytes) {
         Ok(()) => true,
         Err(error) => {
-            if error != EPIPE && error != ECONNRESET {
+            // EIO: the terminal has been closed. For a file it is a lost write.
+            let gone = error == EIO
+                && TERMINALS
+                    .get(target)
+                    .is_some_and(|terminal| terminal.load(Ordering::Relaxed));
+            if error != EPIPE && error != ECONNRESET && !gone {
                 LOST.store(true, Ordering::Relaxed);
             }
             false
         }
     }
 }
+
+/// Which standard streams were a terminal at the start.
+static TERMINALS: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
 /// Whether standard input and error are the same socket, which the workload
 /// then can shut down.
@@ -925,7 +933,11 @@ impl Streams {
         matches!(self.0[descriptor], Some((_, Some(_))))
     }
 
+    /// The modes only when input and output are both this terminal. Otherwise
+    /// another program of a pipeline may be using it: a pager after this one
+    /// has set modes of its own, a selector before it had when they were saved.
     fn restore(&self) {
+        let alone = self.hands_over(0) && self.hands_over(1) && same_file(0, 1);
         for (descriptor, saved) in self.0.iter().enumerate() {
             let Some((flags, modes)) = saved else {
                 continue;
@@ -936,7 +948,7 @@ impl Streams {
             if *flags >= 0 && Self::flags(descriptor) != *flags {
                 unsafe { syscall3(SYS_FCNTL_HOST, descriptor, 4, *flags as usize) };
             }
-            if let Some(modes) = modes {
+            if let Some(modes) = modes.as_ref().filter(|_| alone) {
                 if terminal_modes(descriptor).as_ref() != Some(modes) {
                     unsafe {
                         syscall3(SYS_IOCTL_HOST, descriptor, TCSETS2, modes.as_ptr() as usize)
@@ -994,21 +1006,28 @@ fn unsettled_socket() -> bool {
 }
 
 fn log_on_tcp_input() -> bool {
-    let mut files = [[0u64; 18]; 2];
     let mut address = [0u16; 64];
     let mut length = core::mem::size_of_val(&address) as u32;
-    unsafe {
-        syscall2(SYS_FSTAT_HOST, 0, files[0].as_mut_ptr() as usize) == 0
-            && syscall2(SYS_FSTAT_HOST, 2, files[1].as_mut_ptr() as usize) == 0
-            && files[0][..2] == files[1][..2]
-            && syscall3(
+    same_file(0, 2)
+        && unsafe {
+            syscall3(
                 SYS_GETPEERNAME_HOST,
                 0,
                 address.as_mut_ptr() as usize,
                 &mut length as *mut _ as usize,
-            ) == 0
-            && address[0] != 1 // AF_UNIX
-    }
+            )
+        } == 0
+        && address[0] != 1 // AF_UNIX
+}
+
+fn same_file(one: usize, other: usize) -> bool {
+    // struct stat: st_dev, st_ino.
+    let mut files = [[0u64; 18]; 2];
+    let known = unsafe {
+        syscall2(SYS_FSTAT_HOST, one, files[0].as_mut_ptr() as usize) == 0
+            && syscall2(SYS_FSTAT_HOST, other, files[1].as_mut_ptr() as usize) == 0
+    };
+    known && files[0][..2] == files[1][..2]
 }
 
 /// Open /dev/null for each standard stream that is closed. Otherwise the
@@ -1123,6 +1142,7 @@ impl Output {
             Ordering::Relaxed,
         );
         for index in 0..2 {
+            TERMINALS[index + 1].store(terminal_modes(index + 1).is_some(), Ordering::Relaxed);
             if streams.hands_over(index + 1) {
                 continue;
             }
