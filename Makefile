@@ -540,8 +540,12 @@ test-native-supervision:
 	python3 scripts/test-native-unix-send-snapshot.py $(GINUX) .artifacts/launch/native-fixture
 	python3 scripts/test-native-libc.py $(GINUX) .artifacts/launch/native-libc-fixture-gnu .artifacts/launch/native-libc-fixture-musl
 
-.PHONY: test-native-result build-public-lifecycle test-public-lifecycle build-overlay-fixture test-overlay-root test-inject-tree-overlay test-prepare-root-symlinks
+.PHONY: test-watch-interface test-native-result build-public-lifecycle test-public-lifecycle build-overlay-fixture test-overlay-root test-inject-tree-overlay test-prepare-root-symlinks
 HOST_TOOLS_DIR := .artifacts/host
+
+test-watch-interface:
+	python3 scripts/test-watch-interface.py $(GINUX)
+	python3 scripts/test-watch-interface.py $(GINUX) kernel
 
 test-native-result:
 	python3 scripts/test-native-result.py $(GINUX) .artifacts/launch/native-fixture

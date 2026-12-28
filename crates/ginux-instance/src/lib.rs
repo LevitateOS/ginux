@@ -1384,6 +1384,11 @@ impl InstanceConfig {
         policy_path_matches(&self.filesystem_write_deny, path)
     }
 
+    /// Returns true when `path` is on the read list or below an entry of it.
+    pub fn filesystem_read_listed(&self, path: &[u8]) -> bool {
+        policy_path_matches(&self.filesystem_read, path)
+    }
+
     pub fn privilege_setid_denied(&self, path: &[u8], setuid: bool, setgid: bool) -> bool {
         (setuid && !policy_path_matches(&self.privilege_setuid, path))
             || (setgid && !policy_path_matches(&self.privilege_setgid, path))
