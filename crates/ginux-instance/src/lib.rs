@@ -2763,6 +2763,23 @@ policy = "stop"
     }
 
     #[test]
+    fn kernel_backend_pairs_only_with_the_balanced_profile() {
+        let kernel = VALID.replace("backend = \"interpreter\"", "backend = \"kernel\"");
+        assert!(matches!(
+            InstanceConfig::parse(kernel.as_bytes()),
+            Err(ConfigError::UnsupportedExecution)
+        ));
+        let balanced = kernel.replace("profile = \"security\"", "profile = \"balanced\"");
+        let config = InstanceConfig::parse(balanced.as_bytes()).unwrap();
+        assert_eq!(config.execution_backend, ExecutionBackend::Kernel);
+        let normalized = config.normalized().unwrap();
+        assert_eq!(
+            InstanceConfig::parse(normalized.as_bytes()).unwrap(),
+            config
+        );
+    }
+
+    #[test]
     fn parses_and_normalizes_versioned_config() {
         let config = InstanceConfig::parse(VALID.as_bytes()).unwrap();
         assert_eq!(config.schema_version, 1);

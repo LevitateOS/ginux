@@ -26,6 +26,7 @@ crates/ginux-init/src/device_hooks.rs
 crates/ginux-init/src/exec_image.rs
 crates/ginux-init/src/exec_script.rs
 crates/ginux-init/src/file_mapping.rs
+crates/ginux-init/src/kernel_backend.rs
 crates/ginux-init/src/launch.rs
 crates/ginux-init/src/launch_storage.rs
 crates/ginux-init/src/launch_tasks.rs

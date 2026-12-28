@@ -546,6 +546,10 @@ HOST_TOOLS_DIR := .artifacts/host
 test-native-result:
 	python3 scripts/test-native-result.py $(GINUX) .artifacts/launch/native-fixture
 
+.PHONY: test-kernel-backend
+test-kernel-backend:
+	python3 scripts/test-kernel-backend.py $(GINUX)
+
 build-public-lifecycle:
 	RUSTFLAGS='' CARGO_TARGET_DIR=$(HOST_TOOLS_DIR) cargo build --release -p ginux-cli -p ginux-oci
 
