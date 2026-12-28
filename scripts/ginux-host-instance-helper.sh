@@ -1928,7 +1928,8 @@ report_audit_log() {
 # adds the end of the audit log and the supervisor summary
 # (report_audit_tail) to standard error.
 wait_for_instance() {
-    trap teardown HUP INT TERM
+    # A signal during the `wait -n` below finds POSIX mode off.
+    trap 'set -o posix; teardown' HUP INT TERM
     test "$start_stream" = false || open_console_stream
     while supervisor_child_running; do
         caller_alive || teardown
@@ -1936,7 +1937,17 @@ wait_for_instance() {
         # A background sleep keeps the traps responsive.
         sleep 0.2 &
         wait_tick=$!
-        wait -n "$pid" "$wait_tick" 2>/dev/null || true
+        # In POSIX mode bash 5.3 forgets the status of a job that `wait -n`
+        # returned, and the wait for the supervisor below would get 127.
+        set +o posix
+        wait_status=0
+        wait -n "$pid" "$wait_tick" 2>/dev/null || wait_status=$?
+        set -o posix
+        # 2 or 127: also what a bash whose `wait -n` cannot do this returns,
+        # at once. Then the pause is the sleep alone.
+        case $wait_status in
+            2|127) wait "$wait_tick" 2>/dev/null || true ;;
+        esac
         kill "$wait_tick" 2>/dev/null || true
     done
     trap - HUP INT TERM
