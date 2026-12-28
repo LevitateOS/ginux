@@ -176,21 +176,37 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
     fail(b"panic")
 }
 
+// This program has no C library, so it brings these functions itself. A plain
+// loop could be compiled into a call to the function it is in: the string
+// instructions and the volatile loops both rule that out. The direction flag
+// is clear: the kernel clears it at exec, nothing here sets it, and this
+// program installs no signal handlers.
 #[no_mangle]
 unsafe extern "C" fn memcpy(
     destination: *mut core::ffi::c_void,
     source: *const core::ffi::c_void,
     length: usize,
 ) -> *mut core::ffi::c_void {
-    let destination_bytes = destination.cast::<u8>();
-    let source_bytes = source.cast::<u8>();
-    let mut index = 0;
-    while index < length {
-        core::ptr::write_volatile(
-            destination_bytes.add(index),
-            core::ptr::read_volatile(source_bytes.add(index)),
-        );
-        index += 1;
+    #[cfg(target_arch = "x86_64")]
+    core::arch::asm!(
+        "rep movsb",
+        inout("rcx") length => _,
+        inout("rdi") destination => _,
+        inout("rsi") source => _,
+        options(nostack, preserves_flags)
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let destination_bytes = destination.cast::<u8>();
+        let source_bytes = source.cast::<u8>();
+        let mut index = 0;
+        while index < length {
+            core::ptr::write_volatile(
+                destination_bytes.add(index),
+                core::ptr::read_volatile(source_bytes.add(index)),
+            );
+            index += 1;
+        }
     }
     destination
 }
@@ -231,11 +247,22 @@ unsafe extern "C" fn memset(
     value: i32,
     length: usize,
 ) -> *mut core::ffi::c_void {
-    let destination_bytes = destination.cast::<u8>();
-    let mut index = 0;
-    while index < length {
-        core::ptr::write_volatile(destination_bytes.add(index), value as u8);
-        index += 1;
+    #[cfg(target_arch = "x86_64")]
+    core::arch::asm!(
+        "rep stosb",
+        inout("rcx") length => _,
+        inout("rdi") destination => _,
+        in("al") value as u8,
+        options(nostack, preserves_flags)
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let destination_bytes = destination.cast::<u8>();
+        let mut index = 0;
+        while index < length {
+            core::ptr::write_volatile(destination_bytes.add(index), value as u8);
+            index += 1;
+        }
     }
     destination
 }
