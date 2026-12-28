@@ -3395,6 +3395,11 @@ fn native_main(
     if let Some(reason) = standard_stream_refusal() {
         instance_fail(&mut instance, reason);
     }
+    if config.execution_backend == ExecutionBackend::Kernel
+        && !kernel_backend::open_closed_streams()
+    {
+        instance_fail(&mut instance, b"a closed standard stream cannot be opened");
+    }
     // Create the result file now, with the caller's identity: the supervisor
     // gives that identity up before the workload runs and keeps only the
     // descriptor. The tracee closes its copy before anything else.
