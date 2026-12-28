@@ -96,8 +96,10 @@ impl Staging {
         }
     }
 
+    /// Not flushed first, like the output of `tar` or `cp`: a caller often
+    /// reads the archive once and deletes it, and on a busy disk the flush
+    /// takes seconds. A caller that keeps it flushes it itself.
     fn publish(self, output: &Path) -> io::Result<()> {
-        self.file().sync_all()?;
         match self {
             Staging::Unnamed(file) => sys::link_unnamed(&file, output),
             Staging::Partial(_, path) => {

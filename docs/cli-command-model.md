@@ -306,7 +306,8 @@ Parse rules (violations exit 2 before any sudo call):
 - `extract` paths are absolute with no empty, `.` or `..` component and no
   longer than `--max-path` bytes; `/` is allowed. Duplicates and paths below
   another listed path are dropped and the rest are sorted bytewise.
-  `--output` is required. Bounds are positive decimal integers; defaults are
+  `--output` is required; the file is not flushed to the disk, so after a power
+  cut it can be missing or incomplete. Bounds are positive decimal integers; defaults are
   `--max-bytes 68719476736` (64 GiB), `--max-members 1000000` and
   `--max-path 4096`. The directory depth bound is fixed at 256.
 - `inject` takes `--input FILE` and `--into PATH`, both required. `--into` is

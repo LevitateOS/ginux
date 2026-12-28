@@ -1296,7 +1296,10 @@ $2"
     # identity must not reach it, nor read the recipe or the logs.
     install -d -m 0700 "$staging"
     mkdir "$staging/root"
-    install -m 600 "$effective" "$staging/config.toml"
+    # Moved, not copied: install, cp and cat let the copy share the blocks of
+    # the file, and XFS first writes a file this new to the disk. mktemp made
+    # it 0600.
+    mv -T -- "$effective" "$staging/config.toml"
     write_deployment "$staging/deployment.state" "$create_network" "$create_forwards" locked
     materialize_runtime_config \
         "$staging/config.toml" "$staging/deployment.state" "$staging/runtime.toml"
