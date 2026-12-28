@@ -1762,7 +1762,16 @@ fn init_main(
             limit(8, 64 * 1024, 64 * 1024)?;
             // One byte is how Linux is told to start no crash handler either:
             // that is a program of the host's.
-            limit(4, 1, 1)?;
+            // The caller may have started with 0 (sudo does), so set it
+            // outright, while this process is still root.
+            let core = [1u64, 1];
+            done(syscall4(
+                SYS_PRLIMIT64_HOST,
+                0,
+                4,
+                core.as_ptr() as usize,
+                0,
+            ))?;
             done(syscall2(SYS_SETGROUPS, 0, 0))?;
             let (uid, gid) = (HOST_NOBODY_UID, HOST_NOBODY_GID);
             done(syscall3(SYS_SETRESGID_HOST, gid, gid, gid))?;
