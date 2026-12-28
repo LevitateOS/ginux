@@ -99,6 +99,36 @@ trusted_root_level() {
             "$trusted_level_path is writable by group or others"
 }
 
+# trusted_root_ready DIR: DIR and every ancestor exist and pass the checks of
+# trusted_root_level, asked with one stat. Anything else, an unexpected
+# answer included, is left to the walk in trusted_root, which creates the
+# missing levels or names the one it refuses.
+trusted_root_ready() {
+    trusted_ready_rest=${1#/}/
+    trusted_ready_prefix=
+    set -- /
+    while test -n "$trusted_ready_rest"; do
+        trusted_ready_prefix=$trusted_ready_prefix/${trusted_ready_rest%%/*}
+        trusted_ready_rest=${trusted_ready_rest#*/}
+        set -- "$@" "$trusted_ready_prefix"
+    done
+    # %f is the raw mode in hexadecimal: the file type (a link is not
+    # followed) and the permission bits.
+    trusted_ready_levels=$(stat -c %u:%f -- "$@" 2>/dev/null) || return 1
+    trusted_ready_count=0
+    for trusted_ready_level in $trusted_ready_levels; do
+        case $trusted_ready_level in
+            0:*[!0-9a-f]*|0:) return 1 ;;
+            0:*) ;;
+            *) return 1 ;;
+        esac
+        # A directory (040000) without group or other write (022).
+        test "$((0x${trusted_ready_level#0:} & 0170022))" -eq "$((040000))" || return 1
+        trusted_ready_count=$((trusted_ready_count + 1))
+    done
+    test "$trusted_ready_count" -eq "$#"
+}
+
 # trusted_root KIND DIR CREATE: DIR and every ancestor must be a real
 # directory owned by root without group or other write permission. Missing
 # levels are created one at a time after their parent passed when CREATE is
@@ -121,6 +151,7 @@ trusted_root() {
     esac
     test "${#trusted_path}" -le 256 ||
         untrusted_root "$trusted_kind" "$trusted_path" 'longer than 256 bytes'
+    ! trusted_root_ready "$trusted_path" || return 0
     trusted_root_level "$trusted_kind" "$trusted_path" /
     trusted_prefix=
     trusted_rest=${trusted_path#/}/
@@ -144,7 +175,7 @@ trusted_root() {
 # re-check lets delete unlink the lock file while holding it: a waiter that
 # locked the unlinked inode retries on the new file.
 lock_instance() {
-    mkdir -p "$state_root/work"
+    test -d "$state_root/work" || mkdir -p "$state_root/work"
     instance_lock=$state_root/work/instance.$1.lock
     while :; do
         exec 6>>"$instance_lock"
@@ -918,7 +949,11 @@ overlay_root() {
         return 1
     fi
     mkdir -m 700 "$overlay_scratch"
-    if ! overlay_error=$(mount -o loop,nosuid -- "$overlay_image" "$overlay_scratch" 2>&1); then
+    # barrier=0: the layer does not wait for the disk. It never outlives the
+    # mount: after a restart require_storage refuses the instance, and delete
+    # removes the image. With barriers every commit, and the unmount in
+    # delete, first writes the whole layer to the disk.
+    if ! overlay_error=$(mount -o loop,nosuid,barrier=0 -- "$overlay_image" "$overlay_scratch" 2>&1); then
         exec 4>&-
         exec 5>&-
         rm -f -- "$overlay_image"
@@ -1893,13 +1928,27 @@ report_audit_log() {
 # adds the end of the audit log and the supervisor summary
 # (report_audit_tail) to standard error.
 wait_for_instance() {
-    trap teardown HUP INT TERM
+    # A signal during the `wait -n` below finds POSIX mode off.
+    trap 'set -o posix; teardown' HUP INT TERM
     test "$start_stream" = false || open_console_stream
     while supervisor_child_running; do
         caller_alive || teardown
+        # Until the supervisor ends, or 0.2 s to look at the caller again.
         # A background sleep keeps the traps responsive.
         sleep 0.2 &
-        wait "$!" || true
+        wait_tick=$!
+        # In POSIX mode bash 5.3 forgets the status of a job that `wait -n`
+        # returned, and the wait for the supervisor below would get 127.
+        set +o posix
+        wait_status=0
+        wait -n "$pid" "$wait_tick" 2>/dev/null || wait_status=$?
+        set -o posix
+        # 2 or 127: also what a bash whose `wait -n` cannot do this returns,
+        # at once. Then the pause is the sleep alone.
+        case $wait_status in
+            2|127) wait "$wait_tick" 2>/dev/null || true ;;
+        esac
+        kill "$wait_tick" 2>/dev/null || true
     done
     trap - HUP INT TERM
     supervisor_status=0
@@ -2475,12 +2524,12 @@ if test "$root_options" = true; then
     # The supervise and run-runtime self-invocations inherit the roots.
     export GINUX_STATE_ROOT="$state_root" GINUX_RUN_ROOT="$run_root"
 fi
-mkdir -p "$state_root/instances"
+test -d "$state_root/instances" || mkdir -p "$state_root/instances"
 # Instances whose owner died are deleted before anything else runs. The
 # unprivileged attach transport and the supervisor's own invocations skip it.
 case $command in
     attach|authorize-attach|resize|supervise|run-runtime|prepare-root|resolve-network) ;;
-    *) mkdir -p "$state_root/work"; sweep_instances ;;
+    *) test -d "$state_root/work" || mkdir -p "$state_root/work"; sweep_instances ;;
 esac
 case $command in
     attach) attach_instance "$@" ;;
