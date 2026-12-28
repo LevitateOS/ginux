@@ -45,6 +45,10 @@ UDP rules, `tcp:*`, and a denied path inside a writable one.
   not.
 - Memory that is writable and executable at once is refused, so a just-in-time
   compiler has to switch between the two.
+- `proc.process.read` is not looked at: a workload can always read its own
+  `/proc/<pid>` files.
+- The core size limit is fixed, so that no crash handler of the host's starts;
+  setting it seems to succeed.
 - `memory_mib` is reported, not enforced, as in the other backend.
 - Output to a file is cut off after 256 MiB per stream.
 - Keys typed at an attached console do not become signals.

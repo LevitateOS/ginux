@@ -153,6 +153,33 @@ tried("uname under signals", interrupted)
 tried("cut off the log", lambda: os.ftruncate(2, 0))
 tried("claim disk through the log", lambda: call(285, 2, 0, 0, 1 << 20))
 tried("rewrite the log", lambda: os.lseek(2, 0, 0))
+def core_limit():
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    return list(resource.getrlimit(resource.RLIMIT_CORE))
+tried("core limit stays", core_limit)
+def steal_output():
+    thief = os.fork()
+    if thief == 0:
+        own = os.open("/proc/self/fd/2", os.O_RDONLY | os.O_NONBLOCK)
+        while True:
+            os.write(2, b"x")
+            try:
+                os.read(own, 4096)
+            except BlockingIOError:
+                pass
+    end, slowest = time.monotonic() + 1.5, 0
+    while time.monotonic() < end:
+        start = time.monotonic()
+        libc.uname(buffer)
+        slowest = max(slowest, time.monotonic() - start)
+    os.kill(thief, 19)  # Stopped, it no longer writes and wakes the guard.
+    libc.uname(buffer)
+    os.kill(thief, 9)
+    os.waitpid(thief, 0)
+    os.write(2, b"\n")
+    return int(slowest < 0.25)
+tried("guard answers while its pipe is emptied", steal_output)
 tried("reopen the log", lambda: write("/dev/stderr", os.O_WRONLY))
 tried("init memory read", lambda: open("/proc/1/environ").close())
 tried("kill init", lambda: os.kill(1, 9))
@@ -200,6 +227,7 @@ EXPECTED = {
     "ids": [1000, 1000, 2, 1], "write work": 0, "fifo": 0, "processes": ["1", "2"],
     "devices": ["fd", "null", "random", "shm", "stderr", "stdin", "stdout", "urandom", "zero"],
     "release": "6.12.0-ginux-abi1", "capabilities": "0000000000000000", "crowd refused": 1,
+    "core limit stays": [1, 1], "guard answers while its pipe is emptied": 1,
     "host network tables": 0, "reopen the log": 0, "kill init": 0, "uname under signals": 0,
 }
 OFFLINE = [
@@ -345,6 +373,15 @@ def output_in_full(ginux):
     return []
 
 
+def output_cut(ginux):
+    limit = 256 << 20
+    script = f"head -c {limit + (32 << 20)} /dev/zero"
+    code, output, _, _ = Run(ginux, config(["/usr/bin/bash", "-c", script])).finish()
+    if code != 0 or output.count("output limit reached") != 1 or output.count("\0") != limit:
+        return [f"exit {code}, {output.count(chr(0))} bytes, ends in {output[-100:]!r}"]
+    return []
+
+
 def ends(ginux, script, code, outcome):
     got, _, audit, record = Run(ginux, config(["/usr/bin/bash", "-c", script])).finish()
     if got != code or outcome not in record:
@@ -406,6 +443,7 @@ def main():
             ends, "exec python3 -c 'import os; os.abort()'", 134,
             '"outcome":"signaled","code":null,"signal":6'),
         "output in full": (output_in_full,),
+        "output cut at the limit": (output_cut,),
         "crash": (ends, "exec python3 -c 'import ctypes; ctypes.string_at(0)'", 139,
                   '"outcome":"signaled","code":null,"signal":11'),
         "suspended timed wait": (
@@ -418,6 +456,7 @@ def main():
     refusals = {
         "deny below a writable path": ("cannot deny writes", {"deny": '["/work/x"]'}),
         "missing granted path": ("is missing in the root", {"write": '["/nowhere"]'}),
+        "linked denied path": ("path is a link", {"deny": '["/lib"]'}),
         "linked granted path": ("is missing in the root", {"write": '["/lib"]'}),
     }
     failed = False

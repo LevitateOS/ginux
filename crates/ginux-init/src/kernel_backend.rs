@@ -50,6 +50,7 @@ use ginux_instance::{AuditMode, Instance, InstanceConfig, NetworkBackend, Networ
 const SYS_FSTAT_HOST: usize = 5;
 const SYS_POLL_HOST: usize = 7;
 const SYS_SOCKET_HOST: usize = 41;
+const SYS_FCNTL_HOST: usize = 72;
 const SYS_FCHOWN_HOST: usize = 93;
 const SYS_CLONE_HOST: usize = 56;
 const SYS_SOCKETPAIR_HOST: usize = 53;
@@ -101,6 +102,8 @@ const MS_PRIVATE: usize = 1 << 18;
 const MNT_DETACH: usize = 2;
 const AT_RECURSIVE: usize = 0x8000;
 const EINTR: isize = 4;
+const ENOENT: isize = 2;
+const EAGAIN: isize = 11;
 const ENOTTY: i64 = 25;
 const EAFNOSUPPORT: i64 = 97;
 const ENOPROTOOPT: i64 = 92;
@@ -151,8 +154,8 @@ const PLAIN_CALLS: &[u16] = &[
     118, 119, 120, 121, 124, 125, 126, 127, 128, 130, 131, 137, 138, 140, 158, 186, 187, 200, 204,
     213, 217, 218, 219, 221, 222, 223, 224, 226, 228, 229, 230, 231, 232, 233, 234, 247, 253, 254,
     255, 258, 260, 262, 263, 264, 265, 266, 267, 269, 270, 271, 273, 274, 275, 280, 281, 283, 285,
-    286, 287, 289, 290, 291, 292, 293, 294, 295, 302, 306, 316, 318, 319, 322, 326, 327, 332, 334,
-    424, 434, 436, 439, 441,
+    286, 287, 289, 290, 291, 292, 293, 294, 295, 306, 316, 318, 319, 322, 326, 327, 332, 334, 424,
+    434, 436, 439, 441,
 ];
 
 /// Calls on a TCP connection, only with a network grant. `bind`, `listen` and
@@ -383,6 +386,19 @@ fn checked_calls(
             p.equal(option, ALLOW);
         }
         p.give(ASK);
+    });
+    // prlimit64: the core limit of 1 stays, see `init_main`. A change only
+    // seems to succeed, because scripts lower it to 0 as a matter of course.
+    call(302, &|p| {
+        p.argument(1);
+        p.when(JUMP_EQUAL, 4, |p| {
+            p.argument(2);
+            p.any_bit(u32::MAX, RET_ERRNO);
+            p.push(LOAD_WORD, 0, 0, 16 + 8 * 2 + 4);
+            p.any_bit(u32::MAX, RET_ERRNO);
+            p.give(ALLOW);
+        });
+        p.give(ALLOW);
     });
     // clone: no new namespace. clone3 keeps its flags in memory, so it does
     // not exist here, and the C library falls back to clone.
@@ -660,7 +676,7 @@ const STEPS: [&[u8]; 16] = [
     b"kernel backend: user namespace creation failed",
     b"kernel backend: capability removal failed",
     b"kernel backend: Landlock rules failed",
-    b"kernel backend: a granted path or the working directory is missing in the root, or a link",
+    b"kernel backend: a granted path or the working directory is missing in the root, or a named path is a link",
     b"kernel backend: call filter failed",
 ];
 
@@ -672,6 +688,7 @@ struct Output {
     pipe: i32,
     target: usize,
     left: u64,
+    cut: bool,
 }
 
 impl Output {
@@ -683,6 +700,7 @@ impl Output {
             pipe: -1,
             target: 0,
             left: OUTPUT_LIMIT,
+            cut: false,
         }; 2];
         let mut ends = [-1i32; 2];
         let mut files = [[0u64; 18]; 2];
@@ -704,6 +722,13 @@ impl Output {
                     SYS_PIPE2_HOST,
                     pipe.as_mut_ptr() as usize,
                     O_CLOEXEC,
+                ))?;
+                // The workload can empty the pipe before the guard reads it.
+                done(syscall3(
+                    SYS_FCNTL_HOST,
+                    pipe[0] as usize,
+                    4, // F_SETFL
+                    O_NONBLOCK,
                 ))?;
                 // So that the workload can open /dev/stderr.
                 done(syscall3(
@@ -731,7 +756,7 @@ impl Output {
                 buffer.len(),
             )
         };
-        if count == -EINTR {
+        if count == -EINTR || count == -EAGAIN {
             return true;
         }
         if count <= 0 {
@@ -739,7 +764,8 @@ impl Output {
         }
         let kept = (count as u64).min(self.left);
         write_all_to(self.target, &buffer[..kept as usize]);
-        if kept < count as u64 && self.left != 0 {
+        if kept < count as u64 && !self.cut {
+            self.cut = true;
             write_all_to(
                 self.target,
                 b"\nGINUX_KERNEL_BACKEND: output limit reached, the rest is dropped\n",
@@ -934,14 +960,12 @@ fn numbered(prefix: &[u8], number: usize, suffix: &[u8]) -> [u8; 64] {
             break;
         }
     }
-    let mut length = 0;
-    for &byte in prefix
+    let text = prefix
         .iter()
         .chain(digits[..count].iter().rev())
-        .chain(suffix)
-    {
-        path[length] = byte;
-        length += 1;
+        .chain(suffix);
+    for (place, &byte) in path.iter_mut().zip(text) {
+        *place = byte;
     }
     path
 }
@@ -1526,12 +1550,13 @@ fn enter_root(config: &InstanceConfig, writes: bool, root_path: *const u8, chann
     // written is also mounted read-only.
     let seal = |path: &[u8]| -> Result<(), ()> {
         let path = c_path(path)?;
-        let found = open_path(path.as_ptr(), 0);
-        let Ok(found) = found else {
+        match open_without_links(&path) {
+            Ok(found) => unsafe { syscall1(SYS_CLOSE_HOST, found) },
             // Nothing there, and nobody may create it.
-            return Ok(());
+            Err(ENOENT) => return Ok(()),
+            // A link could lead to a place that may be written.
+            Err(_) => return Err(()),
         };
-        unsafe { syscall1(SYS_CLOSE_HOST, found) };
         if &path[..2] != b"/\0" {
             mount(&path, &path, b"none\0", MS_BIND | MS_REC, b"\0")?;
         }
@@ -1552,7 +1577,7 @@ fn enter_root(config: &InstanceConfig, writes: bool, root_path: *const u8, chann
         check(seal(b"/").map(|()| 0), Step::Root);
     }
     for path in config.filesystem_write_deny.as_slice() {
-        check(seal(path.as_bytes()).map(|()| 0), Step::Root);
+        check(seal(path.as_bytes()).map(|()| 0), Step::Path);
     }
 }
 
@@ -1580,6 +1605,22 @@ fn limit(resource: usize, soft: u64, hard: u64) -> Result<(), ()> {
     Ok(())
 }
 
+/// Open a path as a location only. `Err` holds the errno.
+fn open_without_links(path: &[u8; 129]) -> Result<usize, isize> {
+    const RESOLVE_NO_SYMLINKS: u64 = 4;
+    let how = [(O_PATH | O_CLOEXEC) as u64, 0, RESOLVE_NO_SYMLINKS];
+    let opened = unsafe {
+        syscall4(
+            SYS_OPENAT2_HOST,
+            AT_FDCWD,
+            path.as_ptr() as usize,
+            how.as_ptr() as usize,
+            core::mem::size_of_val(&how),
+        )
+    };
+    usize::try_from(opened).map_err(|_| -opened)
+}
+
 /// Grant `access` below `path`, which must exist and not be a link.
 fn grant(ruleset: usize, path: &[u8], access: u64) -> Result<(), ()> {
     #[repr(C, packed)]
@@ -1587,17 +1628,8 @@ fn grant(ruleset: usize, path: &[u8], access: u64) -> Result<(), ()> {
         access: u64,
         parent: i32,
     }
-    const RESOLVE_NO_SYMLINKS: u64 = 4;
-    let path = c_path(path)?;
-    let how = [(O_PATH | O_CLOEXEC) as u64, 0, RESOLVE_NO_SYMLINKS];
+    let parent = open_without_links(&c_path(path)?).map_err(|_| ())?;
     unsafe {
-        let parent = done(syscall4(
-            SYS_OPENAT2_HOST,
-            AT_FDCWD,
-            path.as_ptr() as usize,
-            how.as_ptr() as usize,
-            core::mem::size_of_val(&how),
-        ))?;
         let rule = PathRule {
             access,
             parent: parent as i32,
