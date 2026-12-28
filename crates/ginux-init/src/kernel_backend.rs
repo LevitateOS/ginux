@@ -1,0 +1,1586 @@
+//! `[execution] backend = "kernel"`: the contract is handed to the Linux
+//! kernel before the workload starts, and the kernel refuses what it does not
+//! grant. Nothing stops at an allowed call.
+//!
+//! Three processes:
+//! - the supervisor (this process) keeps the result file and waits;
+//! - the guard is PID 1 of an outer PID namespace. It answers the few calls
+//!   that would show the host (`uname`, `sysinfo`) and records refusals. It
+//!   dies with the supervisor, and the kernel then ends everything below it;
+//! - the workload is PID 1 of an inner PID namespace, with its own mount, IPC,
+//!   UTS, cgroup and (without a network grant) network namespace.
+//!
+//! What enforces what:
+//! - the files: the instance root by `pivot_root`, writes and connects by
+//!   Landlock, device nodes by `nodev` and a private `/dev`;
+//! - the identity: a user namespace with one mapped UID and GID, and no
+//!   capability in it;
+//! - the calls: a seccomp allow list, [`PLAIN_CALLS`] and [`checked_calls`],
+//!   cut down to what the contract allows. A call in neither is refused. The
+//!   filter only looks at register values, never at memory, so there is
+//!   nothing a sibling thread can change after the check.
+//!
+//! A configuration this backend cannot enforce exactly is refused at start
+//! ([`unsupported`]); so is a host that lacks one of the features. It never
+//! runs with fewer rules. A path or port that Landlock refuses has no audit
+//! record; a refused call has one.
+
+use crate::supervisor::{
+    exit_process, syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, virtual_sysinfo,
+    wait, SockFilter, SockFprog, AT_FDCWD, EFAULT, EINVAL, ENOSYS, EPERM, HOST_NOBODY_GID,
+    HOST_NOBODY_UID, PR_SET_NO_NEW_PRIVS, SECCOMP_FILTER_FLAG_NEW_LISTENER, SECCOMP_RET_ALLOW,
+    SECCOMP_RET_USER_NOTIF, SECCOMP_SET_MODE_FILTER, SIGKILL, SYS_CHDIR, SYS_CLOSE_HOST,
+    SYS_EXECVE, SYS_OPENAT_HOST, SYS_PIDFD_GETFD, SYS_PIDFD_OPEN, SYS_PRCTL, SYS_PROCESS_VM_WRITEV,
+    SYS_READ_HOST, SYS_SECCOMP, SYS_SETGID, SYS_SETGROUPS, SYS_SETUID, SYS_WRITE_HOST,
+};
+use crate::{
+    instance_fail, line_to, native_limit_cpus, native_result, write_all_to, write_i64_to,
+    write_u64_to, write_uts_field, SeccompData, SeccompNotification, SeccompNotificationResponse,
+    GINUX_ABI_RELEASE, GINUX_VERSION, PR_SET_PDEATHSIG, SECCOMP_IOCTL_NOTIF_RECV,
+    SECCOMP_IOCTL_NOTIF_SEND, SYS_CLOSE_RANGE_HOST, SYS_IOCTL_HOST, SYS_OPENAT2_HOST,
+};
+use ginux_contract::{Action, AuditBudget, AuditDisposition, EffectiveContract};
+use ginux_instance::{AuditMode, Instance, InstanceConfig, NetworkBackend, NetworkProtocol};
+
+const SYS_POLL_HOST: usize = 7;
+const SYS_CLONE_HOST: usize = 56;
+const SYS_SOCKETPAIR_HOST: usize = 53;
+const SYS_MKDIR_HOST: usize = 83;
+const SYS_SYMLINK_HOST: usize = 88;
+const SYS_CHMOD_HOST: usize = 90;
+const SYS_UMASK_HOST: usize = 95;
+const SYS_SETSID_HOST: usize = 112;
+const SYS_SETRESUID_HOST: usize = 117;
+const SYS_SETRESGID_HOST: usize = 119;
+const SYS_PIVOT_ROOT_HOST: usize = 155;
+const SYS_MOUNT_HOST: usize = 165;
+const SYS_UMOUNT2_HOST: usize = 166;
+const SYS_SETHOSTNAME_HOST: usize = 170;
+const SYS_UNSHARE_HOST: usize = 272;
+const SYS_PIPE2_HOST: usize = 293;
+const SYS_PRLIMIT64_HOST: usize = 302;
+const SYS_MOUNT_SETATTR_HOST: usize = 442;
+const SYS_LANDLOCK_CREATE_RULESET: usize = 444;
+const SYS_LANDLOCK_ADD_RULE: usize = 445;
+const SYS_LANDLOCK_RESTRICT_SELF: usize = 446;
+
+const O_CLOEXEC: usize = 0o2000000;
+const O_PATH: usize = 0o10000000;
+const PR_SET_DUMPABLE: usize = 4;
+const CLONE_NEWNS: usize = 0x0002_0000;
+const CLONE_NEWCGROUP: usize = 0x0200_0000;
+const CLONE_NEWUTS: usize = 0x0400_0000;
+const CLONE_NEWIPC: usize = 0x0800_0000;
+const CLONE_NEWUSER: usize = 0x1000_0000;
+const CLONE_NEWPID: usize = 0x2000_0000;
+const CLONE_NEWNET: usize = 0x4000_0000;
+const CLONE_NEWTIME: usize = 0x80;
+const SIGCHLD: usize = 17;
+const MS_NOSUID: usize = 2;
+const MS_NODEV: usize = 4;
+const MS_NOEXEC: usize = 8;
+const MS_BIND: usize = 4096;
+const MS_REC: usize = 16384;
+const MS_PRIVATE: usize = 1 << 18;
+const MNT_DETACH: usize = 2;
+const EINTR: isize = 4;
+const ENOTTY: i64 = 25;
+const EAFNOSUPPORT: i64 = 97;
+const ENOPROTOOPT: i64 = 92;
+const EOPNOTSUPP: u32 = 95;
+const AUDIT_EVENT_LIMIT: u64 = 8192;
+
+/// Landlock ABI 6 (Linux 6.12) is the first with the scopes for abstract Unix
+/// sockets and signals, which this backend relies on.
+const LANDLOCK_ABI: isize = 6;
+const FS_EXECUTE: u64 = 1;
+const FS_WRITE_FILE: u64 = 1 << 1;
+const FS_READ_FILE: u64 = 1 << 2;
+const FS_READ_DIR: u64 = 1 << 3;
+const FS_REMOVE_DIR: u64 = 1 << 4;
+const FS_REMOVE_FILE: u64 = 1 << 5;
+const FS_MAKE_DIR: u64 = 1 << 7;
+const FS_MAKE_REG: u64 = 1 << 8;
+const FS_MAKE_SOCK: u64 = 1 << 9;
+const FS_MAKE_FIFO: u64 = 1 << 10;
+const FS_MAKE_SYM: u64 = 1 << 12;
+const FS_REFER: u64 = 1 << 13;
+const FS_TRUNCATE: u64 = 1 << 14;
+const FS_ALL: u64 = 0xffff;
+const FS_READ: u64 = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR;
+const FS_WRITE: u64 = FS_WRITE_FILE | FS_TRUNCATE;
+const FS_CREATE: u64 = FS_REMOVE_DIR
+    | FS_REMOVE_FILE
+    | FS_MAKE_DIR
+    | FS_MAKE_REG
+    | FS_MAKE_SOCK
+    | FS_MAKE_FIFO
+    | FS_MAKE_SYM
+    | FS_REFER;
+const NET_BIND_TCP: u64 = 1;
+const NET_CONNECT_TCP: u64 = 2;
+
+/// Calls that act only on the caller's own memory, descriptors, processes
+/// (its PID namespace) and files (Landlock), so the kernel needs no look at
+/// their arguments. `restart_syscall` (219) is entered by the kernel itself
+/// after a stop during a timed wait.
+const PLAIN_CALLS: &[u16] = &[
+    0, 1, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 24, 25, 28, 32, 33, 35, 39,
+    40, 57, 58, 59, 60, 61, 62, 73, 74, 75, 76, 77, 79, 80, 81, 82, 83, 84, 86, 87, 88, 89, 92, 93,
+    94, 95, 98, 100, 102, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117,
+    118, 119, 120, 121, 124, 125, 126, 127, 128, 130, 131, 137, 138, 140, 158, 186, 187, 200, 204,
+    213, 217, 218, 219, 221, 222, 223, 224, 226, 228, 229, 230, 231, 232, 233, 234, 247, 253, 254,
+    255, 258, 260, 262, 263, 264, 265, 266, 267, 269, 270, 271, 273, 274, 275, 280, 281, 283, 285,
+    286, 287, 289, 290, 291, 292, 293, 294, 295, 302, 306, 316, 318, 319, 322, 326, 327, 332, 334,
+    424, 434, 436, 439, 441,
+];
+
+/// Calls on a TCP connection, only with a network grant. `bind`, `listen` and
+/// `accept` are in no list: this backend has no inbound network.
+const NETWORK_CALLS: &[u16] = &[42, 45, 47, 48, 51, 52, 55, 299];
+
+/// ioctl requests with no effect beyond the caller's own descriptor, terminal
+/// or writable file. TIOCSTI and TIOCLINUX, which type into the terminal, are
+/// not among them.
+const IOCTLS: &[u32] = &[
+    0x5401,      // TCGETS
+    0x5402,      // TCSETS
+    0x5403,      // TCSETSW
+    0x5404,      // TCSETSF
+    0x5405,      // TCGETA
+    0x5409,      // TCSBRK
+    0x540b,      // TCFLSH
+    0x540f,      // TIOCGPGRP
+    0x5410,      // TIOCSPGRP
+    0x5411,      // TIOCOUTQ
+    0x5413,      // TIOCGWINSZ
+    0x5414,      // TIOCSWINSZ
+    0x541b,      // FIONREAD
+    0x5421,      // FIONBIO
+    0x5429,      // TIOCGSID
+    0x5450,      // FIONCLEX
+    0x5451,      // FIOCLEX
+    0x802c_542a, // TCGETS2
+    0x402c_542b, // TCSETS2
+    0x402c_542c, // TCSETSW2
+    0x402c_542d, // TCSETSF2
+    0x4004_9409, // FICLONE
+    0x4020_940d, // FICLONERANGE
+    0x8008_6601, // FS_IOC_GETFLAGS
+    0x2,         // FIGETBSZ
+    0xc020_660b, // FS_IOC_FIEMAP
+];
+
+/// prctl options that only concern the caller. PR_SET_MM, PR_SET_SECCOMP and
+/// PR_SET_SYSCALL_USER_DISPATCH, among others, are refused.
+const PRCTLS: &[u32] = &[
+    1,           // PR_SET_PDEATHSIG
+    2,           // PR_GET_PDEATHSIG
+    3,           // PR_GET_DUMPABLE
+    4,           // PR_SET_DUMPABLE
+    7,           // PR_GET_KEEPCAPS
+    8,           // PR_SET_KEEPCAPS
+    15,          // PR_SET_NAME
+    16,          // PR_GET_NAME
+    21,          // PR_GET_SECCOMP
+    23,          // PR_CAPBSET_READ
+    24,          // PR_CAPBSET_DROP, which needs a capability it lacks
+    27,          // PR_GET_SECUREBITS
+    29,          // PR_SET_TIMERSLACK
+    30,          // PR_GET_TIMERSLACK
+    36,          // PR_SET_CHILD_SUBREAPER
+    37,          // PR_GET_CHILD_SUBREAPER
+    38,          // PR_SET_NO_NEW_PRIVS
+    39,          // PR_GET_NO_NEW_PRIVS
+    41,          // PR_SET_THP_DISABLE
+    42,          // PR_GET_THP_DISABLE
+    47,          // PR_CAP_AMBIENT, likewise
+    52,          // PR_GET_SPECULATION_CTRL
+    0x5356_4d41, // PR_SET_VMA
+];
+
+/// Commands of fcntl without those that choose a signal target or a lease.
+const FCNTLS: &[u32] = &[
+    0, 1, 2, 3, 5, 6, 7, 9, 11, 16, 36, 37, 38, 1030, 1031, 1032, 1033, 1034,
+];
+
+const LOAD_WORD: u16 = 0x20;
+const AND: u16 = 0x54;
+const JUMP_EQUAL: u16 = 0x15;
+const JUMP_ANY_BIT: u16 = 0x45;
+const RETURN: u16 = 0x06;
+const RET_KILL_PROCESS: u32 = 0x8000_0000;
+const RET_ERRNO: u32 = 0x0005_0000;
+const ALLOW: u32 = SECCOMP_RET_ALLOW;
+/// Refused calls and the answered ones: the guard decides which.
+const ASK: u32 = SECCOMP_RET_USER_NOTIF;
+const PROGRAM_LIMIT: usize = 1024;
+
+struct Program {
+    filter: [SockFilter; PROGRAM_LIMIT],
+    length: usize,
+    overflow: bool,
+}
+
+impl Program {
+    const fn new() -> Self {
+        Self {
+            filter: [const {
+                SockFilter {
+                    code: RETURN,
+                    jt: 0,
+                    jf: 0,
+                    k: RET_KILL_PROCESS,
+                }
+            }; PROGRAM_LIMIT],
+            length: 0,
+            overflow: false,
+        }
+    }
+
+    fn push(&mut self, code: u16, jt: u8, jf: u8, k: u32) {
+        if let Some(slot) = self.filter.get_mut(self.length) {
+            *slot = SockFilter { code, jt, jf, k };
+            self.length += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn give(&mut self, verdict: u32) {
+        self.push(RETURN, 0, 0, verdict);
+    }
+
+    /// Load the low word of argument `index`. Every argument checked here is
+    /// a 32-bit value to the kernel.
+    fn argument(&mut self, index: u32) {
+        self.push(LOAD_WORD, 0, 0, 16 + 8 * index);
+    }
+
+    fn equal(&mut self, value: u32, verdict: u32) {
+        self.push(JUMP_EQUAL, 0, 1, value);
+        self.give(verdict);
+    }
+
+    fn any_bit(&mut self, mask: u32, verdict: u32) {
+        self.push(JUMP_ANY_BIT, 0, 1, mask);
+        self.give(verdict);
+    }
+
+    /// Run `body`, which must end in a verdict, when the loaded word matches.
+    fn when(&mut self, code: u16, value: u32, body: impl FnOnce(&mut Self)) {
+        let jump = self.length;
+        self.push(code, 0, 0, value);
+        body(self);
+        match u8::try_from(self.length - jump - 1) {
+            Ok(distance) if !self.overflow => self.filter[jump].jf = distance,
+            _ => self.overflow = true,
+        }
+    }
+}
+
+fn granted(contract: &EffectiveContract, call: u16) -> bool {
+    // The kernel enters restart_syscall for a call the contract allowed.
+    call == 219
+        || contract
+            .runtime_rule(
+                u64::from(call),
+                ginux_contract::syscall_semantic_operation(u64::from(call), 0),
+            )
+            .is_some_and(|rule| !matches!(rule.action, Action::Deny(_)))
+}
+
+/// The calls whose arguments decide. Each body starts with the call number
+/// loaded and ends in a verdict.
+fn checked_calls(
+    program: &mut Program,
+    contract: &EffectiveContract,
+    network: bool,
+    setid_modes: bool,
+) {
+    let mut call = |number: u16, body: &dyn Fn(&mut Program)| {
+        if granted(contract, number) {
+            program.when(JUMP_EQUAL, u32::from(number), body);
+        }
+    };
+    const SETID: u32 = 0o6000;
+    // open, openat: no new set-ID file. The mode counts only with O_CREAT or
+    // __O_TMPFILE; without them it is whatever was in the register.
+    for (number, flags) in [(2u16, 1u32), (257, 2)] {
+        call(number, &|p| {
+            p.argument(flags);
+            if !setid_modes {
+                p.when(JUMP_ANY_BIT, 0o100 | 0o20000000, |p| {
+                    p.argument(flags + 1);
+                    p.any_bit(SETID, ASK);
+                    p.give(ALLOW);
+                });
+            }
+            p.give(ALLOW);
+        });
+    }
+    // mmap, mprotect: never writable and executable at once.
+    for number in [9u16, 10] {
+        call(number, &|p| {
+            p.argument(2);
+            p.push(AND, 0, 0, 2 | 4);
+            p.equal(2 | 4, ASK);
+            p.give(ALLOW);
+        });
+    }
+    // futex: no priority inheritance.
+    call(202, &|p| {
+        p.argument(1);
+        p.push(AND, 0, 0, 0x7f);
+        for command in [6, 7, 8, 11, 12, 13] {
+            p.equal(command, ASK);
+        }
+        p.give(ALLOW);
+    });
+    call(72, &|p| {
+        p.argument(1);
+        for &command in FCNTLS {
+            p.equal(command, ALLOW);
+        }
+        // F_SETFL without O_ASYNC.
+        p.when(JUMP_EQUAL, 4, |p| {
+            p.argument(2);
+            p.any_bit(0o20000, ASK);
+            p.give(ALLOW);
+        });
+        p.give(ASK);
+    });
+    call(16, &|p| {
+        p.argument(1);
+        for &request in IOCTLS {
+            p.equal(request, ALLOW);
+        }
+        p.give(ASK);
+    });
+    call(157, &|p| {
+        p.argument(0);
+        for &option in PRCTLS {
+            p.equal(option, ALLOW);
+        }
+        p.give(ASK);
+    });
+    // clone: no new namespace. clone3 keeps its flags in memory, so it does
+    // not exist here, and the C library falls back to clone.
+    call(56, &|p| {
+        p.argument(0);
+        p.any_bit(
+            (CLONE_NEWNS
+                | CLONE_NEWCGROUP
+                | CLONE_NEWUTS
+                | CLONE_NEWIPC
+                | CLONE_NEWUSER
+                | CLONE_NEWPID
+                | CLONE_NEWNET
+                | CLONE_NEWTIME) as u32,
+            ASK,
+        );
+        p.give(ALLOW);
+    });
+    call(435, &|p| p.give(RET_ERRNO | ENOSYS as u32));
+    // personality: as in the native backend, a change only seems to succeed.
+    call(135, &|p| p.give(RET_ERRNO));
+    // A filter of the workload's own can only take more away.
+    call(317, &|p| {
+        p.argument(0);
+        p.when(JUMP_EQUAL, SECCOMP_SET_MODE_FILTER as u32, |p| {
+            p.argument(1);
+            p.any_bit(SECCOMP_FILTER_FLAG_NEW_LISTENER as u32, ASK);
+            p.give(ALLOW);
+        });
+        p.give(ASK);
+    });
+    // chmod, fchmod, fchmodat, fchmodat2.
+    for (number, mode) in [(90u16, 1u32), (91, 1), (268, 2), (452, 2)] {
+        call(number, &|p| {
+            p.argument(mode);
+            if !setid_modes {
+                p.any_bit(SETID, ASK);
+            }
+            p.give(ALLOW);
+        });
+    }
+    // mknod, mknodat: FIFOs.
+    for (number, mode) in [(133u16, 1u32), (259, 2)] {
+        call(number, &|p| {
+            p.argument(mode);
+            p.push(AND, 0, 0, 0o170000);
+            p.equal(0o010000, ALLOW);
+            p.give(ASK);
+        });
+    }
+    // Extended attributes would show the host's labels: none are supported.
+    for number in 188..=199 {
+        call(number, &|p| p.give(RET_ERRNO | EOPNOTSUPP));
+    }
+    call(53, &|p| {
+        p.argument(0);
+        p.equal(1, ALLOW);
+        p.give(ASK);
+    });
+    // sendto, sendmsg, sendmmsg: no TCP fast open, which connects without
+    // connect(2) and so without Landlock's port check.
+    for (number, flags) in [(44u16, 3u32), (46, 2), (307, 3)] {
+        if network || number == 44 {
+            call(number, &|p| {
+                p.argument(flags);
+                p.any_bit(0x2000_0000, ASK);
+                p.give(ALLOW);
+            });
+        }
+    }
+    if !network {
+        return;
+    }
+    // socket: Unix, or TCP over IPv4 or IPv6.
+    call(41, &|p| {
+        p.argument(0);
+        p.equal(1, ALLOW);
+        for family in [2, 10] {
+            p.when(JUMP_EQUAL, family, |p| {
+                p.argument(1);
+                p.push(AND, 0, 0, 0xf);
+                p.when(JUMP_EQUAL, 1, |p| {
+                    p.argument(2);
+                    p.equal(0, ALLOW);
+                    p.equal(6, ALLOW);
+                    p.give(ASK);
+                });
+                p.give(ASK);
+            });
+        }
+        p.give(ASK);
+    });
+    // setsockopt: no socket filters, no fast open, no upper-layer protocol.
+    call(54, &|p| {
+        p.argument(1);
+        for (level, options) in [
+            (1u32, &[26u32, 27, 50, 51, 52][..]),
+            (6, &[19, 23, 30, 31, 33][..]),
+        ] {
+            p.when(JUMP_EQUAL, level, |p| {
+                p.argument(2);
+                for &option in options {
+                    p.equal(option, ASK);
+                }
+                p.give(ALLOW);
+            });
+        }
+        p.equal(0, ALLOW);
+        p.equal(41, ALLOW);
+        p.give(ASK);
+    });
+}
+
+fn build_filter(program: &mut Program, contract: &EffectiveContract, network: bool, setid: bool) {
+    const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+    program.push(LOAD_WORD, 0, 0, 4);
+    program.push(JUMP_EQUAL, 1, 0, AUDIT_ARCH_X86_64);
+    program.give(RET_KILL_PROCESS);
+    program.push(LOAD_WORD, 0, 0, 0);
+    checked_calls(program, contract, network, setid);
+    let network_calls = if network { NETWORK_CALLS } else { &[] };
+    for &call in PLAIN_CALLS.iter().chain(network_calls) {
+        if granted(contract, call) {
+            program.equal(u32::from(call), ALLOW);
+        }
+    }
+    program.give(ASK);
+}
+
+/// Why this backend cannot enforce the configuration exactly.
+fn unsupported(config: &InstanceConfig, contract: &EffectiveContract) -> Option<&'static [u8]> {
+    let allowed = |id: &str| {
+        contract
+            .operation_rule(id)
+            .is_some_and(|rule| !matches!(rule.action, Action::Deny(_)))
+    };
+    if config.contract_recipe_version != 1 {
+        return Some(b"kernel backend needs a version 1 contract");
+    }
+    if config.init.as_bytes() == b"/sbin/init" {
+        return Some(b"kernel backend does not run an init system");
+    }
+    if !config.pre_boot_hooks.as_slice().is_empty() || !config.volumes.as_slice().is_empty() {
+        return Some(b"kernel backend does not support hooks or volumes");
+    }
+    if !config.device_read.as_slice().is_empty()
+        || !config.device_write.as_slice().is_empty()
+        || !config.device_create.as_slice().is_empty()
+        || !config.kernel_proc_read.as_slice().is_empty()
+        || !config.kernel_proc_write.as_slice().is_empty()
+        || !config.kernel_sys_read.as_slice().is_empty()
+        || !config.kernel_sys_write.as_slice().is_empty()
+        || !config.process_namespace_create.as_slice().is_empty()
+        || !config.process_namespace_join.as_slice().is_empty()
+        || config.process_ptrace
+    {
+        return Some(
+            b"kernel backend does not support device, proc, sys, namespace or ptrace rules",
+        );
+    }
+    if config.devices.as_slice().iter().any(|device| {
+        !matches!(
+            device.as_bytes(),
+            b"null" | b"zero" | b"random" | b"urandom"
+        )
+    }) {
+        return Some(b"kernel backend offers only the null, zero, random and urandom devices");
+    }
+    if !config.privilege_setuid.as_slice().is_empty()
+        || !config.privilege_setgid.as_slice().is_empty()
+    {
+        return Some(b"kernel backend does not support set-ID grants");
+    }
+    if config.network_backend == NetworkBackend::Mediated
+        || !config.ingress_allow.as_slice().is_empty()
+        || !config.port_forwards.as_slice().is_empty()
+        || !config.network_interface.is_empty()
+        || !config.network_source.is_empty()
+        || !config.egress_deny.as_slice().is_empty()
+        || config
+            .egress_allow
+            .as_slice()
+            .iter()
+            .any(|rule| tcp_port(rule.as_bytes()).is_none())
+    {
+        return Some(b"kernel backend supports only outbound tcp:PORT network rules");
+    }
+    if !allowed("filesystem.path.read") || config.filesystem_read.as_slice().is_empty() {
+        return Some(b"kernel backend needs a filesystem read grant");
+    }
+    // Landlock grants subtrees and cannot take a part of one away.
+    for denied in config.filesystem_write_deny.as_slice() {
+        if config
+            .filesystem_write
+            .as_slice()
+            .iter()
+            .chain(config.filesystem_create.as_slice())
+            .any(|granted| {
+                below(denied.as_bytes(), granted.as_bytes())
+                    || below(granted.as_bytes(), denied.as_bytes())
+            })
+        {
+            return Some(b"kernel backend cannot deny writes inside a writable path");
+        }
+    }
+    // The handover to the workload uses these after the filter is on.
+    if [0, 1, 3, 59].iter().any(|&call| !granted(contract, call)) {
+        return Some(b"kernel backend needs read, write, close and execve");
+    }
+    None
+}
+
+/// Whether `path` is `parent` or lies below it.
+fn below(path: &[u8], parent: &[u8]) -> bool {
+    let parent = parent.strip_suffix(b"/").unwrap_or(parent);
+    path.strip_prefix(parent)
+        .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+}
+
+fn tcp_port(rule: &[u8]) -> Option<u16> {
+    core::str::from_utf8(rule.strip_prefix(b"tcp:")?)
+        .ok()?
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+}
+
+/// Setup steps, in the order of their messages, as sent to the supervisor.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Step {
+    Guard,
+    GuardProc,
+    GuardAuthority,
+    Clone,
+    IdMap,
+    Listener,
+    Root,
+    Proc,
+    Devices,
+    Identity,
+    Limits,
+    UserNamespace,
+    Capabilities,
+    Landlock,
+    Path,
+    Filter,
+}
+
+const STEPS: [&[u8]; 16] = [
+    b"kernel backend: guard setup failed",
+    b"kernel backend: guard proc mount failed",
+    b"kernel backend: guard authority reduction failed",
+    b"kernel backend: namespace creation failed",
+    b"kernel backend: identity map failed",
+    b"kernel backend: refusal listener failed",
+    b"kernel backend: instance root setup failed",
+    b"kernel backend: instance proc mount failed (the root needs /proc)",
+    b"kernel backend: instance devices failed (the root needs /dev)",
+    b"kernel backend: workload identity failed",
+    b"kernel backend: workload limits failed",
+    b"kernel backend: user namespace creation failed",
+    b"kernel backend: capability removal failed",
+    b"kernel backend: Landlock rules failed",
+    b"kernel backend: a granted path or the working directory is missing in the root, or a link",
+    b"kernel backend: call filter failed",
+];
+
+/// What a child reports: `[kind, value]`.
+const REPORT_FAILED: i32 = 1;
+const REPORT_ENDED: i32 = 2;
+const REPORT_READY: i32 = 3;
+
+fn send(descriptor: usize, kind: i32, value: i32) -> bool {
+    let record = [kind, value];
+    unsafe {
+        syscall3(
+            SYS_WRITE_HOST,
+            descriptor,
+            record.as_ptr() as usize,
+            core::mem::size_of_val(&record),
+        ) == 8
+    }
+}
+
+fn receive(descriptor: usize) -> Option<[i32; 2]> {
+    let mut record = [0i32; 2];
+    loop {
+        let count = unsafe {
+            syscall3(
+                SYS_READ_HOST,
+                descriptor,
+                record.as_mut_ptr() as usize,
+                core::mem::size_of_val(&record),
+            )
+        };
+        if count != -EINTR {
+            return (count == 8).then_some(record);
+        }
+    }
+}
+
+fn give_up(channel: usize, step: Step) -> ! {
+    let _ = send(channel, REPORT_FAILED, step as i32);
+    exit_process(125)
+}
+
+/// `Err` for a failed call.
+fn done(result: isize) -> Result<usize, ()> {
+    usize::try_from(result).map_err(|_| ())
+}
+
+fn reduce_authority() -> Result<(), ()> {
+    unsafe {
+        done(syscall2(SYS_SETGROUPS, 0, 0))?;
+        done(syscall1(SYS_SETGID, HOST_NOBODY_GID))?;
+        done(syscall1(SYS_SETUID, HOST_NOBODY_UID))?;
+        done(syscall5(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))?;
+    }
+    Ok(())
+}
+
+/// Run the configured workload and record its outcome. The caller has checked
+/// the standard streams and opened the result file.
+pub fn run(
+    instance: &mut Instance,
+    config: &InstanceConfig,
+    contract: &EffectiveContract,
+    root_path: *const u8,
+) -> ! {
+    if let Some(reason) = unsupported(config, contract) {
+        instance_fail(instance, reason);
+    }
+    if !crate::supervisor::managed_host_identity().drop_root {
+        instance_fail(instance, b"kernel backend needs to be started as root");
+    }
+    let abi = unsafe { syscall3(SYS_LANDLOCK_CREATE_RULESET, 0, 0, 1) };
+    if abi < LANDLOCK_ABI {
+        instance_fail(
+            instance,
+            b"kernel backend needs Landlock ABI 6 (Linux 6.12) enabled in this kernel",
+        );
+    }
+    // The guard reports on the first pipe. The second is never written: its
+    // end tells the guard that the supervisor is gone.
+    let (mut report, mut alive) = ([0i32; 2], [0i32; 2]);
+    for pipe in [&mut report, &mut alive] {
+        if unsafe { syscall2(SYS_PIPE2_HOST, pipe.as_mut_ptr() as usize, O_CLOEXEC) } < 0 {
+            instance_fail(instance, b"kernel backend: pipe failed");
+        }
+    }
+    let guard = unsafe {
+        syscall5(
+            SYS_CLONE_HOST,
+            CLONE_NEWPID | CLONE_NEWNS | SIGCHLD,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if guard < 0 {
+        instance_fail(instance, b"kernel backend: guard creation failed");
+    }
+    if guard == 0 {
+        native_result::close_in_child();
+        unsafe {
+            syscall1(SYS_CLOSE_HOST, report[0] as usize);
+            syscall1(SYS_CLOSE_HOST, alive[1] as usize);
+        }
+        guard_main(
+            config,
+            contract,
+            root_path,
+            report[1] as usize,
+            alive[0] as usize,
+        );
+    }
+    unsafe {
+        syscall1(SYS_CLOSE_HOST, report[1] as usize);
+        syscall1(SYS_CLOSE_HOST, alive[0] as usize);
+    }
+    if reduce_authority().is_err() {
+        unsafe { syscall2(crate::supervisor::SYS_KILL, guard as usize, SIGKILL) };
+        instance_fail(instance, b"kernel backend: supervisor authority failed");
+    }
+    write_all_to(2, b"GINUX_KERNEL_BACKEND: landlock-abi=");
+    write_i64_to(2, abi as i64);
+    line_to(
+        2,
+        b" calls=seccomp-allow-list namespaces=user,pid,mount,ipc,uts,cgroup refused-calls=recorded allowed-calls=not-recorded",
+    );
+    let outcome = receive(report[0] as usize);
+    let mut guard_status = 0i32;
+    while wait(guard as usize, &mut guard_status) == -EINTR {}
+    let status = match outcome {
+        Some([REPORT_ENDED, status]) => status,
+        Some([REPORT_FAILED, step]) => instance_fail(
+            instance,
+            STEPS
+                .get(step as usize)
+                .copied()
+                .unwrap_or(b"kernel backend: setup failed"),
+        ),
+        _ => instance_fail(instance, b"kernel backend: guard ended without an outcome"),
+    };
+    let code = if status & 0x7f == 0 {
+        (status >> 8) & 0xff
+    } else {
+        128 + (status & 0x7f)
+    };
+    if instance.task_exited(code == 0).is_err() {
+        instance_fail(instance, b"native exit transition failed");
+    }
+    if code == 0 {
+        line_to(2, b"GINUX_NATIVE_CHECK: PASS");
+    }
+    native_result::finish(status);
+    exit_process(code as usize)
+}
+
+fn mount(source: &[u8], target: &[u8], kind: &[u8], flags: usize, data: &[u8]) -> Result<(), ()> {
+    debug_assert!([source, target, kind, data]
+        .iter()
+        .all(|text| text.ends_with(b"\0")));
+    done(unsafe {
+        syscall5(
+            SYS_MOUNT_HOST,
+            source.as_ptr() as usize,
+            target.as_ptr() as usize,
+            kind.as_ptr() as usize,
+            flags,
+            data.as_ptr() as usize,
+        )
+    })
+    .map(|_| ())
+}
+
+/// A NUL-terminated path with one decimal number in it.
+fn numbered(prefix: &[u8], number: usize, suffix: &[u8]) -> [u8; 64] {
+    let mut path = [0u8; 64];
+    let mut digits = [0u8; 20];
+    let mut count = 0;
+    let mut rest = number;
+    loop {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut length = 0;
+    for &byte in prefix
+        .iter()
+        .chain(digits[..count].iter().rev())
+        .chain(suffix)
+    {
+        path[length] = byte;
+        length += 1;
+    }
+    path
+}
+
+fn write_file(path: &[u8], bytes: &[u8]) -> Result<(), ()> {
+    let file = done(unsafe {
+        syscall4(
+            SYS_OPENAT_HOST,
+            AT_FDCWD,
+            path.as_ptr() as usize,
+            1 | O_CLOEXEC,
+            0,
+        )
+    })?;
+    let written = unsafe { syscall3(SYS_WRITE_HOST, file, bytes.as_ptr() as usize, bytes.len()) };
+    unsafe { syscall1(SYS_CLOSE_HOST, file) };
+    if written == bytes.len() as isize {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+/// One line of a uid_map or gid_map: `INSIDE OUTSIDE 1`.
+fn map_identity(pid: usize, file: &[u8], inside: u64, outside: usize) -> Result<(), ()> {
+    let path = numbered(b"/proc/", pid, file);
+    let inside = numbered(b"", inside as usize, b" ");
+    let outside = numbered(b"", outside, b" 1\n");
+    let mut line = [0u8; 64];
+    let mut length = 0;
+    for &byte in inside
+        .iter()
+        .take_while(|byte| **byte != 0)
+        .chain(outside.iter().take_while(|byte| **byte != 0))
+    {
+        line[length] = byte;
+        length += 1;
+    }
+    write_file(&path, &line[..length])
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 1;
+const POLLHUP: i16 = 16;
+
+fn poll(descriptors: &mut [PollFd], timeout: isize) -> isize {
+    unsafe {
+        syscall3(
+            SYS_POLL_HOST,
+            descriptors.as_mut_ptr() as usize,
+            descriptors.len(),
+            timeout as usize,
+        )
+    }
+}
+
+fn guard_main(
+    config: &InstanceConfig,
+    contract: &EffectiveContract,
+    root_path: *const u8,
+    report: usize,
+    alive: usize,
+) -> ! {
+    let network = config.network_backend == NetworkBackend::Shared
+        && !config.egress_allow.as_slice().is_empty()
+        && contract
+            .operation_rule("network.inet.tcp.connect")
+            .is_some_and(|rule| !matches!(rule.action, Action::Deny(_)));
+    let check =
+        |result: Result<usize, ()>, step: Step| result.unwrap_or_else(|()| give_up(report, step));
+    unsafe { syscall5(SYS_PRCTL, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) };
+    // A private view of the mounts, with the /proc of this PID namespace.
+    check(
+        mount(b"none\0", b"/\0", b"none\0", MS_REC | MS_PRIVATE, b"\0")
+            .and_then(|()| {
+                mount(
+                    b"proc\0",
+                    b"/proc\0",
+                    b"proc\0",
+                    MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                    b"\0",
+                )
+            })
+            .map(|()| 0),
+        Step::GuardProc,
+    );
+    let mut channel = [0i32; 2];
+    check(
+        done(unsafe {
+            syscall4(
+                SYS_SOCKETPAIR_HOST,
+                1,
+                1 | O_CLOEXEC,
+                0,
+                channel.as_mut_ptr() as usize,
+            )
+        }),
+        Step::Guard,
+    );
+    let namespaces = CLONE_NEWPID
+        | CLONE_NEWNS
+        | CLONE_NEWIPC
+        | CLONE_NEWUTS
+        | CLONE_NEWCGROUP
+        | if network { 0 } else { CLONE_NEWNET };
+    let child = check(
+        done(unsafe { syscall5(SYS_CLONE_HOST, namespaces | SIGCHLD, 0, 0, 0, 0) }),
+        Step::Clone,
+    );
+    if child == 0 {
+        workload_main(config, contract, root_path, network, channel[1] as usize);
+    }
+    unsafe { syscall1(SYS_CLOSE_HOST, channel[1] as usize) };
+    let channel = channel[0] as usize;
+    let next = |step: Step| match receive(channel) {
+        Some([REPORT_READY, value]) => value as usize,
+        Some([REPORT_FAILED, failed]) => {
+            let _ = send(report, REPORT_FAILED, failed);
+            exit_process(125)
+        }
+        _ => give_up(report, step),
+    };
+    let pidfd = check(
+        done(unsafe { syscall2(SYS_PIDFD_OPEN, child, 0) }),
+        Step::Guard,
+    );
+    if !native_limit_cpus(child, config.vcpus) {
+        give_up(report, Step::Limits);
+    }
+    next(Step::UserNamespace);
+    check(
+        map_identity(child, b"/uid_map", config.access_uid, HOST_NOBODY_UID)
+            .and_then(|()| write_file(&numbered(b"/proc/", child, b"/setgroups"), b"deny"))
+            .and_then(|()| map_identity(child, b"/gid_map", config.access_gid, HOST_NOBODY_GID))
+            .map(|()| 0),
+        Step::IdMap,
+    );
+    let _ = send(channel, REPORT_READY, 0);
+    let remote = next(Step::Filter);
+    let listener = check(
+        done(unsafe { syscall3(SYS_PIDFD_GETFD, pidfd, remote, 0) }),
+        Step::Listener,
+    );
+    check(reduce_authority().map(|()| 0), Step::GuardAuthority);
+    // A change of identity clears the parent-death signal. If the supervisor
+    // ended before it was set again, its pipe has hung up.
+    unsafe { syscall5(SYS_PRCTL, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) };
+    let mut supervisor = [PollFd {
+        fd: alive as i32,
+        events: POLLIN,
+        revents: 0,
+    }];
+    if poll(&mut supervisor, 0) != 0 {
+        exit_process(125);
+    }
+    let _ = send(channel, REPORT_READY, 0);
+    serve(config, contract, listener, pidfd);
+    let mut status = 0i32;
+    while wait(child, &mut status) == -EINTR {}
+    let _ = send(report, REPORT_ENDED, status);
+    exit_process(0)
+}
+
+/// Answer the calls the filter hands over until the workload has ended.
+fn serve(config: &InstanceConfig, contract: &EffectiveContract, listener: usize, pidfd: usize) {
+    let mut budget = AuditBudget::new(AUDIT_EVENT_LIMIT);
+    let mut sequence = 0u64;
+    let mut descriptors = [
+        PollFd {
+            fd: listener as i32,
+            events: POLLIN,
+            revents: 0,
+        },
+        PollFd {
+            fd: pidfd as i32,
+            events: POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        if poll(&mut descriptors, -1) < 0 {
+            continue;
+        }
+        if descriptors[1].revents != 0 || descriptors[0].revents & POLLHUP != 0 {
+            return;
+        }
+        if descriptors[0].revents & POLLIN == 0 {
+            continue;
+        }
+        let mut request = SeccompNotification {
+            id: 0,
+            pid: 0,
+            flags: 0,
+            data: SeccompData {
+                nr: 0,
+                arch: 0,
+                instruction_pointer: 0,
+                args: [0; 6],
+            },
+        };
+        if unsafe {
+            syscall3(
+                SYS_IOCTL_HOST,
+                listener,
+                SECCOMP_IOCTL_NOTIF_RECV,
+                &mut request as *mut _ as usize,
+            )
+        } < 0
+        {
+            // The caller was killed or interrupted before it could be read.
+            continue;
+        }
+        let number = request.data.nr as u32;
+        let call = u16::try_from(number).unwrap_or(u16::MAX);
+        let error = match call {
+            63 if granted(contract, 63) => {
+                let mut uts = [0u8; 65 * 6];
+                write_uts_field(&mut uts, 0, b"Linux");
+                write_uts_field(&mut uts, 1, config.hostname.as_bytes());
+                write_uts_field(&mut uts, 2, GINUX_ABI_RELEASE);
+                write_uts_field(&mut uts, 3, GINUX_VERSION.as_bytes());
+                write_uts_field(&mut uts, 4, b"x86_64");
+                write_uts_field(&mut uts, 5, b"localinstance");
+                answer(request.pid as usize, request.data.args[0] as usize, &uts)
+            }
+            99 if granted(contract, 99) => answer(
+                request.pid as usize,
+                request.data.args[0] as usize,
+                &virtual_sysinfo(config.memory_mib),
+            ),
+            _ => {
+                sequence += 1;
+                refuse(config, contract, &mut budget, sequence, call, number)
+            }
+        };
+        let response = SeccompNotificationResponse {
+            id: request.id,
+            value: 0,
+            error: -(error as i32),
+            flags: 0,
+        };
+        // ENOENT: the caller ended meanwhile.
+        let _ = unsafe {
+            syscall3(
+                SYS_IOCTL_HOST,
+                listener,
+                SECCOMP_IOCTL_NOTIF_SEND,
+                &response as *const _ as usize,
+            )
+        };
+    }
+}
+
+/// Write an answer into the caller's own buffer, with the caller's page
+/// protections. The guard has no more rights over memory than the workload's
+/// host identity has, so a stale PID cannot reach anything else.
+fn answer(pid: usize, address: usize, bytes: &[u8]) -> i64 {
+    let local = [bytes.as_ptr() as usize, bytes.len()];
+    let remote = [address, bytes.len()];
+    let written = unsafe {
+        crate::supervisor::syscall6(
+            SYS_PROCESS_VM_WRITEV,
+            pid,
+            local.as_ptr() as usize,
+            1,
+            remote.as_ptr() as usize,
+            1,
+            0,
+        )
+    };
+    if written == bytes.len() as isize {
+        0
+    } else {
+        EFAULT
+    }
+}
+
+/// Record a refusal and return its errno: the contract's own when it denies
+/// the call, otherwise the one Linux gives for an unsupported argument.
+fn refuse(
+    config: &InstanceConfig,
+    contract: &EffectiveContract,
+    budget: &mut AuditBudget,
+    sequence: u64,
+    call: u16,
+    number: u32,
+) -> i64 {
+    let rule = contract.runtime_rule(
+        u64::from(number),
+        ginux_contract::syscall_semantic_operation(u64::from(number), 0),
+    );
+    let error = match rule.map(|rule| rule.action) {
+        None => ENOSYS,
+        Some(Action::Deny(error)) => i64::from(error),
+        Some(_) => match call {
+            16 => ENOTTY,
+            41 => EAFNOSUPPORT,
+            54 => ENOPROTOOPT,
+            157 => EINVAL,
+            202 => ENOSYS,
+            _ => EPERM,
+        },
+    };
+    let disposition = if config.audit_mode == AuditMode::Disabled {
+        AuditDisposition::Drop
+    } else {
+        budget.admit()
+    };
+    match disposition {
+        AuditDisposition::Drop => {}
+        AuditDisposition::Emit => {
+            write_all_to(2, b"GINUX_NATIVE_AUDIT: sequence=");
+            write_u64_to(2, sequence);
+            write_all_to(2, b" instance=");
+            write_all_to(2, config.id.as_bytes());
+            write_all_to(2, b" contract=");
+            write_all_to(2, contract.digest());
+            write_all_to(2, b" operation=");
+            write_all_to(
+                2,
+                rule.map_or("syscall.unknown", |rule| rule.operation.id)
+                    .as_bytes(),
+            );
+            write_all_to(2, b" policy-source=");
+            write_all_to(
+                2,
+                rule.map_or("default-deny", |rule| rule.source).as_bytes(),
+            );
+            write_all_to(2, b" policy-rule=");
+            write_u64_to(2, rule.map_or(0, |rule| u64::from(rule.source_rule)));
+            write_all_to(2, b" phase=entry syscall=");
+            write_u64_to(2, u64::from(number));
+            write_all_to(2, b" action=deny surface=kernel-backend result=");
+            write_i64_to(2, -error);
+            write_all_to(2, b"\n");
+        }
+        AuditDisposition::DropAndReport(dropped) => {
+            write_all_to(2, b"GINUX_AUDIT_DROPPED: instance=");
+            write_all_to(2, config.id.as_bytes());
+            write_all_to(2, b" contract=");
+            write_all_to(2, contract.digest());
+            write_all_to(2, b" limit=");
+            write_u64_to(2, AUDIT_EVENT_LIMIT);
+            write_all_to(2, b" dropped=");
+            write_u64_to(2, dropped);
+            write_all_to(2, b"\n");
+        }
+    }
+    error
+}
+
+fn c_path(source: &[u8]) -> Result<[u8; 129], ()> {
+    let mut path = [0u8; 129];
+    path.get_mut(..source.len())
+        .filter(|_| source.len() < 129)
+        .ok_or(())?
+        .copy_from_slice(source);
+    Ok(path)
+}
+
+/// Make the instance root this mount namespace's root, with its own /proc and
+/// /dev, and let go of the host's.
+fn enter_root(root_path: *const u8, channel: usize) {
+    let check =
+        |result: Result<usize, ()>, step: Step| result.unwrap_or_else(|()| give_up(channel, step));
+    const DEVICES: [(&[u8], &[u8]); 4] = [
+        (b"/dev/null\0", b"/dev/null\0"),
+        (b"/dev/zero\0", b"/dev/zero\0"),
+        (b"/dev/random\0", b"/dev/random\0"),
+        (b"/dev/urandom\0", b"/dev/urandom\0"),
+    ];
+    let open_path = |path: *const u8, flags: usize| {
+        done(unsafe {
+            syscall4(
+                SYS_OPENAT_HOST,
+                AT_FDCWD,
+                path as usize,
+                O_PATH | O_CLOEXEC | flags,
+                0,
+            )
+        })
+    };
+    let sources = DEVICES.map(|(host, _)| check(open_path(host.as_ptr(), 0), Step::Devices));
+    let prepare = || -> Result<(), ()> {
+        let bind = MS_BIND | MS_REC;
+        unsafe {
+            done(syscall5(
+                SYS_MOUNT_HOST,
+                root_path as usize,
+                root_path as usize,
+                0,
+                bind,
+                0,
+            ))?;
+            // struct mount_attr: attr_set, attr_clr, propagation, userns_fd.
+            let attributes = [(MS_NOSUID | MS_NODEV) as u64, 0, 0, 0];
+            const AT_RECURSIVE: usize = 0x8000;
+            done(syscall5(
+                SYS_MOUNT_SETATTR_HOST,
+                AT_FDCWD,
+                root_path as usize,
+                AT_RECURSIVE,
+                attributes.as_ptr() as usize,
+                core::mem::size_of_val(&attributes),
+            ))?;
+            done(syscall1(SYS_CHDIR, root_path as usize))?;
+            // The old root ends up on top of the new one at ".".
+            let here = b".\0".as_ptr() as usize;
+            done(syscall2(SYS_PIVOT_ROOT_HOST, here, here))?;
+        }
+        Ok(())
+    };
+    check(prepare().map(|()| 0), Step::Root);
+    // From here every absolute path is inside the instance root. The host's
+    // mounts stay until the device nodes are bound.
+    check(
+        mount(
+            b"proc\0",
+            b"/proc\0",
+            b"proc\0",
+            MS_NOSUID | MS_NODEV | MS_NOEXEC,
+            b"subset=pid\0",
+        )
+        .map(|()| 0),
+        Step::Proc,
+    );
+    let devices = || -> Result<(), ()> {
+        mount(
+            b"tmpfs\0",
+            b"/dev\0",
+            b"tmpfs\0",
+            MS_NOSUID | MS_NOEXEC,
+            b"mode=755\0",
+        )?;
+        for ((_, node), source) in DEVICES.iter().zip(sources) {
+            const CREATE: usize = 0o100 | 0o200 | O_CLOEXEC;
+            unsafe {
+                let file = done(syscall4(
+                    SYS_OPENAT_HOST,
+                    AT_FDCWD,
+                    node.as_ptr() as usize,
+                    CREATE,
+                    0o666,
+                ))?;
+                syscall1(SYS_CLOSE_HOST, file);
+            }
+            mount(
+                &numbered(b"/proc/self/fd/", source, b""),
+                node,
+                b"none\0",
+                MS_BIND,
+                b"\0",
+            )?;
+        }
+        for (target, link) in [
+            (&b"/proc/self/fd\0"[..], &b"/dev/fd\0"[..]),
+            (b"/proc/self/fd/0\0", b"/dev/stdin\0"),
+            (b"/proc/self/fd/1\0", b"/dev/stdout\0"),
+            (b"/proc/self/fd/2\0", b"/dev/stderr\0"),
+        ] {
+            done(unsafe {
+                syscall2(
+                    SYS_SYMLINK_HOST,
+                    target.as_ptr() as usize,
+                    link.as_ptr() as usize,
+                )
+            })?;
+        }
+        unsafe {
+            let shared = b"/dev/shm\0".as_ptr() as usize;
+            done(syscall2(SYS_MKDIR_HOST, shared, 0o1777))?;
+            done(syscall2(SYS_CHMOD_HOST, shared, 0o1777))?;
+        }
+        Ok(())
+    };
+    check(devices().map(|()| 0), Step::Devices);
+    check(
+        done(unsafe { syscall2(SYS_UMOUNT2_HOST, b".\0".as_ptr() as usize, MNT_DETACH) }),
+        Step::Root,
+    );
+    check(
+        done(unsafe { syscall1(SYS_CHDIR, b"/\0".as_ptr() as usize) }),
+        Step::Root,
+    );
+}
+
+/// Lower a limit to `soft` and `hard`; never raise one.
+fn limit(resource: usize, soft: u64, hard: u64) -> Result<(), ()> {
+    let mut current = [0u64; 2];
+    unsafe {
+        done(syscall4(
+            SYS_PRLIMIT64_HOST,
+            0,
+            resource,
+            0,
+            current.as_mut_ptr() as usize,
+        ))?;
+        let hard = hard.min(current[1]);
+        let wanted = [soft.min(hard), hard];
+        done(syscall4(
+            SYS_PRLIMIT64_HOST,
+            0,
+            resource,
+            wanted.as_ptr() as usize,
+            0,
+        ))?;
+    }
+    Ok(())
+}
+
+/// Grant `access` below `path`, which must exist and not be a link.
+fn grant(ruleset: usize, path: &[u8], access: u64) -> Result<(), ()> {
+    #[repr(C, packed)]
+    struct PathRule {
+        access: u64,
+        parent: i32,
+    }
+    const RESOLVE_NO_SYMLINKS: u64 = 4;
+    let path = c_path(path)?;
+    let how = [(O_PATH | O_CLOEXEC) as u64, 0, RESOLVE_NO_SYMLINKS];
+    unsafe {
+        let parent = done(syscall4(
+            SYS_OPENAT2_HOST,
+            AT_FDCWD,
+            path.as_ptr() as usize,
+            how.as_ptr() as usize,
+            core::mem::size_of_val(&how),
+        ))?;
+        let rule = PathRule {
+            access,
+            parent: parent as i32,
+        };
+        done(syscall4(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset,
+            1,
+            &rule as *const _ as usize,
+            0,
+        ))?;
+        syscall1(SYS_CLOSE_HOST, parent);
+    }
+    Ok(())
+}
+
+fn restrict_files_and_ports(
+    config: &InstanceConfig,
+    contract: &EffectiveContract,
+    network: bool,
+    channel: usize,
+) {
+    let check =
+        |result: Result<usize, ()>, step: Step| result.unwrap_or_else(|()| give_up(channel, step));
+    // struct landlock_ruleset_attr: files, ports, scopes (abstract Unix
+    // sockets and signals stay inside).
+    let attributes = [FS_ALL, NET_BIND_TCP | NET_CONNECT_TCP, 1 | 2];
+    let ruleset = check(
+        done(unsafe {
+            syscall3(
+                SYS_LANDLOCK_CREATE_RULESET,
+                attributes.as_ptr() as usize,
+                core::mem::size_of_val(&attributes),
+                0,
+            )
+        }),
+        Step::Landlock,
+    );
+    let allow = |path: &[u8], access: u64| {
+        check(grant(ruleset, path, access).map(|()| 0), Step::Path);
+    };
+    for path in config.filesystem_read.as_slice() {
+        allow(path.as_bytes(), FS_READ);
+    }
+    if contract
+        .operation_rule("filesystem.path.write")
+        .is_some_and(|rule| !matches!(rule.action, Action::Deny(_)))
+    {
+        for path in config.filesystem_write.as_slice() {
+            allow(path.as_bytes(), FS_WRITE);
+        }
+        for path in config.filesystem_create.as_slice() {
+            allow(path.as_bytes(), FS_CREATE);
+        }
+    }
+    allow(b"/proc", FS_READ_FILE | FS_READ_DIR);
+    for path in [&b"/dev/null"[..], b"/dev/zero"] {
+        allow(path, FS_READ_FILE | FS_WRITE);
+    }
+    for path in [&b"/dev/random"[..], b"/dev/urandom"] {
+        allow(path, FS_READ_FILE);
+    }
+    if network {
+        for rule in config.egress_allow.as_slice() {
+            let Some(port) = tcp_port(rule.as_bytes())
+                .filter(|port| config.network_allows(false, NetworkProtocol::Tcp, *port))
+            else {
+                give_up(channel, Step::Landlock);
+            };
+            let rule = [NET_CONNECT_TCP, u64::from(port)];
+            check(
+                done(unsafe {
+                    syscall4(SYS_LANDLOCK_ADD_RULE, ruleset, 2, rule.as_ptr() as usize, 0)
+                }),
+                Step::Landlock,
+            );
+        }
+    }
+    check(
+        done(unsafe { syscall2(SYS_LANDLOCK_RESTRICT_SELF, ruleset, 0) }),
+        Step::Landlock,
+    );
+    unsafe { syscall1(SYS_CLOSE_HOST, ruleset) };
+}
+
+fn workload_main(
+    config: &InstanceConfig,
+    contract: &EffectiveContract,
+    root_path: *const u8,
+    network: bool,
+    inherited: usize,
+) -> ! {
+    // Keep the standard streams and the channel, nothing else: every other
+    // descriptor could name something outside the root.
+    const CHANNEL: usize = 3;
+    if inherited != CHANNEL
+        && unsafe { syscall3(crate::SYS_DUP3_HOST, inherited, CHANNEL, O_CLOEXEC) } < 0
+    {
+        give_up(inherited, Step::Guard);
+    }
+    let channel = CHANNEL;
+    let check =
+        |result: Result<usize, ()>, step: Step| result.unwrap_or_else(|()| give_up(channel, step));
+    check(
+        done(unsafe { syscall3(SYS_CLOSE_RANGE_HOST, CHANNEL + 1, u32::MAX as usize, 0) }),
+        Step::Guard,
+    );
+    let mask = unsafe { syscall1(SYS_UMASK_HOST, 0) };
+    enter_root(root_path, channel);
+    unsafe { syscall1(SYS_UMASK_HOST, mask as usize) };
+    let identity = || -> Result<(), ()> {
+        unsafe {
+            let hostname = config.hostname.as_bytes();
+            done(syscall2(
+                SYS_SETHOSTNAME_HOST,
+                hostname.as_ptr() as usize,
+                hostname.len(),
+            ))?;
+            done(syscall0(SYS_SETSID_HOST))?;
+            // Stack, open files and locked memory as the native backend
+            // reports them.
+            limit(3, 8 * 1024 * 1024, u64::MAX)?;
+            limit(7, 4096, 4096)?;
+            limit(8, 64 * 1024, 64 * 1024)?;
+            done(syscall2(SYS_SETGROUPS, 0, 0))?;
+            let (uid, gid) = (HOST_NOBODY_UID, HOST_NOBODY_GID);
+            done(syscall3(SYS_SETRESGID_HOST, gid, gid, gid))?;
+            done(syscall3(SYS_SETRESUID_HOST, uid, uid, uid))?;
+            Ok(())
+        }
+    };
+    check(identity().map(|()| 0), Step::Identity);
+    check(
+        done(unsafe { syscall1(SYS_UNSHARE_HOST, CLONE_NEWUSER) }),
+        Step::UserNamespace,
+    );
+    // The change of identity took this away, and with it the guard's access
+    // to the map files when it is root only in a user namespace itself.
+    unsafe { syscall5(SYS_PRCTL, PR_SET_DUMPABLE, 1, 0, 0, 0) };
+    if !send(channel, REPORT_READY, 0) || receive(channel).is_none() {
+        exit_process(125);
+    }
+    // Counted for this user namespace alone, so per run, processes and
+    // threads together. Without CAP_SYS_RESOURCE it cannot be raised.
+    let tasks = config.process_max_threads;
+    check(limit(6, tasks, tasks).map(|()| 0), Step::Limits);
+    if !crate::launch::drop_namespace_privileges() {
+        give_up(channel, Step::Capabilities);
+    }
+    check(
+        done(unsafe { syscall5(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) }),
+        Step::Capabilities,
+    );
+    restrict_files_and_ports(config, contract, network, channel);
+    let workdir =
+        c_path(config.workdir.as_bytes()).unwrap_or_else(|()| give_up(channel, Step::Path));
+    check(
+        done(unsafe { syscall1(SYS_CHDIR, workdir.as_ptr() as usize) }),
+        Step::Path,
+    );
+
+    let mut texts = [[0u8; 257]; 17];
+    let mut arguments = [core::ptr::null::<u8>(); 9];
+    let mut environment = [core::ptr::null::<u8>(); 12];
+    let mut used = 0;
+    let mut text = |bytes: &[u8]| {
+        let slot = &mut texts[used];
+        used += 1;
+        if bytes.len() >= slot.len() {
+            give_up(channel, Step::Path);
+        }
+        slot[..bytes.len()].copy_from_slice(bytes);
+        slot.as_ptr()
+    };
+    arguments[0] = text(config.init.as_bytes());
+    for (place, argument) in arguments[1..8].iter_mut().zip(config.args.as_slice()) {
+        *place = text(argument.as_bytes());
+    }
+    environment[0] = b"PATH=/usr/bin:/bin\0".as_ptr();
+    environment[1] = b"HOME=/\0".as_ptr();
+    environment[2] = b"LC_ALL=C\0".as_ptr();
+    for (place, variable) in environment[3..11]
+        .iter_mut()
+        .zip(config.environment.as_slice())
+    {
+        *place = text(variable.as_bytes());
+    }
+
+    static mut PROGRAM: Program = Program::new();
+    // SAFETY: this process has one thread, and nothing else names PROGRAM.
+    let program = unsafe { &mut *core::ptr::addr_of_mut!(PROGRAM) };
+    build_filter(program, contract, network, false);
+    if program.overflow {
+        give_up(channel, Step::Filter);
+    }
+    let filter = SockFprog {
+        len: program.length as u16,
+        filter: program.filter.as_ptr(),
+    };
+    let listener = check(
+        done(unsafe {
+            syscall3(
+                SYS_SECCOMP,
+                SECCOMP_SET_MODE_FILTER,
+                SECCOMP_FILTER_FLAG_NEW_LISTENER,
+                &filter as *const _ as usize,
+            )
+        }),
+        Step::Filter,
+    );
+    // Only read, write, close, execve and exit from here on: nobody answers a
+    // refused call until the guard has the listener. The kernel made it
+    // close-on-exec, like the channel.
+    if !send(channel, REPORT_READY, listener as i32) || receive(channel).is_none() {
+        exit_process(125);
+    }
+    unsafe {
+        syscall1(SYS_CLOSE_HOST, listener);
+        syscall3(
+            SYS_EXECVE,
+            arguments[0] as usize,
+            arguments.as_ptr() as usize,
+            environment.as_ptr() as usize,
+        );
+    }
+    exit_process(127)
+}

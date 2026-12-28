@@ -98,6 +98,8 @@ pub enum ExecutionBackend {
     Interpreter,
     PtraceSysemu,
     PtraceNative,
+    /// The Linux kernel enforces the contract; see `kernel_backend.rs`.
+    Kernel,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -756,6 +758,7 @@ impl InstanceConfig {
                     b"interpreter" => ExecutionBackend::Interpreter,
                     b"ptrace-sysemu" => ExecutionBackend::PtraceSysemu,
                     b"ptrace-native" => ExecutionBackend::PtraceNative,
+                    b"kernel" => ExecutionBackend::Kernel,
                     _ => return Err(ConfigError::InvalidValue),
                 }
             }
@@ -962,6 +965,7 @@ impl InstanceConfig {
             (self.execution_profile, self.execution_backend),
             (ExecutionProfile::Security, ExecutionBackend::Interpreter)
                 | (ExecutionProfile::Balanced, ExecutionBackend::PtraceNative)
+                | (ExecutionProfile::Balanced, ExecutionBackend::Kernel)
                 | (
                     ExecutionProfile::Performance,
                     ExecutionBackend::PtraceNative
@@ -1209,6 +1213,7 @@ impl InstanceConfig {
             ExecutionBackend::Interpreter => b"interpreter",
             ExecutionBackend::PtraceSysemu => b"ptrace-sysemu",
             ExecutionBackend::PtraceNative => b"ptrace-native",
+            ExecutionBackend::Kernel => b"kernel",
         })?;
         output.raw(b"\n\n[contract]\nversion = ")?;
         output.number(self.contract_recipe_version)?;
@@ -1691,6 +1696,7 @@ fn parse_field(
                 b"interpreter" => ExecutionBackend::Interpreter,
                 b"ptrace-sysemu" => ExecutionBackend::PtraceSysemu,
                 b"ptrace-native" => ExecutionBackend::PtraceNative,
+                b"kernel" => ExecutionBackend::Kernel,
                 _ => return Err(ConfigError::InvalidValue),
             };
         }
