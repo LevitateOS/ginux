@@ -54,6 +54,10 @@ Ginux accepts and then does not apply:
   grants writing everywhere (`crates/ginux-instance/src/lib.rs:648`). Only the
   `deny` list is checked by path. The `read` lists, and `proc_read` and
   `sys_read`, are widened the same way; that was read in the code, not run.
+  One use of `filesystem.read` is checked by path: a watch (`inotify`, or
+  `fcntl` `F_NOTIFY`) on a path outside a non-empty list is EPERM. Opening or
+  listing that path is not refused. A watch on a listed path reports what
+  anyone does there, programs outside the instance included.
 - **`max_processes`, `max_threads`.** Validated, but the native backend never
   reads them. The `launch` lane refuses other values for that reason
   (`crates/ginux-init/src/launch.rs:601`).

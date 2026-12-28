@@ -429,6 +429,15 @@ they never enable passthrough to the host trees.
 
 ## Network policy and deployment
 
+On the shared network an instance cannot select one either: the socket options
+that choose an interface or a route are EPERM (`SO_BINDTODEVICE`,
+`SO_BINDTOIFINDEX`, `SO_MARK`, `IP_UNICAST_IF`, `IP_MULTICAST_IF`,
+`IP_OPTIONS`, `IPV6_UNICAST_IF`, `IPV6_MULTICAST_IF`, `IPV6_PKTINFO`,
+`IPV6_RTHDR`, `IPV6_NEXTHOP`, `IPV6_2292PKTOPTIONS`), and so is a message
+whose control data does it. Control data may still name a source address.
+A multicast join and the scope of a link-local IPv6 address may name an
+interface.
+
 `[contract.network]` defines what an instance may do. It does not select a host
 interface or claim external ports. Those host-specific settings are repeatable
 CLI flags, persisted separately from `config.toml`:
