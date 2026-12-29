@@ -106,7 +106,7 @@ This inventory assigns every filesystem-capable x86-64 operation admitted by the
 | 266 | `symlinkat` | single-path | filesystem-lane | `target,newdirfd,linkpath` | none | destination parent:create | confined-kernel | legacy native path route | `errno 38` |
 | 267 | `readlinkat` | observation | filesystem-lane | `dirfd,path,buffer,size` | at flags | root+cwd+dirfd+read | confined-kernel | legacy native path route | `errno 38` |
 | 268 | `fchmodat` | single-path | filesystem-lane | `dirfd,path,mode` | at flags | resolved object:metadata | confined-kernel | legacy native path route | `errno 38` |
-| 269 | `faccessat` | single-path | filesystem-lane | `dirfd,path,mode` | access mode | root+cwd+dirfd+read | confined-kernel | legacy native path route | `errno 38` |
+| 269 | `faccessat` | observation | filesystem-lane | `dirfd,path,mode` | access mode | root+cwd+dirfd+read | confined-kernel | legacy native path route | `errno 38` |
 | 275 | `splice` | descriptor-io | descriptor-core | `infd,inoff,outfd,outoff,len,flags` | splice flags | two descriptors | accountable-external | legacy descriptor mediation | `errno 38` |
 | 276 | `tee` | descriptor-io | descriptor-core | `infd,outfd,len,flags` | splice flags | two descriptors | accountable-external | legacy descriptor mediation | `errno 38` |
 | 277 | `sync_file_range` | descriptor-io | descriptor-core | `fd,offset,count,flags` | sync flags | descriptor:write | accountable-external | descriptor mediation | `errno 38` |

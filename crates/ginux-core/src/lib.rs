@@ -198,6 +198,7 @@ pub const fn decide_systemd(syscall: u64, shared_network: bool) -> Decision {
         | SYS_LINKAT
         | SYS_SYMLINKAT
         | SYS_READLINKAT
+        | SYS_FACCESSAT
         | 270
         | 271
         | 280
@@ -293,7 +294,7 @@ pub const fn systemd_surface(syscall: u64, shared_network: bool) -> BalancedSurf
         BalancedSurface::VirtualIdentity
     } else if matches!(
         syscall,
-        6 | 137 | 138 | 191..=195 | SYS_READLINKAT | SYS_READV
+        6 | 137 | 138 | 191..=195 | SYS_READLINKAT | SYS_FACCESSAT | SYS_READV
     ) {
         BalancedSurface::ImageRead
     } else if matches!(
@@ -2105,6 +2106,12 @@ mod tests {
         assert_eq!(systemd_surface(452, true), BalancedSurface::InstanceWrite);
         assert_eq!(decide_systemd(247, true).action, Action::Mediate);
         assert_eq!(decide_systemd(SYS_READLINKAT, true).action, Action::Mediate);
+        // faccessat is access from a directory descriptor, as faccessat2 is.
+        assert_eq!(decide_systemd(SYS_FACCESSAT, true).action, Action::Mediate);
+        assert_eq!(
+            systemd_surface(SYS_FACCESSAT, true),
+            systemd_surface(439, true)
+        );
         assert_eq!(decide_systemd(88, true).action, Action::Mediate);
         assert_eq!(decide_systemd(SYS_UNLINKAT, true).action, Action::Mediate);
         assert_eq!(decide_systemd(SYS_RENAMEAT, true).action, Action::Mediate);

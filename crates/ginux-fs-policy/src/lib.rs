@@ -1804,7 +1804,7 @@ pub const fn operation_family(operation: &Operation) -> OperationFamily {
             // spelling, not a generic single-path mutation.
             2 | 85 | 257 | 437 => OperationFamily::SafeOpen,
             // Read-only namespace and metadata observation.
-            4 | 6 | 21 | 79 | 89 | 137 | 191 | 192 | 194 | 195 | 262 | 267 | 332 | 439 => {
+            4 | 6 | 21 | 79 | 89 | 137 | 191 | 192 | 194 | 195 | 262 | 267 | 269 | 332 | 439 => {
                 OperationFamily::Observation
             }
             _ => OperationFamily::SinglePathMutation,
