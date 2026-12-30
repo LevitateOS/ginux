@@ -2,7 +2,9 @@
 //!
 //! The supervisor copies every userspace object consumed by connect, bind,
 //! sendto, sendmsg, and sendmmsg into a private read-only tracee mapping, then
-//! makes the host syscall consume only that snapshot. sendmmsg is replayed as
+//! makes the host syscall consume only that snapshot. The data to send stays
+//! where it is: nothing judges it, and the kernel takes any length of it (a
+//! TLS record alone is larger than a snapshot). sendmmsg is replayed as
 //! bounded sendmsg calls because Linux writes `msg_len` into the caller's
 //! array. timer_create's event goes the same way.
 
@@ -416,14 +418,13 @@ impl Pending {
         buffer: &mut Buffer,
         address_kind: AddressKind,
     ) -> Result<(), i64> {
-        let payload = buffer.copy_from_tracee(pid, regs.rsi, regs.rdx as usize, 8)?;
         let (name, destination) =
             snapshot_destination(pid, regs.r8, regs.r9, buffer, address_kind)?;
         self.message_count = 1;
         self.destinations[0] = destination;
         self.replay[0] = [
             regs.rdi,
-            offset_address(self.address, payload, regs.rdx as usize),
+            regs.rsi,
             regs.rdx,
             regs.r10,
             offset_address(self.address, name, regs.r9 as usize),
@@ -603,23 +604,7 @@ fn snapshot_msghdr(
     }
     let (name, destination) =
         snapshot_destination(pid, name_pointer, name_length, buffer, address_kind)?;
-    let iov_source = if iov_count == 0 {
-        0
-    } else {
-        buffer.copy_from_tracee(pid, iov_pointer, iov_count * 16, 8)?
-    };
-    let iov_copy = if iov_count == 0 {
-        0
-    } else {
-        buffer.reserve(iov_count * 16, 8)?
-    };
-    for index in 0..iov_count {
-        let pointer = buffer.read_u64(iov_source + index * 16);
-        let length = buffer.read_u64(iov_source + index * 16 + 8) as usize;
-        let payload = buffer.copy_from_tracee(pid, pointer, length, 8)?;
-        buffer.write_u64(iov_copy + index * 16, offset_address(base, payload, length));
-        buffer.write_u64(iov_copy + index * 16 + 8, length as u64);
-    }
+    let iov_copy = buffer.copy_from_tracee(pid, iov_pointer, iov_count * 16, 8)?;
     let control = if control_length == 0 {
         0
     } else {
