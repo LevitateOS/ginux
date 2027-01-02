@@ -1318,7 +1318,9 @@ $2"
         prepare_root "$staging/root"
     fi
     chmod 0700 "$staging"
-    mv -T --no-copy --update=none "$staging" "$directory"
+    # Both are in instances/, so this is a rename, never a copy. Without GNU's
+    # --no-copy, which the mv of uutils coreutils does not know.
+    mv -T --update=none "$staging" "$directory"
     # A skipped rename succeeds and leaves the source in place.
     if test -d "$staging"; then
         reject_duplicate_instance "$name"
